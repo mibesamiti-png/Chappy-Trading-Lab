@@ -64,3 +64,35 @@ The runner's synthetic/authentication/release evidence and direct agent artifact
 Before another genuine fresh-agent acceptance, the owner needs to verify the existing private source reference and qualify required dependency access in the intended execution context. Any inspection of the runner-selected file identity must use authorized private references; do not publish paths or fabricate a replacement DB. No fix, new data source, copying or new environment is authorized by this report.
 
 The diagnostic stopped at these access/qualification blockers. No completed artificial or scientific work, market-member read, full validation, data acquisition, data move/delete, holdout evaluation, dependency change, local checkpoint mutation or scheduling was performed. The 2026 holdout stays locked. Only this sanitized management record is published; detailed results, private identifiers, paths and market data remain excluded. PRs #5/#6 and the owner-reported runner successes remain distinct historical evidence.
+
+## 2026-11-29 JST — owner-authorized runner dependency repair and manual readiness supplement
+
+This supplements the historical failures above; it does not erase PR #5's failed separate-session attempt, PR #6's original-context results, or PR #47's fresh-agent requirements. The owner explicitly authorized installing exchange_calendars 4.13.3 in the existing runner Python environment, qualifying coexistence, and publishing sanitized results. This remains the original research conversation, not an independent AI-session acceptance.
+
+### Completed in this bounded maintenance step
+
+- PASS: the existing runner virtual environment now imports exchange_calendars 4.13.3, pandas 3.1.1 and PyArrow 26.0.1 together in the ordinary constrained agent context, without injecting the earlier restricted package roots.
+- PASS: the dependency resolver/check reports no broken requirements. The environment previously contained only pip and PyArrow; necessary dependencies were added at recorded exact versions. Both preexisting package versions were retained and the PyArrow installation RECORD hash was unchanged. No global Python update, package removal, ACL modification or runner source change was performed. Further environment separation was unnecessary for the tested configuration.
+- PASS: explicit bounded 2024 XNYS calendar retrieval, timezone, holiday exclusion, early close and DST open-time checks. No default-date calendar was requested.
+- PASS: a new, minimal in-memory pandas / Arrow / Parquet roundtrip using invented values qualified interoperability. This did not rerun any saved runner artificial job or any research stage.
+- The local installation plan, before-state snapshot, installation report and verification receipt are retained privately. Public content contains software/operational status only.
+
+### Reused evidence and source-reference correction
+
+The current runner registration was designated canonical by the owner in the preceding maintenance step. The prior registry and its referenced catalog were backed up before changing the active source reference. The currently registered archive matched the saved whole-archive SHA256 exactly; previously validated source integrity can therefore be reused. The old missing reference was stale and is no longer the active source. No archive or scientific artifact was copied, downloaded, changed or deleted. This corrects the source-reference blocker reported above; it does not certify the separate A–J containers, which remain unverified.
+
+The saved registry/artifact/checkpoint accessibility, completed CTL-002–005 recognition, and earlier runner authentication/two-stage interruption-resume/release receipts remain reused evidence, not fresh tests on this date. No completed acceptance probe, bulk CRC scan or scientific calculation was repeated.
+
+### Remaining acceptance boundaries
+
+| Category | Current disposition |
+|---|---|
+| Required dependencies in the existing runner Python, ordinary agent context | PASS for the explicit interpreter tested here; old restricted extra-library paths were not repaired |
+| Original-context source reference and saved results/checkpoints | Prior evidence reused; canonical reference correction and archive identity match recorded privately |
+| Runner authentication, synthetic recovery and guard-release pilot | Prior saved evidence reused; no new claim, acquisition/release or artificial job |
+| A genuinely separate AI session accessing original private artifacts | UNVERIFIED; this conversation cannot qualify that boundary |
+| Physical identity of runner-selected and original common guard DB | UNVERIFIED; matching prior release metadata is insufficient |
+| Interrupted scientific job recovery / unattended execution / restart continuity | UNVERIFIED; not exercised |
+| CTL-001 overall | Still blocked on actual remaining acceptance criteria; dependency repair is a partial manual-readiness result |
+
+Queue revision 2 and CTL-002–005 completion are unchanged. CTL-006 remains approval-required. No new research, market observation reads, 2026 evaluation, predictive development or schedule configuration occurred. Shared lease and common guard were not mutated; the shared lease was read as idle with the historical pilot release intact. No private paths, credentials, restricted manifests, market data or numerical research results are published.
