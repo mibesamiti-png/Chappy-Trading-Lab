@@ -3362,6 +3362,73 @@ def job_fetch(api):
     return job_snapshot(q,lease)
 
 
+# A bounded operational dispatcher, not a scientific executor.
+# The sole supported contract emits a request for a genuinely fresh agent.
+HANDOFF_JOB_FILE='fresh_agent_request.local.json'
+HANDOFF_JOB_CONTRACT='ctl001-fresh-agent-readonly-v1'
+
+def handoff_job_allowed(decision):
+    return (decision['revision']==2 and decision['dispatch']=='LOCKED' and
+            ((decision['mode']=='manual' and decision['task']=='CTL-001' and decision['reason']=='BLOCKED') or
+             (decision['mode']=='assisted' and decision['proposal']=='CTL-001' and decision['reason']=='NO_AUTHORIZED_JOB')))
+
+
+def handoff_job_record(snapshot):
+    return {'schema':1,'contract':HANDOFF_JOB_CONTRACT,'task':'CTL-001',
+            'revision':2,'state':'WAITING_EXTERNAL_AGENT','scope':'OPERATIONAL_READ_ONLY',
+            'queue_sha256':hashlib.sha256(json.dumps(snapshot['rows'],sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest(),
+            'research_access':'LOCKED','holdout':'LOCKED','schedule':'NOT_STARTED'}
+
+
+def handoff_job_dispatch(parent,api,preview,mode,selected,approved=False):
+    if approved is not True or not handoff_job_allowed(job_decision(preview,mode,selected)):
+        raise ValueError('JOB_APPROVAL_REQUIRED')
+    parent=local_folder(str(parent))
+    # Revalidate the live decision after explicit approval.
+    live=job_fetch(api)
+    if live!=preview or not handoff_job_allowed(job_decision(live,mode,selected)):
+        raise ValueError('JOB_PREVIEW_CHANGED')
+    receipt=handoff_summary(parent,api)
+    if receipt!={'status':'READY_FOR_FRESH_AGENT_PROBE','revision':2,'finished_stages':2}:
+        raise ValueError('JOB_HANDOFF_NOT_READY')
+    if job_fetch(api)!=live:
+        raise ValueError('JOB_STATE_CHANGED')
+    expected=handoff_job_record(live)
+    dest=parent/HANDOFF_JOB_FILE
+    # A single request per unchanged contract/queue. Do not replace,
+    # recalculate or silently reopen a completed/interrupted request.
+    try:
+        with dest.open('xb') as f:
+            f.write(json.dumps(expected,sort_keys=True).encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        pass
+    if resume_read(dest)!=expected:
+        raise ValueError('JOB_SAVED_REQUEST_MISMATCH')
+    return expected
+
+
+def handoff_job_text(record):
+    if (set(record)!={'schema','contract','task','revision','state','scope','queue_sha256','research_access','holdout','schedule'} or
+            record['schema']!=1 or record['contract']!=HANDOFF_JOB_CONTRACT or record['task']!='CTL-001' or
+            record['revision']!=2 or record['state']!='WAITING_EXTERNAL_AGENT' or
+            record['scope']!='OPERATIONAL_READ_ONLY' or record['research_access']!='LOCKED' or
+            record['holdout']!='LOCKED' or record['schedule']!='NOT_STARTED' or
+            not re.fullmatch(r'[0-9a-f]{64}',record['queue_sha256'])):
+        raise ValueError('JOB_RECORD')
+    return ('CTL-001 独立AI引き継ぎ依頼 / 外部セッション結果待ち\n'
+            '対象：mibesamiti-png/Chappy-Trading-Lab / queue revision 2\n'
+            '契約：'+HANDOFF_JOB_CONTRACT+'\n'
+            '新規AIセッションで最新main、PR #47 HANDOFF、PR #48の環境修復記録を確認してください。\n'
+            '既存成果・チェックポイント・登録済み元ZIPの既存照合記録・元Workとランナーの共通DB同一性・通常権限での依存関係利用を確認してください。\n'
+            '既存の検証結果を利用し、独立環境で未確認の項目だけを読取専用で確認してください。\n'
+            '完了済み人工ジョブ・CTL-002〜005・全件検査は再実行しないこと。\n'
+            'アクセス不能なら停止。新規研究・市場本体読取・2026年評価・定期実行・実行権取得は禁止。\n'
+            'PASS / FAIL / UNVERIFIEDを項目別に報告し、私有パス・認証情報・数値結果を除外してください。\n'
+            'この依頼は研究承認ではありません。CTL-001は未完了のままです。')
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -3539,7 +3606,7 @@ class DataDesktop(UpdateDesktop):
         self.folder_dialog=win
         win.title('研究ジョブ管理（計画・選択）')
         win.transient(self.root)
-        win.geometry('670x460')
+        win.geometry('700x500')
         pane=ttk.Frame(win,padding=12)
         pane.pack(fill='both',expand=True)
         ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
@@ -3555,10 +3622,15 @@ class DataDesktop(UpdateDesktop):
                       'pending':'準備待ち','ready':'キュー上の準備完了'}
         for row in snapshot['rows']:
             table.insert('','end',iid=row['id'],values=(row['id'],JOB_LABELS[row['id']],state_labels[row['status']]))
-        def refresh(*_):
+        def decision():
             selected=table.selection()
-            result=job_decision(snapshot,mode.get(),selected[0] if selected else None)
+            return job_decision(snapshot,mode.get(),selected[0] if selected else None)
+        def refresh(*_):
+            result=decision()
             output.set(job_decision_text(result))
+            if 'issue' in locals_ref:
+                locals_ref['issue'].configure(state='normal' if handoff_job_allowed(result) else 'disabled')
+        locals_ref={}
         for value,label in (('manual','手動'),('assisted','共同研究'),('autonomous','自律研究')):
             ttk.Radiobutton(modes,text=label,value=value,variable=mode,command=refresh).pack(side='left',padx=8)
         table.pack(fill='x')
@@ -3575,10 +3647,65 @@ class DataDesktop(UpdateDesktop):
             self.root.clipboard_append(output.get())
             self.log('ジョブ計画をコピーしました。研究は未実行です。')
         ttk.Button(bar,text='計画をコピー',command=copy).pack(side='left')
+        def issue_request():
+            result=decision()
+            if not handoff_job_allowed(result):
+                return
+            if not messagebox.askyesno('引き継ぎ依頼の承認','独立AIへの読取専用の引き継ぎ依頼を保存し、クリップボードへコピーします。研究・定期実行は開始しません。',parent=win):
+                return
+            chosen=table.selection()
+            chosen=chosen[0] if chosen else None
+            chosen_mode=mode.get()
+            close()
+            self.dispatch_handoff_job(snapshot,chosen_mode,chosen)
+        locals_ref['issue']=ttk.Button(bar,text='引き継ぎ依頼を発行',command=issue_request,state='disabled')
+        locals_ref['issue'].pack(side='left',padx=6)
         ttk.Button(bar,text='閉じる',command=close).pack(side='right')
         win.protocol('WM_DELETE_WINDOW',close)
         refresh()
         win.grab_set()
+
+    def dispatch_handoff_job(self,snapshot,mode,selected):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        parent=Path(self.path).parent
+        results=queue.Queue()
+        def run():
+            try:
+                record=handoff_job_dispatch(parent,lambda endpoint:dual_api(endpoint,token=token),snapshot,mode,selected,approved=True)
+                results.put(handoff_job_text(record))
+            except Exception:
+                results.put(None)
+        def poll():
+            try:
+                report=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if report is None:
+                self.log('引き継ぎ依頼停止：承認・最新キュー・実行権・既存報告・保存済み依頼を確認してください。')
+                return
+            self.log('引き継ぎ依頼：保存済み / 独立AI結果待ち / 研究未実行')
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(report)
+            except tk.TclError:
+                self.log('コピーできませんでした。既存依頼は保存済みです。')
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
 
     def run_control_plane(self):
         if self.closing or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
