@@ -3295,6 +3295,73 @@ def diagnostic_run(parent,version,notify=lambda *_:None):
     return report
 
 
+# Job selection is separate from authority to execute. This release has
+# no scientific dispatch contract: even a ready task is a proposal only.
+JOB_MODES=('manual','assisted','autonomous')
+JOB_LABELS={'CTL-001':'環境引き継ぎ','CTL-002':'既存研究監査','CTL-003':'研究計画固定',
+            'CTL-004':'限定研究','CTL-005':'モデル研究判断','CTL-006':'最終評価承認'}
+
+def job_snapshot(q,lease):
+    summary=control_queue_summary(q,lease)
+    # The current approved contract is revision 2 and has no new research
+    # tasks. A changed queue requires a new reviewed dispatcher contract.
+    if summary['revision']!=2:
+        raise ValueError('JOB_REVISION_REVIEW_REQUIRED')
+    rows=[]
+    for item in sorted(q['tasks'],key=lambda x:(x['priority'],x['id'])):
+        rows.append({'id':item['id'],'status':item['status'],'priority':item['priority'],
+                     'dependencies':tuple(item.get('depends_on',[]))})
+    return {'revision':summary['revision'],'remote':summary['remote'],'rows':rows,'access':'LOCKED'}
+
+
+def job_decision(snapshot,mode,selected=None):
+    if mode not in JOB_MODES:
+        raise ValueError('JOB_MODE')
+    rows={x['id']:x for x in snapshot['rows']}
+    if selected is not None and selected not in rows:
+        raise ValueError('JOB_ID')
+    ready=[x['id'] for x in snapshot['rows'] if x['status']=='ready' and
+           all(rows[d]['status']=='completed' for d in x['dependencies'])]
+    target=selected if mode=='manual' else (ready[0] if ready else None)
+    reason='NO_AUTHORIZED_JOB'
+    if snapshot['remote']!='OBSERVED_IDLE_NOT_ACQUIRED':
+        reason='REMOTE_BUSY'
+    elif mode=='manual' and target is None:
+        reason='SELECT_TASK'
+    elif target is not None:
+        state=rows[target]['status']
+        reason={'completed':'ALREADY_COMPLETE','blocked':'BLOCKED','approval_required':'OWNER_APPROVAL_REQUIRED',
+                'pending':'NOT_READY','ready':'DISPATCH_REVIEW_REQUIRED'}[state]
+        if state=='ready' and target not in ready:
+            reason='DEPENDENCY_BLOCKED'
+    # Assisted mode may propose an environment diagnostic, never a new
+    # hypothesis. Autonomous mode never treats a blocker as runnable.
+    proposal='CTL-001' if mode=='assisted' and target is None and reason=='NO_AUTHORIZED_JOB' and rows['CTL-001']['status']=='blocked' else None
+    return {'mode':mode,'task':target,'proposal':proposal,'reason':reason,
+            'revision':snapshot['revision'],'dispatch':'LOCKED'}
+
+
+def job_decision_text(result):
+    reasons={'NO_AUTHORIZED_JOB':'許可済みの実行可能課題なし・停止',
+             'REMOTE_BUSY':'共有実行権が使用中・停止','SELECT_TASK':'課題を選択してください',
+             'ALREADY_COMPLETE':'完了済み・再実行なし','BLOCKED':'引き継ぎ等の未解決条件あり',
+             'OWNER_APPROVAL_REQUIRED':'別途オーナー承認が必要','NOT_READY':'準備未完了',
+             'DISPATCH_REVIEW_REQUIRED':'実行契約のレビューが必要','DEPENDENCY_BLOCKED':'依存課題が未完了'}
+    return ('研究ジョブ管理（計画のみ） / revision '+str(result['revision'])+'\n'
+            'モード：'+{'manual':'手動','assisted':'共同研究','autonomous':'自律研究'}[result['mode']]+'\n'
+            '対象：'+(result['task'] or 'なし')+' / '+reasons[result['reason']]+'\n'
+            +('次の提案：CTL-001 独立AI環境の未確認項目のみ確認（研究ではない）\n' if result['proposal'] else '')
+            +'実行ロック中 / 2026年評価なし / 常駐・スケジュール未開始')
+
+
+def job_fetch(api):
+    # Use the live queue and lease, never cached credentials or old task
+    # status. The decision is advisory; no acquire, post or dispatch.
+    _,q=dual_contents(api(DUAL_QUEUE))
+    _,lease=dual_remote_lease(api)
+    return job_snapshot(q,lease)
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -3336,6 +3403,8 @@ def install_runner_controls(owner):
     owner.batch_adapter_btn.pack(side='left',padx=2)
     owner.control_plane_btn=ttk.Button(report_row,text='研究実行管理',command=owner.run_control_plane)
     owner.control_plane_btn.pack(side='left',padx=2)
+    owner.job_manager_btn=ttk.Button(report_row,text='ジョブ管理',command=owner.open_job_manager)
+    owner.job_manager_btn.pack(side='left',padx=2)
     owner.dual_guard_btn=ttk.Button(report_row,text='排他・再開テスト',command=owner.run_dual_guard)
     owner.dual_guard_btn.pack(side='left',padx=2)
     owner.diag_btn=ttk.Button(report_row,text='デバッグ報告',command=owner.open_diagnostics)
@@ -3429,6 +3498,87 @@ class DataDesktop(UpdateDesktop):
                 self.log('接続検査報告のコピーに失敗しました。')
         threading.Thread(target=run,daemon=False).start()
         self.root.after(150,poll)
+
+    def open_job_manager(self):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        results=queue.Queue()
+        def run():
+            try:
+                results.put(job_fetch(lambda endpoint:dual_api(endpoint,token=token)))
+            except Exception:
+                results.put(None)
+        def poll():
+            try:
+                snapshot=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if snapshot is None:
+                self.log('ジョブ管理：キューまたは共有実行権を確認できないため停止。')
+                return
+            self.show_job_manager(snapshot)
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
+    def show_job_manager(self,snapshot):
+        win=tk.Toplevel(self.root)
+        self.folder_dialog=win
+        win.title('研究ジョブ管理（計画・選択）')
+        win.transient(self.root)
+        win.geometry('670x460')
+        pane=ttk.Frame(win,padding=12)
+        pane.pack(fill='both',expand=True)
+        ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
+        modes=ttk.Frame(pane)
+        modes.pack(fill='x',pady=8)
+        mode=tk.StringVar(value='manual')
+        output=tk.StringVar()
+        table=ttk.Treeview(pane,columns=('id','name','status'),show='headings',height=6,selectmode='browse')
+        for col,title,width in (('id','課題ID',90),('name','研究課題',220),('status','状態',190)):
+            table.heading(col,text=title)
+            table.column(col,width=width,stretch=True)
+        state_labels={'blocked':'環境・条件待ち','completed':'完了','approval_required':'承認待ち',
+                      'pending':'準備待ち','ready':'キュー上の準備完了'}
+        for row in snapshot['rows']:
+            table.insert('','end',iid=row['id'],values=(row['id'],JOB_LABELS[row['id']],state_labels[row['status']]))
+        def refresh(*_):
+            selected=table.selection()
+            result=job_decision(snapshot,mode.get(),selected[0] if selected else None)
+            output.set(job_decision_text(result))
+        for value,label in (('manual','手動'),('assisted','共同研究'),('autonomous','自律研究')):
+            ttk.Radiobutton(modes,text=label,value=value,variable=mode,command=refresh).pack(side='left',padx=8)
+        table.pack(fill='x')
+        table.bind('<<TreeviewSelect>>',refresh)
+        ttk.Label(pane,textvariable=output,justify='left',wraplength=620).pack(anchor='w',pady=10)
+        ttk.Label(pane,text='取得時点の表示です。最新状態は閉じて再取得してください。').pack(anchor='w')
+        bar=ttk.Frame(pane)
+        bar.pack(side='bottom',fill='x')
+        def close():
+            self.folder_dialog=None
+            win.destroy()
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(output.get())
+            self.log('ジョブ計画をコピーしました。研究は未実行です。')
+        ttk.Button(bar,text='計画をコピー',command=copy).pack(side='left')
+        ttk.Button(bar,text='閉じる',command=close).pack(side='right')
+        win.protocol('WM_DELETE_WINDOW',close)
+        refresh()
+        win.grab_set()
 
     def run_control_plane(self):
         if self.closing or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
