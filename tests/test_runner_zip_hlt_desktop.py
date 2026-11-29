@@ -294,9 +294,19 @@ def _process_recovery_worker(root, pipe):
     def forbidden(*args,**kwargs):raise AssertionError('unexpected calculation')
     runtime['pilot_compare']=forbidden
     link=desktop.DesktopLink(owner,runtime,vault_factory=FixtureVault,now=lambda:101)
+    # Expose only artificial test listener bind errors, never production data.
+    original_start=desktop.ListenerLifecycle.start
+    errors=[]
+    def observed_start(lifecycle):
+        try:return original_start(lifecycle)
+        except OSError as exc:
+            errors.append((type(exc).__name__,exc.errno,getattr(exc,'winerror',None)))
+            raise
+    desktop.ListenerLifecycle.start=observed_start
     try:
         link.poll()
-        pipe.send((os.getpid(),link.blocks_update(),link.status))
+        pipe.send((os.getpid(),link.blocks_update() and not link.blocked,
+            link.status+(' / fixture bind error '+str(errors) if errors else '')))
         while not pipe.poll(.05):
             link.poll()
         if pipe.recv()!='close':raise AssertionError('unexpected control')
