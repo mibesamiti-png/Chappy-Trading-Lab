@@ -1,0 +1,137 @@
+"""Read-only inspection of a user-selected legacy research backup.
+No extraction, path resolution from private metadata, migration, lease or execution.
+The report is deliberately status-only; a backup is not the authoritative DB.
+"""
+import datetime as dt
+import json
+import re
+import sqlite3
+import stat
+import zipfile
+
+REGISTRY = "work/ctl_checkout/.local/registry.json"
+CATALOG = "work/ctl_private/catalog.json"
+GUARD = "work/ctl_private/run_guard.sqlite"
+TASKS = {"CTL-002", "CTL-003", "CTL-004", "CTL-005"}
+MAX_MEMBER = 1024 * 1024
+MAX_DB = 16 * 1024 * 1024
+
+
+class PreflightBlocked(ValueError):
+    pass
+
+
+def _require(condition, reason):
+    if not condition:
+        raise PreflightBlocked(reason)
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for k, v in pairs:
+        _require(k not in result, "DUPLICATE_JSON_KEY")
+        result[k] = v
+    return result
+
+
+def _json(raw):
+    return json.loads(raw, object_pairs_hook=_unique_pairs,
+                      parse_constant=lambda _: _require(False, "INVALID_JSON_NUMBER"))
+
+
+def _read_member(archive, name, limit):
+    matches = [item for item in archive.infolist() if item.filename == name]
+    _require(len(matches) == 1, "MISSING_OR_DUPLICATE_MEMBER")
+    entry = matches[0]
+    mode = stat.S_IFMT(entry.external_attr >> 16)
+    _require(not entry.is_dir() and mode in (0, stat.S_IFREG)
+             and not (entry.flag_bits & 1) and 0 < entry.file_size <= limit,
+             "UNSUPPORTED_MEMBER")
+    with archive.open(entry) as stream:
+        raw = stream.read(limit + 1)
+    _require(len(raw) == entry.file_size <= limit, "MEMBER_SIZE_MISMATCH")
+    return raw
+
+
+def _datetime(value):
+    _require(type(value) is str, "INVALID_TIMESTAMP")
+    parsed = dt.datetime.fromisoformat(value)
+    _require(parsed.tzinfo is not None, "INVALID_TIMESTAMP")
+
+
+def _inspect_database(raw):
+    _require(raw.startswith(b"SQLite format 3\x00"), "INVALID_DATABASE")
+    conn = sqlite3.connect(":memory:")
+    try:
+        # No temporary file and no connection to the archived path.
+        conn.deserialize(raw)
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        objects = conn.execute("SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        _require(set(objects) == {("table", "guard"), ("table", "completed")},
+                 "UNEXPECTED_DATABASE_OBJECTS")
+        for table, expected in (("guard", ["id","owner","status","deadline","checkpoint"]),
+                                ("completed", ["task","revision","owner","finished"])):
+            columns = conn.execute("PRAGMA table_info(" + table + ")").fetchall()
+            _require([c[1] for c in columns] == expected, "UNEXPECTED_DATABASE_SCHEMA")
+        _require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                 "DATABASE_INTEGRITY")
+        rows = conn.execute("SELECT id,owner,status,deadline,checkpoint FROM guard").fetchall()
+        _require(len(rows) == 1 and rows[0][0] == 1 and rows[0][2] == "released",
+                 "GUARD_NOT_RELEASED")
+        _, owner, _, deadline, checkpoint = rows[0]
+        _require(type(owner) is str and bool(owner) and type(checkpoint) is str,
+                 "INVALID_GUARD")
+        _datetime(deadline)
+        _require(type(_json(checkpoint)) is dict, "INVALID_CHECKPOINT")
+        counts = dict.fromkeys(sorted(TASKS), 0)
+        seen = set()
+        for task, revision, owner, finished in conn.execute(
+                "SELECT task,revision,owner,finished FROM completed"):
+            _require(task in TASKS and type(revision) is str and bool(revision)
+                     and type(owner) is str and bool(owner)
+                     and (task, revision) not in seen, "INVALID_COMPLETION")
+            _datetime(finished)
+            seen.add((task, revision))
+            counts[task] += 1
+        _require(all(counts.values()), "MISSING_COMPLETED_TASK")
+        return counts
+    finally:
+        conn.close()
+
+
+def inspect_backup(path):
+    """Return safe counts only. Never interprets stored paths as local access grants."""
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            names = archive.namelist()
+            _require(not any(GUARD + suffix in names for suffix in ("-wal", "-shm", "-journal")),
+                     "DATABASE_SIDECAR_PRESENT")
+            registry = _json(_read_member(archive, REGISTRY, MAX_MEMBER))
+            catalog = _json(_read_member(archive, CATALOG, MAX_MEMBER))
+            _require(type(registry) is dict and set(registry) == {"private_catalog","shared_guard","readme"}
+                     and all(type(v) is str and v for v in registry.values()), "INVALID_REGISTRY")
+            _require(type(catalog) is dict and catalog.get("active_automation") is False
+                     and type(catalog.get("holdout")) is str
+                     and catalog["holdout"].startswith("sealed;"), "RESEARCH_SCOPE_UNVERIFIED")
+            artifacts = catalog.get("artifacts")
+            _require(type(artifacts) is dict and 0 < len(artifacts) <= 10000, "INVALID_CATALOG")
+            for entry in artifacts.values():
+                _require(type(entry) is dict and set(entry) == {"path","sha256","size"}
+                         and type(entry["path"]) is str and bool(entry["path"])
+                         and type(entry["size"]) is int and entry["size"] >= 0
+                         and type(entry["sha256"]) is str
+                         and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]) is not None,
+                         "INVALID_ARTIFACT_METADATA")
+            counts = _inspect_database(_read_member(archive, GUARD, MAX_DB))
+        return {"status":"BACKUP_METADATA_VERIFIED", "artifact_references":len(artifacts),
+                "completion_counts":counts, "completion_total":sum(counts.values()),
+                "checkpoint":"PRESENT", "archived_guard":"RELEASED",
+                "live_identity":"UNVERIFIED", "artifact_contents":"UNVERIFIED",
+                "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
+    except PreflightBlocked:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        # Never expose private paths, SQLite contents or exception payloads.
+        raise PreflightBlocked("BACKUP_UNREADABLE_OR_INVALID") from None
