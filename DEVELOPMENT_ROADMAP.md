@@ -1,3 +1,7 @@
+## Installed update observation (2026-11-29 JST)
+After publication, the existing user-PC Runner window changed to v0.8.50 without this Work invoking an update action. The Hub window was replaced, its installation marker changed 22 -> 23, and installed app/integrated_ui.py SHA256 is 6fb14e3946718355ad21a9537132c6d35773560fb77e3c7c1c6ca3cfd2b11e08, exactly the published payload. Existing installed Hub updater text matches the reviewed updater after line-ending normalization. These observations establish update/application launch evidence only: new HLT consent, saved active-grant restoration, live pairing, provider judgment and installed two-cycle UX acceptance remain OPEN. No setup/approval or paid API action was performed.
+Hub publication CI46246579435 succeeded including existing integrated validation, package construction and Linux Docker regression. Lab signed release remains 175fee5d6e79379161147549e573a7634eccbabe; Hub manifest publication 348a6c152d0e61c22338f7b807a1164d36c0a40b pins d90922177b4e71e23bf1c95cef3ba75f6832f52e. Routine required owner operations during observed updates: 0. D3/CTL-001 remains blocked; 2026/D6 locked.
+
 ## 現在の参考推定（実機受入率ではない）
 D0 100 / D1 80 / D2 50 / D3 40（BLOCKED） / D4 80 / D5 60 / D6 0（別承認までLOCKED） / D7 40。D6を除く等重み参考平均64.3%。正式に閉じたゲートはD0のみ。Hub本体75%・HLT参考62.5%とは独立し、相互に足し合わせない。
 
