@@ -201,6 +201,34 @@ def _regular_identity(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _windows_open_identity(fd):
+    # Windows CRT fstat and path lstat can expose different inode/device
+    # metadata. Use the native 128-bit identity on the actual open handles.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume", ctypes.c_ulonglong),
+                    ("identifier", ctypes.c_ubyte * 16)]
+
+    class AttributeTagInfo(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    query.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+    identity = FileIdInfo()
+    attributes = AttributeTagInfo()
+    for kind, value in ((18, identity), (9, attributes)):
+        if not query(handle, kind, ctypes.byref(value), ctypes.sizeof(value)):
+            raise OSError(ctypes.get_last_error(), "Windows file identity unavailable")
+    _require(not attributes.attributes & 0x400 and any(identity.identifier),
+             "ORIGIN_UNSUPPORTED_FILE")
+    return identity.volume, bytes(identity.identifier)
+
+
 def _read_origin_file(path, limit):
     # Only caller-selected, already-authorized local paths. Never follow a
     # registry reference, create a directory, or open an SQLite connection.
@@ -210,13 +238,30 @@ def _read_origin_file(path, limit):
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as stream:
-        _require(_regular_identity(os.fstat(stream.fileno())) == before,
-                 "ORIGIN_CHANGED")
+        opened = _regular_identity(os.fstat(stream.fileno()))
+        if os.name == "nt":
+            # Compare same-API observations, not incompatible path/CRT IDs.
+            _require(opened[2] == before[2], "ORIGIN_CHANGED")
+            identity = _windows_open_identity(stream.fileno())
+        else:
+            _require(opened == before, "ORIGIN_CHANGED")
+            identity = None
         raw = stream.read(limit + 1)
         _require(len(raw) == before[2] and
-                 _regular_identity(os.fstat(stream.fileno())) == before and
+                 _regular_identity(os.fstat(stream.fileno())) == opened and
                  _regular_identity(path.lstat()) == before, "ORIGIN_CHANGED")
-    return before, raw
+        if os.name == "nt":
+            # Reopen the path while the original handle is still live.
+            # Never accept a different object merely because sizes match.
+            other = os.open(path, flags)
+            try:
+                _require(_windows_open_identity(other) == identity and
+                         _windows_open_identity(stream.fileno()) == identity and
+                         _regular_identity(os.fstat(other)) == opened and
+                         _regular_identity(path.lstat()) == before, "ORIGIN_CHANGED")
+            finally:
+                os.close(other)
+    return before + (identity,), raw
 
 
 def _no_sidecars(path):

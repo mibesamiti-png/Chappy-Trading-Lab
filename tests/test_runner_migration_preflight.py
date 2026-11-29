@@ -184,6 +184,20 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_CHANGED"):
                 p.compare_origin_files(self.path, **paths)
 
+    @unittest.skipUnless(sys.platform == "win32", "native Windows file identity")
+    def test_native_windows_identity_change_rejected(self):
+        self.make()
+        paths = self.origin_files()
+        original = p._windows_open_identity
+        calls = []
+        def different(fd):
+            result = original(fd)
+            calls.append(result)
+            return (result[0], b"X" * 16) if len(calls) == 2 else result
+        with patch.object(p, "_windows_open_identity", side_effect=different):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_CHANGED"):
+                p.compare_origin_files(self.path, **paths)
+
     def test_origin_missing_path_is_not_created(self):
         self.make()
         paths = self.origin_files()
