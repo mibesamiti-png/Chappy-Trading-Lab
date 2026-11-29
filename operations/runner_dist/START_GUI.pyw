@@ -3426,7 +3426,103 @@ def handoff_job_text(record):
             '完了済み人工ジョブ・CTL-002〜005・全件検査は再実行しないこと。\n'
             'アクセス不能なら停止。新規研究・市場本体読取・2026年評価・定期実行・実行権取得は禁止。\n'
             'PASS / FAIL / UNVERIFIEDを項目別に報告し、私有パス・認証情報・数値結果を除外してください。\n'
-            'この依頼は研究承認ではありません。CTL-001は未完了のままです。')
+            'この依頼は研究承認ではありません。CTL-001は未完了のままです。\n'
+            '回答は次のJSONのみ。各値をPASS / FAIL / UNVERIFIEDに変更し、キーとrequest_idは変更しないでください。\n'
+            +json.dumps(handoff_result_template(record),ensure_ascii=False,indent=2))
+
+
+HANDOFF_RESULT_FILE='fresh_agent_result.local.json'
+HANDOFF_CHECKS=('independent_session','private_artifacts','checkpoint','source_identity',
+                'common_guard_identity','dependencies','completed_revisions')
+HANDOFF_CHECK_LABELS={'independent_session':'独立AIセッション','private_artifacts':'既存の私有成果',
+                      'checkpoint':'保存済みチェックポイント','source_identity':'元ZIP同一性の既存証拠',
+                      'common_guard_identity':'元Workとランナーの共通DB同一性',
+                      'dependencies':'通常権限の依存ライブラリ','completed_revisions':'完了済み研究の認識'}
+
+
+def handoff_request_id(record):
+    return hashlib.sha256(json.dumps(record,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def handoff_result_template(record):
+    return {'schema':1,'contract':HANDOFF_JOB_CONTRACT,'request_id':handoff_request_id(record),
+            'checks':{key:'UNVERIFIED' for key in HANDOFF_CHECKS}}
+
+
+def handoff_result_validate(raw,record):
+    if type(raw) is not str or not 1<=len(raw)<=4096:
+        raise ValueError('RESULT_SIZE')
+    def unique(pairs):
+        obj={}
+        for key,value in pairs:
+            if key in obj:
+                raise ValueError('RESULT_DUPLICATE_KEY')
+            obj[key]=value
+        return obj
+    result=json.loads(raw,object_pairs_hook=unique)
+    template=handoff_result_template(record)
+    if (type(result) is not dict or set(result)!=set(template) or type(result['schema']) is not int or
+            any(result[key]!=template[key] for key in ('schema','contract','request_id')) or
+            type(result['checks']) is not dict or set(result['checks'])!=set(HANDOFF_CHECKS) or
+            any(type(value) is not str or value not in ('PASS','FAIL','UNVERIFIED') for value in result['checks'].values())):
+        raise ValueError('RESULT_CONTRACT')
+    return result
+
+
+def handoff_result_evaluate(result):
+    checks=result['checks']
+    return {'state':'REVIEW_REQUIRED' if all(v=='PASS' for v in checks.values()) else 'BLOCKED',
+            'provenance':'OWNER_IMPORTED_AGENT_REPORT_UNVERIFIED','result':result,
+            'research_access':'LOCKED','holdout':'LOCKED','schedule':'NOT_STARTED'}
+
+
+def handoff_result_saved(parent,record):
+    dest=parent/HANDOFF_RESULT_FILE
+    if not dest.exists():
+        return None
+    saved=resume_read(dest)
+    result=handoff_result_validate(json.dumps(saved.get('result')),record)
+    if saved!=handoff_result_evaluate(result):
+        raise ValueError('RESULT_SAVED_MISMATCH')
+    return saved
+
+
+def handoff_result_import(parent,api,raw,approved=False):
+    if approved is not True:
+        raise ValueError('RESULT_APPROVAL_REQUIRED')
+    parent=local_folder(str(parent))
+    record=resume_read(parent/HANDOFF_JOB_FILE)
+    result=handoff_result_validate(raw,record)
+    live=job_fetch(api)
+    if (record!=handoff_job_record(live) or
+            not handoff_job_allowed(job_decision(live,'manual','CTL-001'))):
+        raise ValueError('RESULT_STALE_REQUEST')
+    expected=handoff_result_evaluate(result)
+    prior=handoff_result_saved(parent,record)
+    if prior is not None:
+        if prior!=expected:
+            raise ValueError('RESULT_ALREADY_RECORDED')
+        return prior
+    dest=parent/HANDOFF_RESULT_FILE
+    try:
+        with dest.open('xb') as f:
+            f.write(json.dumps(expected,sort_keys=True).encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        pass
+    if handoff_result_saved(parent,record)!=expected:
+        raise ValueError('RESULT_SAVED_MISMATCH')
+    return expected
+
+
+def handoff_result_text(saved):
+    checks=saved['result']['checks']
+    lines=['CTL-001 外部AI報告（自己申告・未独立検証）']
+    lines.extend(HANDOFF_CHECK_LABELS[key]+'：'+checks[key] for key in HANDOFF_CHECKS)
+    lines.append('判定：'+('全項目PASS申告・証拠レビュー待ち' if saved['state']=='REVIEW_REQUIRED' else '未解決項目あり・停止'))
+    lines.append('CTL-001未完了 / 研究実行ロック中 / 2026年評価なし / スケジュールなし')
+    return '\n'.join(lines)
 
 
 def install_runner_controls(owner):
@@ -3602,11 +3698,25 @@ class DataDesktop(UpdateDesktop):
         self.root.after(150,poll)
 
     def show_job_manager(self,snapshot):
+        parent=Path(self.path).parent
+        request=None
+        saved=None
+        invalid=False
+        try:
+            if (parent/HANDOFF_JOB_FILE).exists():
+                request=resume_read(parent/HANDOFF_JOB_FILE)
+                if request!=handoff_job_record(snapshot):
+                    raise ValueError('RESULT_STALE_REQUEST')
+                saved=handoff_result_saved(parent,request)
+            elif (parent/HANDOFF_RESULT_FILE).exists():
+                raise ValueError('RESULT_MISSING_REQUEST')
+        except Exception:
+            invalid=True
         win=tk.Toplevel(self.root)
         self.folder_dialog=win
         win.title('研究ジョブ管理（計画・選択）')
         win.transient(self.root)
-        win.geometry('700x500')
+        win.geometry('730x540')
         pane=ttk.Frame(win,padding=12)
         pane.pack(fill='both',expand=True)
         ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
@@ -3629,7 +3739,7 @@ class DataDesktop(UpdateDesktop):
             result=decision()
             output.set(job_decision_text(result))
             if 'issue' in locals_ref:
-                locals_ref['issue'].configure(state='normal' if handoff_job_allowed(result) else 'disabled')
+                locals_ref['issue'].configure(state='normal' if handoff_job_allowed(result) and not invalid and saved is None else 'disabled')
         locals_ref={}
         for value,label in (('manual','手動'),('assisted','共同研究'),('autonomous','自律研究')):
             ttk.Radiobutton(modes,text=label,value=value,variable=mode,command=refresh).pack(side='left',padx=8)
@@ -3637,6 +3747,10 @@ class DataDesktop(UpdateDesktop):
         table.bind('<<TreeviewSelect>>',refresh)
         ttk.Label(pane,textvariable=output,justify='left',wraplength=620).pack(anchor='w',pady=10)
         ttk.Label(pane,text='取得時点の表示です。最新状態は閉じて再取得してください。').pack(anchor='w')
+        status='保存状態不整合・停止' if invalid else (
+            ('報告受理済み：'+saved['state']) if saved is not None else
+            ('依頼保存済み：外部AI結果待ち' if request is not None else '依頼未発行'))
+        ttk.Label(pane,text=status).pack(anchor='w',pady=4)
         bar=ttk.Frame(pane)
         bar.pack(side='bottom',fill='x')
         def close():
@@ -3660,6 +3774,24 @@ class DataDesktop(UpdateDesktop):
             self.dispatch_handoff_job(snapshot,chosen_mode,chosen)
         locals_ref['issue']=ttk.Button(bar,text='引き継ぎ依頼を発行',command=issue_request,state='disabled')
         locals_ref['issue'].pack(side='left',padx=6)
+        def accept_result():
+            try:
+                raw=self.root.clipboard_get()
+                handoff_result_validate(raw,request)
+            except Exception:
+                messagebox.showerror('結果取込','依頼と一致するJSON回答のみをコピーしてください。',parent=win)
+                return
+            if not messagebox.askyesno('外部AI報告','報告を未検証の自己申告として保存します。研究承認・実行は行いません。',parent=win):
+                return
+            close()
+            self.import_handoff_result(raw)
+        if not invalid and request is not None and saved is None:
+            ttk.Button(bar,text='結果を貼付・保存',command=accept_result).pack(side='left',padx=6)
+        elif not invalid and saved is not None:
+            def copy_saved():
+                self.root.clipboard_clear()
+                self.root.clipboard_append(handoff_result_text(saved))
+            ttk.Button(bar,text='保存結果をコピー',command=copy_saved).pack(side='left',padx=6)
         ttk.Button(bar,text='閉じる',command=close).pack(side='right')
         win.protocol('WM_DELETE_WINDOW',close)
         refresh()
@@ -3704,6 +3836,48 @@ class DataDesktop(UpdateDesktop):
                 self.root.clipboard_append(report)
             except tk.TclError:
                 self.log('コピーできませんでした。既存依頼は保存済みです。')
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
+    def import_handoff_result(self,raw):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        parent=Path(self.path).parent
+        results=queue.Queue()
+        def run():
+            try:
+                saved=handoff_result_import(parent,lambda endpoint:dual_api(endpoint,token=token),raw,approved=True)
+                results.put(handoff_result_text(saved))
+            except Exception:
+                results.put(None)
+        def poll():
+            try:
+                report=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if report is None:
+                self.log('結果取込停止：依頼・JSON契約・最新状態・保存済み結果を確認してください。')
+                return
+            self.log(report)
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(report)
+            except tk.TclError:
+                self.log('結果コピーに失敗。保存済み報告は維持。')
         threading.Thread(target=run,daemon=False).start()
         self.root.after(150,poll)
 
