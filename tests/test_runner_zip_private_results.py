@@ -38,3 +38,53 @@ class PrivateResultTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'CONTROLLER_SIZE'):
                 save_result(root,'a'*32,'b'*32+'-1','c'*64,{'value':'x'*9000})
             self.assertEqual(list(root.rglob('*.json')),[])
+
+
+    def test_type_confusion_and_binding_schema_fail_closed(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            run='a'*32;job='b'*32+'-1';input_id='c'*64
+            value={'count':1,'nested':{'valid':False}}
+            binding=save_result(root,run,job,input_id,value)
+            obj=next((root/'private_runner_results.local/objects').glob('*.json'))
+            bp=next((root/'private_runner_results.local/bindings').glob('*.json'))
+            original=obj.read_bytes()
+            for changed in ({'count':True,'nested':{'valid':False}},
+                            {'count':1.0,'nested':{'valid':False}},
+                            {'count':1,'nested':{'valid':0}}):
+                obj.write_text(json.dumps(changed))
+                before=obj.read_bytes()
+                with self.assertRaisesRegex(ValueError,'PRIVATE_RESULT_HASH'):
+                    save_result(root,run,job,input_id,value)
+                with self.assertRaisesRegex(ValueError,'PRIVATE_RESULT_HASH'):
+                    read_result(root,run,job,input_id)
+                self.assertEqual(obj.read_bytes(),before)
+            obj.write_bytes(original)
+            for changed in (dict(binding,schema=True),dict(binding,extra='unexpected')):
+                bp.write_text(json.dumps(changed))
+                before=bp.read_bytes()
+                with self.assertRaisesRegex(ValueError,'PRIVATE_RESULT_REBIND'):
+                    save_result(root,run,job,input_id,value)
+                with self.assertRaisesRegex(ValueError,'PRIVATE_RESULT_BINDING'):
+                    read_result(root,run,job,input_id)
+                self.assertEqual(bp.read_bytes(),before)
+
+    def test_missing_bound_object_is_not_recreated_but_exact_orphan_adoption_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            run='a'*32;job='b'*32+'-1';input_id='c'*64;value={'count':7}
+            binding=save_result(root,run,job,input_id,value)
+            obj=next((root/'private_runner_results.local/objects').glob('*.json'))
+            bp=next((root/'private_runner_results.local/bindings').glob('*.json'))
+            original=obj.read_bytes();bound=bp.read_bytes()
+            obj.unlink()
+            with self.assertRaises(FileNotFoundError):
+                save_result(root,run,job,input_id,value)
+            self.assertFalse(obj.exists())
+            self.assertEqual(bp.read_bytes(),bound)
+            # Model interruption after saving object, before binding.
+            obj.write_bytes(original);bp.unlink()
+            self.assertEqual(save_result(root,run,job,input_id,value),binding)
+            self.assertEqual(obj.read_bytes(),original)
+            self.assertEqual(bp.read_bytes(),bound)
