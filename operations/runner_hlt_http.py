@@ -40,7 +40,8 @@ class _Handler(BaseHTTPRequestHandler):
         expected_host = '127.0.0.1:%d' % self.server.server_port
         headers = self.headers
         lengths = headers.get_all('Content-Length', [])
-        if (self.path != '/hlt/v1/rpc' or
+        if (self.requestline.split()[1:2] != ['/hlt/v1/rpc'] or
+                self.path != '/hlt/v1/rpc' or
                 headers.get_all('Host', []) != [expected_host] or
                 headers.get_all('Content-Type', []) != ['application/json'] or
                 any(headers.get_all(name, []) for name in
