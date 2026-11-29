@@ -51,6 +51,81 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(sorted(x.name for x in self.root.iterdir()), ["backup.zip", "fixture.sqlite"])
 
+    def comparison_pair(self):
+        self.make()
+        first = self.path
+        self.path = self.root / "candidate.zip"
+        return first
+
+    def mutate_db(self, sql):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute(sql)
+            c.commit()
+            self.raw = c.serialize()
+        finally:
+            c.close()
+
+    def test_identical_snapshots_do_not_prove_freshness_or_authority(self):
+        first = self.comparison_pair()
+        self.make()
+        before = (first.read_bytes(), self.path.read_bytes())
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_METADATA_MATCH")
+        self.assertEqual(set(result["checks"].values()), {"MATCH"})
+        for key in ("freshness","live_identity","artifact_contents","old_writer_retirement"):
+            self.assertEqual(result[key], "UNVERIFIED")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+        self.assertEqual((first.read_bytes(), self.path.read_bytes()), before)
+
+    def test_same_count_different_completion_refused(self):
+        first = self.comparison_pair()
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["backup_completion_total"], result["candidate_completion_total"])
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["completions"], "DIFFERENT")
+
+    def test_changed_checkpoint_detected(self):
+        first = self.comparison_pair()
+        self.mutate_db("UPDATE guard SET checkpoint='{}'")
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["guard"], "DIFFERENT")
+
+    def test_changed_registry_and_catalog_detected(self):
+        first = self.comparison_pair()
+        self.registry["shared_guard"] = "DIFFERENT_PRIVATE_REFERENCE"
+        self.catalog["artifacts"]["fake"]["sha256"] = "b"*64
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["registry"], "DIFFERENT")
+        self.assertEqual(result["checks"]["catalog"], "DIFFERENT")
+        self.assertNotIn("DIFFERENT_PRIVATE_REFERENCE", json.dumps(result))
+
+    def test_metadata_numeric_types_are_not_equal(self):
+        first = self.comparison_pair()
+        self.catalog["extra"] = 1
+        self.make()
+        second = self.path
+        self.path = self.root / "third.zip"
+        self.catalog["extra"] = True
+        self.make()
+        result = p.compare_backups(second, self.path)
+        self.assertEqual(result["checks"]["catalog"], "DIFFERENT")
+
+    def test_invalid_second_snapshot_fails_closed(self):
+        first = self.comparison_pair()
+        self.make([(p.GUARD+"-wal", b"fixture")])
+        with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
+            p.compare_backups(first, self.path)
+
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
         with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
