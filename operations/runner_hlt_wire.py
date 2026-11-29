@@ -54,7 +54,8 @@ def decode(raw):
     if type(obj) is not dict:
         raise ValueError('HLT_OBJECT')
     # Reject finite-looking numeric spellings that overflow to infinity.
-    canonical(obj)
+    if len(canonical(obj)) > LIMIT:
+        raise ValueError('HLT_SIZE')
     return obj
 
 
@@ -102,7 +103,7 @@ def verify_request(raw, *, key, pairing_id, session_id, now):
             not _hex(pairing_id, 32) or not _hex(session_id, 32) or
             unsigned['pairing_id'] != pairing_id or unsigned['session_id'] != session_id or
             not _hex(unsigned['request_id'], 32) or
-            type(now) is not int or not _positive(unsigned['issued']) or
+            type(now) is not int or not _positive(unsigned['issued']) or unsigned['issued'] > 2**63-1 or
             abs(now - unsigned['issued']) > 60 or
             type(unsigned['op']) is not str or unsigned['op'] not in OPS):
         raise ValueError('HLT_BINDING')
