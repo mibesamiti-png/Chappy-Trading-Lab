@@ -207,3 +207,72 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('3/40',inactive.status)
         self.assertIn('権限終了',inactive.status)
         self.assertTrue((self.root/cycles.REVOKED).exists())
+
+
+    def test_socket_checkpoint_restart_receipt_and_next_transition(self):
+        """Actual loopback HTTP, original fixed port, saved authority; no live AI."""
+        import hashlib
+        import hmac
+        import http.client
+        import runner_hlt_wire as wire
+        import runner_hlt_journal as journal
+        self.setup()
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        counter=0
+        def request(op,seq=None,body=None):
+            nonlocal counter
+            counter+=1
+            return dict(v=1,kind='request',pairing_id=record['pairing_id'],
+                session_id=record['session_id'],request_id='%032x'%counter,
+                issued=101,op=op,seq=seq,body={} if body is None else body)
+        def http(req,expected=200,discard=False):
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            conn=http.client.HTTPConnection('127.0.0.1',record['port'],timeout=5)
+            try:
+                conn.request('POST','/hlt/v1/rpc',body=raw,
+                    headers={'Content-Type':'application/json'})
+                response=conn.getresponse()
+                self.assertEqual(response.status,expected)
+                payload=response.read()
+            finally:
+                conn.close()
+            if discard or expected!=200:
+                return None
+            result=wire.decode(payload)
+            mac=result.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(result),hashlib.sha256).hexdigest())
+            self.assertEqual(result['request_id'],req['request_id'])
+            self.assertEqual(result['request_sha256'],wire.digest(req))
+            return result['body']
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        self.assertTrue(link.blocks_update(),link.status)
+        first=request('tick',1,{'response':None})
+        # Client intentionally discards the first response, not a new execution.
+        http(first,discard=True)
+        before=journal.status(self.root,record['pairing_id'],record['session_id'])
+        self.assertEqual(before['next_seq'],2)
+        session_bytes=(self.root/cycles.SESSION).read_bytes()
+        self.drain(link)
+        self.assertFalse((self.root/cycles.REVOKED).exists())
+        # Exact same port and pairing; no new setup, no clock or budget reset.
+        restored=self.link();restored.poll();self.addCleanup(lambda:self.drain(restored))
+        self.assertTrue(restored.blocks_update(),restored.status)
+        status=http(request('status'))
+        self.assertTrue(status['authorized'])
+        self.assertEqual(status['next_seq'],2)
+        self.assertEqual(status['last_receipt'],before['last_receipt'])
+        receipt=http(request('receipt',body=before['last_receipt']))
+        self.assertEqual(receipt['state'],'FOUND')
+        self.assertEqual(receipt['result']['state'],'NEED_DECISION')
+        http(first,expected=400)
+        self.assertEqual(http(request('tick',2,{'response':self.f.answer(receipt['result'])}))['state'],'SAVED')
+        self.assertEqual(http(request('status'))['next_seq'],3)
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual((self.root/cycles.SESSION).read_bytes(),session_bytes)
+        self.assertEqual(http(request('stop'))['state'],'STOPPED')
+        self.drain(restored)
+        last=self.link();last.poll()
+        self.assertFalse(last.blocks_update())
+        self.assertIn('2/40',last.status)
+        self.assertTrue((self.root/cycles.REVOKED).exists())
