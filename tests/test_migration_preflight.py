@@ -79,6 +79,7 @@ class PreflightTests(unittest.TestCase):
         try:
             c.deserialize(self.raw)
             c.execute("UPDATE guard SET status='active'")
+            c.commit()
             self.raw = c.serialize()
         finally:
             c.close()
@@ -91,6 +92,7 @@ class PreflightTests(unittest.TestCase):
         try:
             c.deserialize(self.raw)
             c.execute("DELETE FROM completed WHERE task='CTL-002'")
+            c.commit()
             self.raw = c.serialize()
         finally:
             c.close()
