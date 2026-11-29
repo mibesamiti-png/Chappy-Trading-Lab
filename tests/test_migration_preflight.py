@@ -1,5 +1,7 @@
 import json
 import hashlib
+import contextlib
+import io
 import pathlib
 import sqlite3
 import sys
@@ -400,6 +402,34 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(p.PreflightBlocked,"STAGE_ALREADY_EXISTS"):
             p.stage_backup_pair(self.path,outputs,dest,approved=True,
                                 approved_artifacts=list(data))
+
+    def test_local_entry_default_metadata_only_and_explicit_hash(self):
+        outputs,data = self.output_pair()
+        args = ["--work",str(self.path),"--outputs",str(outputs)]
+        for extra, expected in (([],0),(["--verify-registered"],2)):
+            result = io.StringIO()
+            with contextlib.redirect_stdout(result):
+                self.assertEqual(p.local_import_main(args+extra),0)
+            report = json.loads(result.getvalue())
+            self.assertEqual(report["hash_matches"],expected)
+            self.assertEqual(report["execution"],"LOCKED")
+            self.assertNotIn(str(self.root),result.getvalue())
+
+    def test_local_entry_staging_requires_explicit_approval(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        args = ["--work",str(self.path),"--outputs",str(outputs),
+                "--prepare",str(dest),"--verify-registered"]
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args),3)
+        self.assertFalse(dest.exists())
+        self.assertEqual(json.loads(result.getvalue())["reason"],"STAGING_APPROVAL_REQUIRED")
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args+["--approve-staging"]),0)
+        self.assertEqual(json.loads(result.getvalue())["status"],"INERT_BACKUP_BUNDLE_STAGED")
+        self.assertTrue(dest.is_file())
 
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
