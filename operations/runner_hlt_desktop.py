@@ -60,6 +60,68 @@ def provision(root, runtime, queue_record, token, *, now, approved=False, port=P
           session_sha256=digest(session), auth_sha256=auth))
     return root / pairing.NAME
 
+
+TRIALS = 'hlt_trials'
+MAX_TRIALS = 15
+
+def current_root(base):
+    """Append-only trial directories. A missing/partial latest trial never falls back."""
+    base = _directory(base)
+    parent = base / TRIALS
+    if not os.path.lexists(parent):
+        return base
+    parent = _directory(parent)
+    entries = sorted(p.name for p in parent.iterdir())
+    if not entries or len(entries)>MAX_TRIALS or entries != ['trial-%02d'%i for i in range(1,len(entries)+1)]:
+        raise ValueError('HLT_TRIAL_INDEX')
+    for name in entries:
+        _directory(parent/name)
+    return parent/entries[-1]
+
+def previous_closed(root, vault_factory):
+    """Require genuine immutable prior revocation, never reset an expired/unknown grant.
+    A completed session may be explicitly permanently revoked using the existing stop action
+    before starting another trial. No implicit grant recovery or receipt editing.
+    """
+    root = _directory(root)
+    record = pairing.load(root,vault_factory)
+    session = _read(root/cycles.SESSION)
+    if (record is None or record['session_id']!=session.get('session_id') or
+            session.get('scope')!=pairing.SCOPE or session.get('research_access')!='LOCKED' or
+            session.get('holdout')!='LOCKED' or not os.path.lexists(root/CONSENT) or
+            _read(root/CONSENT).get('session_sha256')!=digest(session)):
+        raise ValueError('HLT_PREVIOUS_BINDING')
+    if not os.path.lexists(root/cycles.REVOKED) or _read(root/cycles.REVOKED)!={'session_sha256':digest(session)}:
+        raise ValueError('HLT_PREVIOUS_NOT_REVOKED')
+    journal.status(root,record['pairing_id'],record['session_id'])
+    return True
+
+def provision_next(base, runtime, queue_record, token, *, now, approved=False, port=PORT,
+                   vault_factory=PairingVault):
+    """New independent finite approval. Prior folders, claims, receipts and keys remain untouched.
+    Caller owns the existing desktop common execution lock and must have drained all workers.
+    """
+    if approved is not True:
+        raise ValueError('HLT_SETUP_APPROVAL')
+    base = _directory(base)
+    active = current_root(base)
+    if active==base and not os.path.lexists(base/SETUP):
+        return provision(base,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory)
+    previous_closed(active,vault_factory)
+    parent = base/TRIALS
+    if active==base:
+        parent.mkdir(exist_ok=False)
+        index=1
+    else:
+        index=int(active.name[-2:])+1
+    if index>MAX_TRIALS:
+        raise ValueError('HLT_TRIAL_LIMIT')
+    _directory(parent)
+    target=parent/('trial-%02d'%index)
+    target.mkdir(exist_ok=False)
+    return provision(target,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory)
+
+
 def consent_valid(root, session, token):
     expected = dict(schema=1, scope=pairing.SCOPE,
                     session_sha256=digest(session), auth_sha256=auth_digest(token))
@@ -70,15 +132,18 @@ class DesktopLink:
     def __init__(self, owner, runtime, *, vault_factory=PairingVault, now=None):
         import time
         self.owner, self.runtime = owner, runtime
-        self.root = _directory(Path(owner.path).parent)
+        self.base = _directory(Path(owner.path).parent)
+        root_error=False
+        try:self.root=current_root(self.base)
+        except (ValueError,OSError):self.root=self.base;root_error=True
         self.vault_factory = vault_factory
         self.now = now or (lambda:int(time.time()))
         self.lifecycle = None
         self.attempted = False
-        self.blocked = False
+        self.blocked = root_error
         self.auth_valid = False
         self.expected_token = None
-        self.status = '未設定 / 研究ロック中'
+        self.status = '試験記録要確認 / 自動再作成なし' if root_error else '未設定 / 研究ロック中'
         self.reserved = False
         self.cancel = threading.Event()
 
@@ -127,7 +192,7 @@ class DesktopLink:
         try:
             record = pairing.load(self.root, self.vault_factory)
             if record is None:
-                if os.path.lexists(self.root / SETUP):
+                if self.root!=self.base or os.path.lexists(self.root / SETUP):
                     raise ValueError('HLT_SETUP_INCOMPLETE')
                 return
             session = _read(self.root / cycles.SESSION)
