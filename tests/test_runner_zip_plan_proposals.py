@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
@@ -465,3 +465,98 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.reassess_exchange('send')
         self.assertEqual(self.posts,3)
+
+    def setup_pilot_direct(self,kind='synthetic_method',status='supported'):
+        self.exchange('send')
+        obj=self.proposal()
+        obj['kind']=kind
+        obj['data_scope']='PRE2026_DESCRIPTIVE_ONLY' if kind=='descriptive_research' else 'NONE'
+        self.reply(obj)
+        self.exchange('receive')
+        saved=scope['plan_saved'](self.parent,self.record)
+        cr=scope['critique_record'](self.record,saved)
+        self.critique_exchange('send')
+        response=self.critique_response(cr)
+        response['assessments']=self.assessments(status)
+        self.critique_reply(response)
+        self.critique_exchange('receive')
+        return saved
+
+    def pilot(self,approved=True):
+        return scope['pilot_execute'](self.parent,self.api,approved)
+
+    def test_pilot_real_fixed_comparison(self):
+        self.assertEqual(scope['pilot_compare'](),{'separate_complete_bars':1,'separate_tail_minutes':5,'separate_volume':5,
+            'joined_complete_bars':2,'joined_tail_minutes':0,'joined_volume':10,'joined_cross_boundary_bars':1})
+
+    def test_pilot_direct_and_reuse(self):
+        self.setup_pilot_direct()
+        receipt=self.pilot()
+        self.assertEqual(receipt['state'],'FIXED_FIXTURE_PASS')
+        self.assertEqual(receipt['market_member_reads'],0)
+        self.assertEqual(receipt['proposal_scientific_evaluation'],'NOT_PERFORMED')
+        self.assertEqual(receipt['record']['research_access'],'LOCKED')
+        self.assertEqual(receipt['record']['holdout'],'LOCKED')
+        original=scope['pilot_compare']
+        try:
+            def fail():
+                raise AssertionError('completed pilot must not rerun')
+            scope['pilot_compare']=fail
+            self.assertEqual(self.pilot(),receipt)
+        finally:
+            scope['pilot_compare']=original
+        self.assertEqual(self.posts,2)
+
+    def test_pilot_revised_path(self):
+        _,_,_,_,rr=self.setup_reassess()
+        self.reassess_exchange('send')
+        self.reassess_reply(self.reassess_response(rr))
+        self.reassess_exchange('receive')
+        self.assertEqual(self.pilot()['state'],'FIXED_FIXTURE_PASS')
+        self.assertEqual(self.posts,4)
+
+    def test_pilot_approval_and_descriptive_rejected(self):
+        self.setup_pilot_direct('descriptive_research')
+        for approved in (False,True):
+            with self.assertRaises(ValueError):
+                self.pilot(approved)
+        self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())
+
+    def test_pilot_failed_review_blocks(self):
+        self.setup_pilot_direct(status='failed')
+        with self.assertRaises((ValueError,FileNotFoundError)):
+            self.pilot()
+        self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())
+
+    def test_pilot_local_review_veto(self):
+        saved=self.setup_pilot_direct()
+        scope['plan_review_store'](self.parent,saved,self.assessments('uncertain'))
+        with self.assertRaises(ValueError):
+            self.pilot()
+        self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())
+
+    def test_pilot_interrupted_claim_no_rerun(self):
+        self.setup_pilot_direct()
+        record=scope['pilot_context'](self.parent,self.record)[0]
+        scope['followup_write_once'](self.parent/scope['PLAN_PILOT_START'],record)
+        with self.assertRaises(ValueError):
+            self.pilot()
+        self.assertFalse((self.parent/scope['PLAN_PILOT_RESULT']).exists())
+
+    def test_pilot_remote_review_changed(self):
+        self.setup_pilot_direct()
+        obj=json.loads(self.comments[-1]['body'][len(scope['CRITIQUE_RESULT']):])
+        obj['improvement']='Changed remote review.'
+        self.comments[-1]['body']=scope['CRITIQUE_RESULT']+json.dumps(obj)
+        with self.assertRaises(ValueError):
+            self.pilot()
+        self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())
+
+    def test_pilot_final_uncertain_stops(self):
+        _,_,_,_,rr=self.setup_reassess()
+        self.reassess_exchange('send')
+        self.reassess_reply(self.reassess_response(rr,'uncertain'))
+        self.reassess_exchange('receive')
+        with self.assertRaises(ValueError):
+            self.pilot()
+        self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())

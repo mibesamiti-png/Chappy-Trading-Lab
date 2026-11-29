@@ -4445,6 +4445,147 @@ def reassess_display(result):
             '\n結論：'+obj['conclusion'])
 
 
+
+PLAN_PILOT_START='ctl_plan_synthetic_pilot_start_v1.local.json'
+PLAN_PILOT_RESULT='ctl_plan_synthetic_pilot_result_v1.local.json'
+PLAN_PILOT_PROTOCOL='fixed-session-boundary-comparison-v1'
+
+
+def pilot_digest(obj):
+    return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+
+
+def pilot_context(parent,pr):
+    if resume_read(parent/PLAN_REQUEST_FILE)!=pr:
+        raise ValueError('PILOT_STALE_PLAN')
+    saved=plan_saved(parent,pr)
+    if saved is None:
+        raise ValueError('PILOT_NO_PLAN')
+    cr=critique_record(pr,saved)
+    if resume_read(parent/CRITIQUE_REQUEST_FILE)!=cr:
+        raise ValueError('PILOT_STALE_CRITIQUE')
+    crit=critique_saved(parent,cr,saved)
+    if crit is None:
+        raise ValueError('PILOT_NO_CRITIQUE')
+    local=plan_review_saved(parent,saved)
+    if local is not None and local['state']!='READY_FOR_OWNER_CONSIDERATION':
+        raise ValueError('PILOT_LOCAL_REVIEW_STOP')
+    rv=rs=rr=final=None
+    plan=saved['proposal']
+    if crit['state']!='READY_FOR_OWNER_CONSIDERATION':
+        _,_,rv,rs,rr=reassess_context(parent,pr)
+        if resume_read(parent/REASSESS_REQUEST_FILE)!=rr:
+            raise ValueError('PILOT_STALE_REASSESSMENT')
+        final=reassess_saved(parent,rr,rs)
+        if final is None or final['state']!='READY_FOR_OWNER_CONSIDERATION':
+            raise ValueError('PILOT_FINAL_STOP')
+        plan=rs['response']['proposal']
+    if plan['kind']!='synthetic_method' or plan['data_scope']!='NONE' or plan['max_tests']<1 or plan['budget_minutes']<1:
+        raise ValueError('PILOT_SYNTHETIC_ONLY')
+    record={'schema':1,'protocol':PLAN_PILOT_PROTOCOL,'scope':'SYNTHETIC_INTEGRATION_ONLY',
+            'queue_sha256':pr['queue_sha256'],'proposal_sha256':pilot_digest(plan),
+            'critique_sha256':pilot_digest(crit),'final_review_sha256':pilot_digest(final if final is not None else crit),
+            'local_review_sha256':pilot_digest(local),'comparisons':1,
+            'approval':'EXPLICIT_LOCAL_USER_FIXED_FIXTURE_ONLY','research_access':'LOCKED','holdout':'LOCKED',
+            'scientific_execution':'NOT_AUTHORIZED'}
+    return record,saved,cr,crit,rv,rs,rr,final
+
+
+def pilot_remote(comments,pr,context):
+    _,saved,cr,crit,rv,rs,rr,final=context
+    if final is None:
+        req,remote=critique_scan(comments,cr,saved,pr)
+        if req is None or remote!=crit:
+            raise ValueError('PILOT_REMOTE_CRITIQUE_MISMATCH')
+    else:
+        req,remote=reassess_scan(comments,rr,pr,saved,crit,rv,rs)
+        if req is None or remote!=final:
+            raise ValueError('PILOT_REMOTE_REVIEW_MISMATCH')
+
+
+def pilot_expected():
+    return {'separate_complete_bars':1,'separate_tail_minutes':5,'separate_volume':5,
+            'joined_complete_bars':2,'joined_tail_minutes':0,'joined_volume':10,
+            'joined_cross_boundary_bars':1}
+
+
+def pilot_compare():
+    # Two invented sessions, four and six minutes. Compare the correct
+    # session-aware aggregation against an intentionally naive join.
+    a=[(i,10,10,10,10,1) for i in range(4)]
+    b=[(i,20,20,20,20,1) for i in range(6)]
+    separate=[aggregate_session_rows(rows,len(rows),5) for rows in (a,b)]
+    joined=aggregate_session_rows(a+[(i+4,*row[1:]) for i,row in enumerate(b)],10,5)
+    result={'separate_complete_bars':sum(len(r['bars']) for r in separate),
+            'separate_tail_minutes':sum(r['tail_minutes'] for r in separate),
+            'separate_volume':sum(bar[5] for r in separate for bar in r['bars']),
+            'joined_complete_bars':len(joined['bars']),
+            'joined_tail_minutes':joined['tail_minutes'],
+            'joined_volume':sum(bar[5] for bar in joined['bars']),
+            'joined_cross_boundary_bars':sum(bar[0]<4<bar[0]+5 for bar in joined['bars'])}
+    if result!=pilot_expected():
+        raise ValueError('PILOT_COMPARISON_MISMATCH')
+    return result
+
+
+def pilot_receipt(record,result):
+    if result!=pilot_expected():
+        raise ValueError('PILOT_RESULT_MISMATCH')
+    return {'schema':1,'record':record,'result':result,'state':'FIXED_FIXTURE_PASS',
+            'market_member_reads':0,'holdout_evaluation':'NOT_PERFORMED',
+            'proposal_scientific_evaluation':'NOT_PERFORMED','further_dispatch':'NOT_AUTHORIZED'}
+
+
+def pilot_saved(parent,record):
+    path=parent/PLAN_PILOT_RESULT
+    if not path.exists():
+        return None
+    if resume_read(parent/PLAN_PILOT_START)!=record:
+        raise ValueError('PILOT_START_MISMATCH')
+    receipt=resume_read(path)
+    if receipt!=pilot_receipt(record,receipt['result']):
+        raise ValueError('PILOT_RECEIPT_MISMATCH')
+    return receipt
+
+
+def pilot_execute(parent,api,approved=False):
+    if approved is not True:
+        raise ValueError('PILOT_APPROVAL_REQUIRED')
+    parent=local_folder(str(parent))
+    pr=plan_record(job_fetch(api))
+    context=pilot_context(parent,pr)
+    record=context[0]
+    pilot_remote(api(MAIL_GET),pr,context)
+    if plan_record(job_fetch(api))!=pr or pilot_context(parent,pr)!=context:
+        raise ValueError('PILOT_STATE_CHANGED')
+    prior=pilot_saved(parent,record)
+    if prior is not None:
+        return prior
+    # Exclusive local claim: a crash after claim is not silently retried.
+    marker=parent/PLAN_PILOT_START
+    try:
+        with marker.open('xb') as f:
+            f.write(json.dumps(record,sort_keys=True).encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        raise ValueError('PILOT_ALREADY_STARTED_RECONCILE')
+    if resume_read(marker)!=record:
+        raise ValueError('PILOT_START_MISMATCH')
+    receipt=pilot_receipt(record,pilot_compare())
+    followup_write_once(parent/PLAN_PILOT_RESULT,receipt)
+    if pilot_saved(parent,record)!=receipt:
+        raise ValueError('PILOT_SAVE_MISMATCH')
+    return receipt
+
+
+def pilot_display(receipt):
+    r=receipt['result']
+    return ('人工接続テスト成功：固定1比較 / セッション分離%d本・単純連結%d本・境界混入%d本 / '
+            '市場読取0・封印未評価・提案自体の科学的検証なし。結果保存済み。'%
+            (r['separate_complete_bars'],r['joined_complete_bars'],r['joined_cross_boundary_bars']))
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4760,6 +4901,13 @@ class DataDesktop(UpdateDesktop):
                         if not ci:
                             raise ValueError('CRITIQUE_NO_REQUEST')
                         ttk.Button(critique_bar,text='AI批判評価・改善案（未検証）',command=lambda:messagebox.showinfo('AI批判評価',critique_display(cs),parent=win)).pack(side='left')
+                        def start_pilot():
+                            detail='固定人工データのセッション境界比較を1回実行します。AIの文章は実行せず、提案自体の科学的検証でもありません。市場ZIP・封印データを読みません。保存済みなら再実行しません。'
+                            if messagebox.askyesno('人工接続テストの承認',detail,parent=win):
+                                close()
+                                self.exchange_job_mail('pilot_run')
+                        if cs['state']=='READY_FOR_OWNER_CONSIDERATION' and ps['proposal']['kind']=='synthetic_method':
+                            ttk.Button(critique_bar,text='固定人工接続テスト実行・確認',command=start_pilot).pack(side='left',padx=4)
                         if cs['state'] in ('REVISION_REQUIRED','EVIDENCE_REQUIRED'):
                             rv=revision_record(pr,ps,cs)
                             rp=parent/REVISION_REQUEST_FILE
@@ -4786,6 +4934,8 @@ class DataDesktop(UpdateDesktop):
                                         if not ai:
                                             raise ValueError('REASSESS_NO_REQUEST')
                                         ttk.Button(final_bar,text='最終再評価・停止判定（未検証）',command=lambda:messagebox.showinfo('最終再評価',reassess_display(final_review),parent=win)).pack(side='left')
+                                        if final_review['state']=='READY_FOR_OWNER_CONSIDERATION' and rs['response']['proposal']['kind']=='synthetic_method':
+                                            ttk.Button(final_bar,text='固定人工接続テスト実行・確認',command=start_pilot).pack(side='left',padx=4)
                                     else:
                                         def reassess_action(action):
                                             detail=('公開PR #47へ改訂IDと固定評価依頼を送信します。' if action=='send' else '最終再評価の回答を保存します。')
@@ -4966,7 +5116,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action.startswith('reassess_'):
+                if action=='pilot_run':
+                    results.put(('SAVED',pilot_display(pilot_execute(parent,api,approved=True))))
+                elif action.startswith('reassess_'):
                     results.put(reassess_exchange(parent,api,action[len('reassess_'):],approved=True))
                 elif action.startswith('revision_'):
                     results.put(revision_exchange(parent,api,action[len('revision_'):],approved=True))
