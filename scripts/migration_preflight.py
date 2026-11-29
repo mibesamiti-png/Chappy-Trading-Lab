@@ -537,3 +537,62 @@ def stage_backup_pair(work_path, outputs_path, destination, *,
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
         raise PreflightBlocked("BUNDLE_UNAVAILABLE_OR_INCOMPLETE") from None
+
+
+def local_import_main(argv=None):
+    """Local qualification entry point; never register or activate research.
+
+    A whole registered-output scope is an explicit operator choice, not
+    implied by selecting the archives. No network or arbitrary commands.
+    """
+    import argparse
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            # Avoid echoing caller-supplied private file paths.
+            self.exit(2, "INVALID_LOCAL_IMPORT_ARGUMENTS\n")
+
+    parser = Parser(description="Prepare and verify a locked legacy research backup.")
+    parser.add_argument("--work", required=True)
+    parser.add_argument("--outputs", required=True)
+    parser.add_argument("--verify-registered", action="store_true",
+                        help="Approve opaque hashing of all reviewed registered outputs")
+    parser.add_argument("--prepare", metavar="PRIVATE_CTL_BUNDLE")
+    parser.add_argument("--approve-staging", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        _require(bool(args.prepare) == args.approve_staging,
+                 "STAGING_APPROVAL_REQUIRED")
+        _require(not args.prepare or args.verify_registered,
+                 "FULL_ARTIFACT_SCOPE_REQUIRED")
+        scope = ()
+        if args.verify_registered:
+            with zipfile.ZipFile(args.work) as work:
+                _, _, _, artifacts = _pair_metadata(work)
+                # Explicit local operator approval for this reviewed backup
+                # convention. No unregistered members, source market archive,
+                # or dependency code is selected.
+                scope = tuple(sorted(artifacts))
+        if args.prepare:
+            report = stage_backup_pair(args.work,args.outputs,args.prepare,
+                                       approved_artifacts=scope,approved=True)
+        else:
+            report = inspect_output_backup(args.work,args.outputs,
+                                           approved_artifacts=scope)
+        print(json.dumps(report,sort_keys=True,ensure_ascii=True))
+        return 0
+    except PreflightBlocked as exc:
+        print(json.dumps({"status":"BLOCKED","reason":str(exc),
+                          "authority":"NONE","execution":"LOCKED",
+                          "holdout":"LOCKED","migration":"NOT_PERFORMED"}))
+        return 3
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        print(json.dumps({"status":"BLOCKED","reason":"LOCAL_IMPORT_UNAVAILABLE",
+                          "authority":"NONE","execution":"LOCKED",
+                          "holdout":"LOCKED","migration":"NOT_PERFORMED"}))
+        return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(local_import_main())
