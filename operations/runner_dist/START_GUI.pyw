@@ -4586,6 +4586,182 @@ def pilot_display(receipt):
             (r['separate_complete_bars'],r['joined_complete_bars'],r['joined_cross_boundary_bars']))
 
 
+
+PILOT_ANALYSIS_REQUEST_FILE='ctl_pilot_analysis_request_v1.local.json'
+PILOT_ANALYSIS_RESULT_FILE='ctl_pilot_analysis_result_v1.local.json'
+PILOT_ANALYSIS_REQUEST='CTL_PILOT_ANALYSIS_REQUEST_V1\n'
+PILOT_ANALYSIS_RESULT='CTL_PILOT_ANALYSIS_RESULT_V1\n'
+
+
+def pilot_analysis_record(pr,context,receipt):
+    record=context[0]
+    if receipt!=pilot_receipt(record,receipt['result']) or record['protocol']!=PLAN_PILOT_PROTOCOL:
+        raise ValueError('PILOT_ANALYSIS_RECEIPT')
+    # Only fixed artificial measurements and existing public proposal IDs
+    # enter the public request; the local receipt hash remains local.
+    public={'schema':1,'protocol':PLAN_PILOT_PROTOCOL,'scope':'FIXED_SYNTHETIC_RESULT_ONLY',
+            'proposal_sha256':record['proposal_sha256'],
+            'result':pilot_expected(),'market_member_reads':0,
+            'holdout_evaluation':'NOT_PERFORMED','proposal_scientific_evaluation':'NOT_PERFORMED'}
+    return {'schema':1,'queue_sha256':pr['queue_sha256'],'local_receipt_sha256':pilot_digest(receipt),
+            'public':public}
+
+
+def pilot_analysis_template(record):
+    return {'schema':1,'request_id':pilot_digest(record['public']),
+            'result_sha256':pilot_digest(record['public']['result']),
+            'observed':record['public']['result'],'interpretation':'','limitations':'',
+            'decision':'stop','next_question':'','next_method':'','next_expected_evidence':'',
+            'next_stop_condition':'','budget_minutes':0,'max_tests':0}
+
+
+def pilot_analysis_body(record):
+    return (PILOT_ANALYSIS_REQUEST+'CTL 固定人工接続試験の結果解釈（研究実行禁止）\n'
+            '4分と6分の人工セッションを5分足で比較した固定試験。公開するのは人工試験の既知数値のみ。'
+            'observedは変更しない。interpretationに観測結果の解釈、limitationsに一般化不能性と元のAI仮説未検証を明記。'
+            '次の人工方法研究の問いを最大1件だけ提案するかstop。実市場や収益性を論じない。'
+            'decision=proposeなら4つのnext項目は必須、最大30分・3比較、stopならnext項目は空・予算0。'
+            '各文章は1行300文字以内。私有データ、認証情報、私有パス、実行コードを公開しない。'
+            '承認・実行・キュー追加・スケジュール・封印アクセスは禁止。次のマーカーとJSONのみ返信：\n'
+            +PILOT_ANALYSIS_RESULT+json.dumps(pilot_analysis_template(record),ensure_ascii=False,indent=2))
+
+
+def pilot_analysis_evaluate(raw,record):
+    if type(raw) is not str or not 1<=len(raw)<=8192:
+        raise ValueError('PILOT_ANALYSIS_SIZE')
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out:
+                raise ValueError('PILOT_ANALYSIS_DUPLICATE_KEY')
+            out[key]=value
+        return out
+    obj=json.loads(raw,object_pairs_hook=unique)
+    template=pilot_analysis_template(record)
+    if (type(obj) is not dict or set(obj)!=set(template) or
+            any(type(obj[k]) is not type(template[k]) or obj[k]!=template[k] for k in ('schema','request_id','result_sha256','observed'))):
+        raise ValueError('PILOT_ANALYSIS_IDENTITY')
+    if any(type(v) is not int for v in obj['observed'].values()):
+        raise ValueError('PILOT_ANALYSIS_OBSERVATION_TYPE')
+    fields=('interpretation','limitations','next_question','next_method','next_expected_evidence','next_stop_condition')
+    for field in fields:
+        v=obj[field]
+        if type(v) is not str or len(v)>300 or v!=v.strip() or any(not c.isprintable() for c in v):
+            raise ValueError('PILOT_ANALYSIS_TEXT')
+    if not obj['interpretation'] or not obj['limitations']:
+        raise ValueError('PILOT_ANALYSIS_REQUIRED')
+    if type(obj['budget_minutes']) is not int or type(obj['max_tests']) is not int:
+        raise ValueError('PILOT_ANALYSIS_BUDGET')
+    if obj['decision']=='stop':
+        if any(obj[k] for k in fields[2:]) or obj['budget_minutes'] or obj['max_tests']:
+            raise ValueError('PILOT_ANALYSIS_STOP')
+        state='CYCLE_STOPPED'
+    elif obj['decision']=='propose':
+        if not all(obj[k] for k in fields[2:]) or not 1<=obj['budget_minutes']<=30 or not 1<=obj['max_tests']<=3:
+            raise ValueError('PILOT_ANALYSIS_NEXT')
+        state='NEXT_HYPOTHESIS_DRAFT_ONLY'
+    else:
+        raise ValueError('PILOT_ANALYSIS_DECISION')
+    return {'schema':1,'response':obj,'state':state,'local_receipt_sha256':record['local_receipt_sha256'],
+            'provenance':'UNVERIFIED_AI_INTERPRETATION','scope':'FIXED_SYNTHETIC_RESULT_ONLY',
+            'research_access':'LOCKED','holdout':'LOCKED','next_dispatch':'NOT_AUTHORIZED'}
+
+
+def pilot_analysis_saved(parent,record):
+    path=parent/PILOT_ANALYSIS_RESULT_FILE
+    if not path.exists():
+        return None
+    result=resume_read(path)
+    if result!=pilot_analysis_evaluate(json.dumps(result['response'],ensure_ascii=False),record):
+        raise ValueError('PILOT_ANALYSIS_SAVED_MISMATCH')
+    return result
+
+
+def pilot_analysis_context(parent,pr):
+    context=pilot_context(parent,pr)
+    receipt=pilot_saved(parent,context[0])
+    if receipt is None:
+        raise ValueError('PILOT_ANALYSIS_NO_RESULT')
+    return context,receipt,pilot_analysis_record(pr,context,receipt)
+
+
+def pilot_analysis_scan(comments,record,pr,context):
+    pilot_remote(comments,pr,context)
+    marker=REASSESS_RESULT if context[-1] is not None else CRITIQUE_RESULT
+    ids=[c['id'] for c in comments if c['body'].startswith(marker)]
+    requests=[]
+    results=[]
+    for c in comments:
+        body=c['body']
+        if not body.startswith((PILOT_ANALYSIS_REQUEST,PILOT_ANALYSIS_RESULT)):
+            continue
+        if (c.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>9000):
+            raise ValueError('PILOT_ANALYSIS_MAIL_AUTHOR')
+        if body.startswith(PILOT_ANALYSIS_REQUEST):
+            if body!=pilot_analysis_body(record) or len(ids)!=1 or c['id']<=ids[0]:
+                raise ValueError('PILOT_ANALYSIS_REQUEST_MISMATCH')
+            requests.append(c['id'])
+        else:
+            results.append((c['id'],pilot_analysis_evaluate(body[len(PILOT_ANALYSIS_RESULT):],record)))
+    if len(requests)>1 or len(results)>1 or (results and (not requests or results[0][0]<=requests[0])):
+        raise ValueError('PILOT_ANALYSIS_AMBIGUOUS')
+    return requests[0] if requests else None,results[0][1] if results else None
+
+
+def pilot_analysis_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('PILOT_ANALYSIS_APPROVAL')
+    parent=local_folder(str(parent))
+    pr=plan_record(job_fetch(api))
+    context,receipt,record=pilot_analysis_context(parent,pr)
+    path=parent/PILOT_ANALYSIS_REQUEST_FILE
+    issued=path.exists()
+    if issued and resume_read(path)!=record:
+        raise ValueError('PILOT_ANALYSIS_STALE_REQUEST')
+    if not issued and ((parent/PILOT_ANALYSIS_RESULT_FILE).exists() or action!='send'):
+        raise ValueError('PILOT_ANALYSIS_NO_REQUEST')
+    req,result=pilot_analysis_scan(api(MAIL_GET),record,pr,context)
+    if not issued and req is not None:
+        raise ValueError('PILOT_ANALYSIS_REMOTE_ORPHAN')
+    if plan_record(job_fetch(api))!=pr or pilot_analysis_context(parent,pr)!=(context,receipt,record):
+        raise ValueError('PILOT_ANALYSIS_STATE_CHANGED')
+    prior=pilot_analysis_saved(parent,record)
+    if prior is not None:
+        if prior!=result:
+            raise ValueError('PILOT_ANALYSIS_REMOTE_RESULT_MISMATCH')
+        return ('SAVED','人工結果分析：'+prior['state']+' / 次の研究未承認')
+    if action=='receive':
+        if result is None:
+            return ('WAITING','人工結果分析の回答待ち')
+        followup_write_once(parent/PILOT_ANALYSIS_RESULT_FILE,result)
+        if pilot_analysis_saved(parent,record)!=result:
+            raise ValueError('PILOT_ANALYSIS_SAVE_MISMATCH')
+        return ('SAVED','人工結果分析：'+result['state']+' / 次の研究未承認')
+    if req is not None:
+        return ('SENT','人工結果分析依頼は送信済み')
+    if not issued:
+        followup_write_once(path,record)
+    response=api(MAIL_POST,'POST',{'body':pilot_analysis_body(record)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('PILOT_ANALYSIS_POST_UNCERTAIN')
+    seen,_=pilot_analysis_scan(api(MAIL_GET),record,pr,context)
+    if seen!=response['id']:
+        raise ValueError('PILOT_ANALYSIS_POST_UNCERTAIN')
+    return ('SENT','人工結果分析依頼を送信 / 次の研究は未承認')
+
+
+def pilot_analysis_display(result):
+    obj=result['response']
+    lines=['人工結果分析：'+result['state']+' / AI解釈未検証・実行不可',
+           '解釈：'+obj['interpretation'],'限界：'+obj['limitations']]
+    if obj['decision']=='propose':
+        lines.extend(['次の問い：'+obj['next_question'],'方法：'+obj['next_method'],
+                      '必要な証拠：'+obj['next_expected_evidence'],'停止条件：'+obj['next_stop_condition'],
+                      '予算：%d分・最大%d比較'%(obj['budget_minutes'],obj['max_tests'])])
+    return '\n'.join(lines)
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4952,6 +5128,27 @@ class DataDesktop(UpdateDesktop):
                                         self.exchange_job_mail('revision_'+action)
                                 ttk.Button(revision_bar,text='AIに計画改訂を依頼（1回）',command=lambda:revise('send')).pack(side='left',padx=4)
                                 ttk.Button(revision_bar,text='改訂計画を受信',command=lambda:revise('receive'),state='normal' if ri else 'disabled').pack(side='left',padx=4)
+                        if (parent/PLAN_PILOT_RESULT).exists():
+                            _,_,ar=pilot_analysis_context(parent,pr)
+                            request_path=parent/PILOT_ANALYSIS_REQUEST_FILE
+                            issued_analysis=request_path.exists()
+                            if issued_analysis and resume_read(request_path)!=ar:
+                                raise ValueError('PILOT_ANALYSIS_STALE_REQUEST')
+                            answer=pilot_analysis_saved(parent,ar)
+                            analysis_bar=ttk.Frame(pane)
+                            analysis_bar.pack(fill='x',pady=4)
+                            if answer is not None:
+                                if not issued_analysis:
+                                    raise ValueError('PILOT_ANALYSIS_NO_REQUEST')
+                                ttk.Button(analysis_bar,text='人工結果のAI解釈・次の仮説',command=lambda:messagebox.showinfo('人工結果分析（未検証）',pilot_analysis_display(answer),parent=win)).pack(side='left')
+                            else:
+                                def analyze(action):
+                                    detail=('固定人工試験の公開可能な既知数値と提案IDをPR #47へ送信します。私有データとローカル評価は送信しません。' if action=='send' else 'AIの解釈・次の仮説を未検証の草案として保存します。')
+                                    if messagebox.askyesno('人工結果分析',detail+' 次の研究は実行しません。',parent=win):
+                                        close()
+                                        self.exchange_job_mail('pilot_analysis_'+action)
+                                ttk.Button(analysis_bar,text='AIに人工結果分析を依頼',command=lambda:analyze('send')).pack(side='left',padx=4)
+                                ttk.Button(analysis_bar,text='分析・次の仮説を受信',command=lambda:analyze('receive'),state='normal' if issued_analysis else 'disabled').pack(side='left',padx=4)
                     else:
                         def critique_action(action):
                             detail=('公開PR #47に提案IDと固定評価依頼を送信します。ローカル評価や研究データは送信しません。' if action=='send' else '公開PR #47から未検証のAI評価・改善案を受信します。')
@@ -5116,7 +5313,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action=='pilot_run':
+                if action.startswith('pilot_analysis_'):
+                    results.put(pilot_analysis_exchange(parent,api,action[len('pilot_analysis_'):],approved=True))
+                elif action=='pilot_run':
                     results.put(('SAVED',pilot_display(pilot_execute(parent,api,approved=True))))
                 elif action.startswith('reassess_'):
                     results.put(reassess_exchange(parent,api,action[len('reassess_'):],approved=True))
