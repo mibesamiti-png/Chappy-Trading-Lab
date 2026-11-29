@@ -9,7 +9,7 @@ import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import migration_preflight as p
-from run_guard import RunGuard
+from run_guard import RunGuard, Busy, LostLease
 
 
 class PreflightTests(unittest.TestCase):
@@ -259,6 +259,73 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(dest.exists())  # Inert stage retained for explicit reconciliation.
         with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_ALREADY_EXISTS"):
             p.stage_metadata(self.path, dest, approved=True, **paths)
+
+    def retirement_fixture(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        p.stage_metadata(self.path, dest, approved=True, **paths)
+        return dest, paths["guard_path"], "ctl-retired-" + "a"*32
+
+    def mark_fixture_retired(self, guard, owner):
+        # Artificial fixture only. No actual retirement writer is implemented.
+        with sqlite3.connect(guard) as c:
+            c.execute("UPDATE guard SET owner=?,status='active',deadline=? WHERE id=1",
+                      (owner, p.RETIREMENT_DEADLINE))
+
+    def test_retirement_fence_legacy_compatibility_and_history(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        before = guard.read_bytes()
+        result = p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+        self.assertEqual(result["status"], "RETIREMENT_FENCE_OBSERVED")
+        self.assertEqual(result["checkpoint"], "MATCH")
+        self.assertEqual(result["completions"], "MATCH")
+        self.assertEqual(result["old_writer_retirement"], "UNVERIFIED")
+        self.assertEqual(result["authority"], "NONE")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(guard.read_bytes(), before)
+        legacy = RunGuard(guard)
+        with self.assertRaises(Busy):
+            legacy.acquire("old-writer")
+        with self.assertRaises(LostLease):
+            legacy.live(owner)
+        with self.assertRaises(LostLease):
+            legacy.release("old-writer")
+        self.assertEqual(legacy.inspect()["status"], "active")
+
+    def test_retirement_released_or_foreign_guard_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+        self.mark_fixture_retired(guard, "ctl-retired-"+"b"*32)
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retired_guard_changed_history_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        with sqlite3.connect(guard) as c:
+            c.execute("UPDATE guard SET checkpoint='{}'")
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retired_guard_same_count_changed_revision_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        with sqlite3.connect(guard) as c:
+            c.execute("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retirement_fence_is_not_irreversible(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        # The legacy implementation permits its exact owner to release;
+        # do not mistake this cooperative marker for server-enforced fencing.
+        RunGuard(guard).release(owner)
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
 
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
