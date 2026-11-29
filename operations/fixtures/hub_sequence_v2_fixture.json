@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "fixture_only": true,
+  "runner_release": "0.8.39",
+  "source_commit": "800d3bdba328eb4cd16c6599f03ffccad3367596",
+  "warning": "Invented nonce, queue hash, comment IDs and bodies. Never post this fixture to live PR #47 or interpret it as consent. Account ID is public metadata.",
+  "comments": [
+    {
+      "id": 1001,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_READY_V2\n{\"holdout\": \"LOCKED\", \"market_access\": \"LOCKED\", \"max_commands\": 4, \"operation\": \"SEQUENTIAL_SYNTHETIC\", \"operations\": [\"adjacent-pair-missingness-v1\", \"session-boundary-v1\", \"horizon-completeness-v1\"], \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"scope\": \"SYNTHETIC_ONLY\", \"session_id\": \"0123456789abcdef0123456789abcdef\"}\n最大4件、結果を確認してから次の指示を1件ずつ投稿。sequenceは1から連番、初回previous_result_sha256はnull、以後は直前の結果JSONのSHA256（ASCII・キー昇順・空白なし）。operationはadjacent-pair-missingness-v1（parametersに内部位置2個ずつ、A連続/B非連続）、session-boundary-v1（parameters={}）、horizon-completeness-v1（parametersにhorizon=1/5/15/30、missing=0..29の整数1個）。人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\nCTL_REMOTE_SEQUENCE_COMMAND_V2\n{\"operation\": \"adjacent-pair-missingness-v1\", \"parameters\": {\"missing_a\": [2, 3], \"missing_b\": [2, 5]}, \"previous_result_sha256\": null, \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"sequence\": 1, \"session_id\": \"0123456789abcdef0123456789abcdef\"}"
+    },
+    {
+      "id": 1002,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_COMMAND_V2\n{\"operation\": \"adjacent-pair-missingness-v1\", \"parameters\": {\"missing_a\": [2, 3], \"missing_b\": [2, 5]}, \"previous_result_sha256\": null, \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"sequence\": 1, \"session_id\": \"0123456789abcdef0123456789abcdef\"}"
+    },
+    {
+      "id": 1003,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_RESULT_V2\n{\"command_sha256\": \"6e368f7387280730bb3d8bc3f5c17fc6048c84583a42d0f9b1020001d07118fe\", \"holdout_evaluation\": \"NOT_PERFORMED\", \"market_member_reads\": 0, \"observations\": {\"complete\": {\"adjacent_pairs\": 7, \"observed_minutes\": 8}, \"contiguous\": {\"adjacent_pairs\": 4, \"observed_minutes\": 6}, \"dispersed\": {\"adjacent_pairs\": 3, \"observed_minutes\": 6}}, \"operation\": \"adjacent-pair-missingness-v1\", \"schema\": 2, \"scientific_research_authorized\": false, \"scope\": \"SYNTHETIC_ONLY\", \"sequence\": 1, \"session_id\": \"0123456789abcdef0123456789abcdef\", \"status\": \"PASS\"}"
+    },
+    {
+      "id": 1004,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_COMMAND_V2\n{\"operation\": \"session-boundary-v1\", \"parameters\": {}, \"previous_result_sha256\": \"be524e1816b46335aba412d010359d9519b3fa94fcc57d0f40ac38c3b603dae2\", \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"sequence\": 2, \"session_id\": \"0123456789abcdef0123456789abcdef\"}"
+    },
+    {
+      "id": 1005,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_RESULT_V2\n{\"command_sha256\": \"969eb1364da6f0b8bf0692bcf4545b56ada162d3b8c394e9f39ae54398a1f5ca\", \"holdout_evaluation\": \"NOT_PERFORMED\", \"market_member_reads\": 0, \"observations\": {\"joined_complete_bars\": 2, \"joined_cross_boundary_bars\": 1, \"joined_tail_minutes\": 0, \"joined_volume\": 10, \"separate_complete_bars\": 1, \"separate_tail_minutes\": 5, \"separate_volume\": 5}, \"operation\": \"session-boundary-v1\", \"schema\": 2, \"scientific_research_authorized\": false, \"scope\": \"SYNTHETIC_ONLY\", \"sequence\": 2, \"session_id\": \"0123456789abcdef0123456789abcdef\", \"status\": \"PASS\"}"
+    },
+    {
+      "id": 1006,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_COMMAND_V2\n{\"operation\": \"horizon-completeness-v1\", \"parameters\": {\"horizon\": 5, \"missing\": 7}, \"previous_result_sha256\": \"2b4a6fa8f16e3e306cc3a5ca0e1bf212c9f9a20d69877f57b463bb79ca4a968e\", \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"sequence\": 3, \"session_id\": \"0123456789abcdef0123456789abcdef\"}"
+    },
+    {
+      "id": 1007,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_RESULT_V2\n{\"command_sha256\": \"5930a0ebf5a7461a1a5f8564ca09412b4b5eb5ea7b6178b1e763573f2aef56b7\", \"holdout_evaluation\": \"NOT_PERFORMED\", \"market_member_reads\": 0, \"observations\": {\"complete_windows\": 5, \"missing_windows\": 1, \"observed_volume\": 25, \"tail_minutes\": 0}, \"operation\": \"horizon-completeness-v1\", \"schema\": 2, \"scientific_research_authorized\": false, \"scope\": \"SYNTHETIC_ONLY\", \"sequence\": 3, \"session_id\": \"0123456789abcdef0123456789abcdef\", \"status\": \"PASS\"}"
+    },
+    {
+      "id": 1008,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_COMMAND_V2\n{\"operation\": \"horizon-completeness-v1\", \"parameters\": {\"horizon\": 30, \"missing\": 0}, \"previous_result_sha256\": \"feb4057dba669d157217fed2af9ea18d06b73edc3ffae73a9dec519c9f26cfb5\", \"queue_sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\", \"schema\": 2, \"sequence\": 4, \"session_id\": \"0123456789abcdef0123456789abcdef\"}"
+    },
+    {
+      "id": 1009,
+      "author_association": "OWNER",
+      "user": {
+        "id": 290672948
+      },
+      "body": "CTL_REMOTE_SEQUENCE_RESULT_V2\n{\"command_sha256\": \"88ccd0d2514df323daa7c5ae82a730469e69cc7aa2ed9c03e3f9437f1012ed64\", \"holdout_evaluation\": \"NOT_PERFORMED\", \"market_member_reads\": 0, \"observations\": {\"complete_windows\": 0, \"missing_windows\": 1, \"observed_volume\": 0, \"tail_minutes\": 0}, \"operation\": \"horizon-completeness-v1\", \"schema\": 2, \"scientific_research_authorized\": false, \"scope\": \"SYNTHETIC_ONLY\", \"sequence\": 4, \"session_id\": \"0123456789abcdef0123456789abcdef\", \"status\": \"PASS\"}"
+    }
+  ],
+  "steps": [
+    {
+      "sequence": 1,
+      "command_sha256": "6e368f7387280730bb3d8bc3f5c17fc6048c84583a42d0f9b1020001d07118fe",
+      "result_sha256": "be524e1816b46335aba412d010359d9519b3fa94fcc57d0f40ac38c3b603dae2"
+    },
+    {
+      "sequence": 2,
+      "command_sha256": "969eb1364da6f0b8bf0692bcf4545b56ada162d3b8c394e9f39ae54398a1f5ca",
+      "result_sha256": "2b4a6fa8f16e3e306cc3a5ca0e1bf212c9f9a20d69877f57b463bb79ca4a968e"
+    },
+    {
+      "sequence": 3,
+      "command_sha256": "5930a0ebf5a7461a1a5f8564ca09412b4b5eb5ea7b6178b1e763573f2aef56b7",
+      "result_sha256": "feb4057dba669d157217fed2af9ea18d06b73edc3ffae73a9dec519c9f26cfb5"
+    },
+    {
+      "sequence": 4,
+      "command_sha256": "88ccd0d2514df323daa7c5ae82a730469e69cc7aa2ed9c03e3f9437f1012ed64",
+      "result_sha256": "f81956e3f3c081411f0ea86ac19e77d98696942bec59f2270bdf5c5c4ff231dd"
+    }
+  ],
+  "checkpoints": [
+    {
+      "prefix_comments": 0,
+      "expected": "NO_READY"
+    },
+    {
+      "prefix_comments": 1,
+      "expected": "SEND_FIRST"
+    },
+    {
+      "prefix_comments": 2,
+      "expected": "WAIT_RESULT"
+    },
+    {
+      "prefix_comments": 3,
+      "expected": "SEND_NEXT"
+    },
+    {
+      "prefix_comments": 9,
+      "expected": "COMPLETE"
+    }
+  ],
+  "negative_cases": [
+    {
+      "name": "wrong_author",
+      "comment_index": 1,
+      "mutation": "replace user.id with 1",
+      "expected": "STOP"
+    },
+    {
+      "name": "wrong_chain",
+      "comment_index": 3,
+      "mutation": "replace previous_result_sha256 with 64 zero characters",
+      "expected": "STOP"
+    },
+    {
+      "name": "modified_result",
+      "comment_index": 2,
+      "mutation": "change observations.complete.adjacent_pairs to 6",
+      "expected": "STOP"
+    },
+    {
+      "name": "duplicate_command",
+      "comment_index": 1,
+      "mutation": "insert copy before first result with different id",
+      "expected": "STOP"
+    },
+    {
+      "name": "out_of_order",
+      "comment_index": 3,
+      "mutation": "move second command before first result",
+      "expected": "STOP"
+    }
+  ]
+}
