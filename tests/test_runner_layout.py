@@ -37,31 +37,39 @@ class LayoutTests(unittest.TestCase):
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
         names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn')
+        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn')
+        check_names=('probe_btn','ohlcv_btn','parquet_btn','synthetic_run_btn','footer_probe_btn','batch_adapter_btn','dual_guard_btn','diag_btn')
+        common=('auto_remote_btn','hlt_btn','hlt_status_label','research_lock_label')
+        self.assertEqual(owner.runner_tabs.select(),str(owner.runner_main_tab))
+        self.assertIn('ロック中',owner.research_lock_label.cget('text'))
         for geometry in ('640x480','1000x600','640x480'):
             root.geometry(geometry)
             root.update()
             bottom=root.winfo_rooty()+root.winfo_height()
             right=root.winfo_rootx()+root.winfo_width()
+            owner.hlt_status_label.configure(text='Hub連携: 記録要確認 / 自動再実行なし / 権限終了 / 状態変更枠 40/40 / 人工サイクル 2/2')
             for status in ('自動待受 12/12','自動待受 異常停止','自動待受 認証待ち'):
                 owner.auto_remote_btn.configure(text=status)
-                root.update_idletasks()
-                self.assertTrue(owner.auto_remote_btn.winfo_ismapped())
-                self.assertLessEqual(owner.auto_remote_btn.winfo_rootx()+owner.auto_remote_btn.winfo_width(),right)
-            owner.hlt_status_label.configure(text='Hub連携: 記録要確認 / 自動再実行なし / 権限終了 / 状態変更枠 40/40 / 人工サイクル 2/2')
-            root.update_idletasks()
-            self.assertTrue(owner.hlt_status_label.winfo_ismapped())
-            self.assertLessEqual(owner.hlt_status_label.winfo_rootx()+owner.hlt_status_label.winfo_width(),right)
-            self.assertLessEqual(owner.hlt_status_label.winfo_rooty()+owner.hlt_status_label.winfo_height(),bottom)
-            for name in names:
-                btn=getattr(owner,name)
-                self.assertTrue(btn.winfo_ismapped(),name)
-                self.assertGreaterEqual(btn.winfo_rootx(),root.winfo_rootx(),name)
-                self.assertLessEqual(btn.winfo_rootx()+btn.winfo_width(),right,name)
-                self.assertLessEqual(btn.winfo_rooty()+btn.winfo_height(),bottom,name)
-            self.assertGreaterEqual(owner.runner_footer.winfo_rooty(),log.winfo_rooty()+log.winfo_height())
-            self.assertLessEqual(right-(owner.diag_btn.winfo_rootx()+owner.diag_btn.winfo_width()),16)
-            self.assertLessEqual(bottom-(owner.diag_btn.winfo_rooty()+owner.diag_btn.winfo_height()),16)
+                for tab,visible,hidden in ((owner.runner_main_tab,main_names,check_names),
+                                           (owner.runner_check_tab,check_names,main_names)):
+                    owner.runner_tabs.select(tab)
+                    root.update_idletasks()
+                    for name in visible+common:
+                        widget=getattr(owner,name)
+                        self.assertTrue(widget.winfo_ismapped(),name)
+                        self.assertGreaterEqual(widget.winfo_rootx(),root.winfo_rootx(),name)
+                        self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),right,name)
+                        self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),bottom,name)
+                    for name in hidden:
+                        self.assertFalse(getattr(owner,name).winfo_ismapped(),name)
+                    self.assertGreaterEqual(owner.runner_footer.winfo_rooty(),log.winfo_rooty()+log.winfo_height())
+        self.assertEqual(calls,[])  # Navigation never invokes a command.
         for name in names:
+            if name in main_names:
+                owner.runner_tabs.select(owner.runner_main_tab)
+            elif name in check_names:
+                owner.runner_tabs.select(owner.runner_check_tab)
+            root.update_idletasks()
             getattr(owner,name).invoke()
         self.assertEqual(calls,list(methods))
         owner.diag_btn.configure(state='disabled')

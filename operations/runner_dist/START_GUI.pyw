@@ -5919,46 +5919,55 @@ def install_runner_controls(owner):
         footer.pack(side='bottom',fill='x',before=packed[0])
     else:
         footer.pack(side='bottom',fill='x')
-    controls=ttk.Frame(footer)
-    controls.pack(fill='x')
-    items=(
-        ('folder_btn','研究データ設定',owner.configure_folders),
-        ('probe_btn','研究基盤テスト',owner.run_research_probe),
-        ('ohlcv_btn','OHLCV人工検査',owner.run_ohlcv_probe),
-        ('parquet_btn','Parquet環境',owner.configure_parquet),
-        ('catalog_btn','市場ZIP目録',owner.run_market_catalog),
-        ('selection_btn','銘柄候補',owner.open_market_selection),
-        ('synthetic_run_btn','人工研究実行',owner.run_synthetic_research),
-        ('footer_probe_btn','実Parquet構造',owner.run_footer_probe),
-    )
-    for i,(attr,label,command) in enumerate(items):
-        btn=ttk.Button(controls,text=label,command=command)
-        btn.grid(row=i//4,column=i%4,sticky='ew',padx=2,pady=2)
-        setattr(owner,attr,btn)
-    for column in range(4):
-        controls.columnconfigure(column,weight=1,uniform='research')
-    # Keep the auto-listener status/stop visible without crowding the report row.
-    owner.auto_remote_btn=ttk.Button(controls,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
-    owner.auto_remote_btn.grid(row=2,column=0,columnspan=3,sticky='ew',padx=2,pady=2)
-    owner.hlt_btn=ttk.Button(controls,text='Hub連携',command=lambda:owner.hlt_settings())
-    owner.hlt_btn.grid(row=2,column=3,sticky='ew',padx=2,pady=2)
-    # A separate full-width row guarantees the report is right-aligned and
-    # does not compete with any of the research or update controls.
+    owner.research_lock_label=ttk.Label(footer,
+        text='実市場研究・2026封印データ: ロック中 / 人工試験のみ',
+        anchor='w',wraplength=580)
+    owner.research_lock_label.pack(fill='x',pady=(0,2))
+    connection=ttk.Frame(footer)
+    connection.pack(fill='x')
+    connection.columnconfigure(0,weight=3)
+    connection.columnconfigure(1,weight=1)
+    owner.auto_remote_btn=ttk.Button(connection,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
+    owner.auto_remote_btn.grid(row=0,column=0,sticky='ew',padx=2,pady=2)
+    owner.hlt_btn=ttk.Button(connection,text='Hub連携',command=lambda:owner.hlt_settings())
+    owner.hlt_btn.grid(row=0,column=1,sticky='ew',padx=2,pady=2)
     owner.hlt_status_label=ttk.Label(footer,text='Hub連携: 未設定 / 研究ロック中',
                                     anchor='w',wraplength=580)
-    owner.hlt_status_label.pack(fill='x',pady=(4,0))
-    report_row=ttk.Frame(footer)
-    report_row.pack(fill='x',pady=(4,0))
-    owner.batch_adapter_btn=ttk.Button(report_row,text='実データ集計接続',command=owner.run_batch_adapter_probe)
-    owner.batch_adapter_btn.pack(side='left',padx=2)
-    owner.control_plane_btn=ttk.Button(report_row,text='研究実行管理',command=owner.run_control_plane)
-    owner.control_plane_btn.pack(side='left',padx=2)
-    owner.job_manager_btn=ttk.Button(report_row,text='ジョブ管理',command=owner.open_job_manager)
-    owner.job_manager_btn.pack(side='left',padx=2)
-    owner.dual_guard_btn=ttk.Button(report_row,text='排他・再開テスト',command=owner.run_dual_guard)
-    owner.dual_guard_btn.pack(side='left',padx=2)
-    owner.diag_btn=ttk.Button(report_row,text='デバッグ報告',command=owner.open_diagnostics)
-    owner.diag_btn.pack(side='right',padx=2)
+    owner.hlt_status_label.pack(fill='x',pady=(2,4))
+    # Navigation only: neither selecting a tab nor constructing controls
+    # starts diagnostics, touches research data or creates authorization.
+    owner.runner_tabs=ttk.Notebook(footer)
+    owner.runner_tabs.pack(fill='x')
+    owner.runner_main_tab=ttk.Frame(owner.runner_tabs,padding=3)
+    owner.runner_check_tab=ttk.Frame(owner.runner_tabs,padding=3)
+    owner.runner_tabs.add(owner.runner_main_tab,text='研究管理')
+    owner.runner_tabs.add(owner.runner_check_tab,text='詳細・検査')
+    groups=(
+        (owner.runner_main_tab,(
+            ('folder_btn','研究データ設定',owner.configure_folders),
+            ('catalog_btn','市場ZIP目録',owner.run_market_catalog),
+            ('selection_btn','銘柄候補',owner.open_market_selection),
+            ('job_manager_btn','ジョブ管理',owner.open_job_manager),
+            ('control_plane_btn','研究実行管理',owner.run_control_plane),
+        )),
+        (owner.runner_check_tab,(
+            ('probe_btn','研究基盤テスト',owner.run_research_probe),
+            ('ohlcv_btn','OHLCV人工検査',owner.run_ohlcv_probe),
+            ('parquet_btn','Parquet環境',owner.configure_parquet),
+            ('synthetic_run_btn','人工研究実行',owner.run_synthetic_research),
+            ('footer_probe_btn','実Parquet構造',owner.run_footer_probe),
+            ('batch_adapter_btn','実データ集計接続',owner.run_batch_adapter_probe),
+            ('dual_guard_btn','排他・再開テスト',owner.run_dual_guard),
+            ('diag_btn','デバッグ報告',owner.open_diagnostics),
+        )),
+    )
+    for frame,items in groups:
+        for i,(attr,label,command) in enumerate(items):
+            btn=ttk.Button(frame,text=label,command=command)
+            btn.grid(row=i//4,column=i%4,sticky='ew',padx=2,pady=2)
+            setattr(owner,attr,btn)
+        for column in range(4):
+            frame.columnconfigure(column,weight=1,uniform='research')
     owner.runner_footer=footer
 
 
