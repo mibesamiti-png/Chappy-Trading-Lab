@@ -92,3 +92,26 @@ class HltJournalTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(list(pool.map(attempt,range(2))),['claimed','refused'])
         self.assertTrue(self.status()['pending_claim'])
+
+
+    def test_request_replay_persists_across_reopen_and_clock_rollback(self):
+        status=dict(self.req,op='status',seq=None,body={})
+        self.assertTrue(journal.accept_fresh(self.root,status,now=100))
+        self.assertFalse(journal.accept_fresh(self.root,status,now=100))
+        # Each call opens a fresh SQLite connection; no in-memory replay cache.
+        self.assertFalse(journal.accept_fresh(self.root,
+                         dict(status,issued=101),now=101))
+        self.assertFalse(journal.accept_fresh(self.root,
+                         dict(status,request_id='d'*32),now=99))
+        self.assertTrue(journal.accept_fresh(self.root,
+                        dict(status,op='stop',request_id='d'*32),now=99))
+        self.assertFalse(journal.accept_fresh(self.root,
+                         dict(status,op='stop',request_id='d'*32),now=100))
+        self.assertEqual(self.status()['next_seq'],1)
+
+    def test_concurrent_request_id_reserved_once(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(lambda _:journal.accept_fresh(
+                self.root,self.req,now=100),range(2)))
+        self.assertCountEqual(outcomes,[True,False])
+        self.assertEqual(self.status()['next_seq'],1)
