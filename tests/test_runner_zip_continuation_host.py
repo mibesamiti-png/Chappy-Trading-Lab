@@ -17,7 +17,7 @@ ROOT=Path(__file__).resolve().parents[1]
 SOURCE=ROOT/'operations/runner_dist/START_GUI.pyw'
 TREE=ast.parse(SOURCE.read_text(encoding='utf-8'))
 HELPERS={'continuation_modules','continuation_read','continuation_stop',
-         'continuation_enable','continuation_host_tick'}
+         'continuation_enable','continuation_host_tick','runner_waiting_text'}
 
 
 class ContinuationHostTests(unittest.TestCase):
