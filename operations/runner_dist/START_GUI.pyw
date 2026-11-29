@@ -3597,6 +3597,52 @@ def job_mail_exchange(parent,api,action,approved=False):
     return ('SENT','GitHub依頼送信・読取照合成功 / PR #47 / 回答待ち')
 
 
+MAIL_POLL_SECONDS=30
+MAIL_MAX_POLLS=20
+
+def job_next_action(saved):
+    if saved is None:
+        return 'WAIT_FOR_RESPONSE'
+    checks=saved['result']['checks']
+    if saved['state']=='REVIEW_REQUIRED' and all(v=='PASS' for v in checks.values()):
+        return 'OWNER_EVIDENCE_REVIEW'
+    if checks['independent_session']!='PASS':
+        return 'FRESH_SESSION_REQUIRED'
+    if any(v!='PASS' for v in checks.values()):
+        return 'RESOLVE_UNVERIFIED_CHECKS'
+    raise ValueError('MAIL_NEXT_STATE')
+
+
+def job_next_text(saved):
+    return {'WAIT_FOR_RESPONSE':'次の行動：AI回答待ち',
+            'OWNER_EVIDENCE_REVIEW':'次の行動：独立した証拠レビュー・承認待ち',
+            'FRESH_SESSION_REQUIRED':'次の行動：独立AIセッションで未確認項目を検証（自動再実行なし）',
+            'RESOLVE_UNVERIFIED_CHECKS':'次の行動：失敗・未確認項目だけを確認（自動再実行なし）'}[job_next_action(saved)]
+
+
+def job_auto_receive(parent,api,cancel,notify=lambda *_:None,approved=False,wait_seconds=MAIL_POLL_SECONDS,max_polls=MAIL_MAX_POLLS):
+    # One bounded, opt-in receive session. No posting, auto-start,
+    # automatic retry after errors or scientific dispatch.
+    if approved is not True or type(wait_seconds) is not int or not 1<=wait_seconds<=60 or type(max_polls) is not int or not 1<=max_polls<=MAIL_MAX_POLLS:
+        raise ValueError('MAIL_POLL_APPROVAL')
+    for attempt in range(max_polls):
+        if cancel.is_set():
+            return ('STOPPED','自動受信を停止しました。')
+        state,report=job_mail_exchange(parent,api,'receive',approved=True)
+        if state=='SAVED':
+            record=resume_read(parent/HANDOFF_JOB_FILE)
+            saved=handoff_result_saved(parent,record)
+            if saved is None:
+                raise ValueError('MAIL_RESULT_MISSING')
+            return ('SAVED',report+'\n'+job_next_text(saved))
+        if state!='WAITING':
+            raise ValueError('MAIL_POLL_STATE')
+        notify(attempt+1,max_polls)
+        if attempt+1<max_polls and cancel.wait(wait_seconds):
+            return ('STOPPED','自動受信を停止しました。')
+    return ('TIMEOUT','自動受信：確認上限に到達。回答未着のため停止。再開は手動。')
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -3823,17 +3869,23 @@ class DataDesktop(UpdateDesktop):
             ('報告受理済み：'+saved['state']) if saved is not None else
             ('依頼保存済み：外部AI結果待ち' if request is not None else '依頼未発行'))
         ttk.Label(pane,text=status).pack(anchor='w',pady=4)
+        if not invalid and saved is not None:
+            ttk.Label(pane,text=job_next_text(saved),wraplength=650).pack(anchor='w')
         mailbar=ttk.Frame(pane)
         mailbar.pack(fill='x',pady=4)
         def mail(action):
             detail=('公開GitHub PR #47へ固定の依頼・回答形式のみを投稿します。私有パス・トークン・研究数値は送信しません。' if action=='send' else
+                    '30秒ごとに最大20回、PR #47の回答を確認します。受信・停止・異常・上限で終了します。' if action=='auto' else
                     'PR #47から固定形式の回答を取得し、未検証の自己申告として保存します。')
             if not messagebox.askyesno('GitHub AI通信',detail+' 研究実行は開始しません。',parent=win):
                 return
             close()
-            self.exchange_job_mail(action)
+            if action=='auto':
+                self.start_auto_job_mail()
+            else:
+                self.exchange_job_mail(action)
         mail_enabled=(not invalid and request is not None and saved is None and snapshot['remote']=='OBSERVED_IDLE_NOT_ACQUIRED')
-        for action,label in (('send','GitHubへ依頼送信'),('receive','GitHubから結果受信')):
+        for action,label in (('send','GitHubへ依頼送信'),('receive','GitHubから結果受信'),('auto','自動受信開始')):
             ttk.Button(mailbar,text=label,command=lambda a=action:mail(a),state='normal' if mail_enabled else 'disabled').pack(side='left',padx=4)
         bar=ttk.Frame(pane)
         bar.pack(side='bottom',fill='x')
@@ -4005,6 +4057,70 @@ class DataDesktop(UpdateDesktop):
                     self.root.clipboard_append(result[1])
                 except tk.TclError:
                     pass
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
+    def start_auto_job_mail(self):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        parent=Path(self.path).parent
+        results=queue.Queue()
+        cancelled=threading.Event()
+        win=tk.Toplevel(self.root)
+        self.folder_dialog=win
+        win.title('GitHub AI回答 自動受信')
+        win.transient(self.root)
+        pane=ttk.Frame(win,padding=16)
+        pane.pack(fill='both',expand=True)
+        label=tk.StringVar(value='回答確認中…')
+        ttk.Label(pane,textvariable=label,wraplength=420).pack(pady=8)
+        def stop():
+            cancelled.set()
+            label.set('停止要求済み。進行中の通信の終了待ち。')
+        ttk.Button(pane,text='停止',command=stop).pack(pady=8)
+        win.protocol('WM_DELETE_WINDOW',stop)
+        win.grab_set()
+        def run():
+            try:
+                api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                answer=job_auto_receive(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
+                results.put(('done',answer))
+            except Exception:
+                results.put(('done',('ERROR','自動受信停止：通信・権限・依頼・キュー状態を確認。自動再試行なし。')))
+        def poll():
+            if self.closing:
+                cancelled.set()
+            while True:
+                try:
+                    kind,value=results.get_nowait()
+                except queue.Empty:
+                    self.root.after(150,poll)
+                    return
+                if kind=='progress':
+                    if not cancelled.is_set():
+                        label.set('回答待ち：%d/%d回確認済み'%value)
+                    continue
+                self.folder_dialog=None
+                win.destroy()
+                self.parquet_busy=False
+                self.busy=False
+                self.buttons()
+                self.job_manager_btn.configure(state='normal')
+                self.log(value[1])
+                if value[0]=='SAVED' and not self.closing:
+                    try:
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(value[1])
+                    except tk.TclError:
+                        pass
+                return
         threading.Thread(target=run,daemon=False).start()
         self.root.after(150,poll)
 
