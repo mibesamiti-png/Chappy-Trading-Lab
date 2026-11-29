@@ -2794,7 +2794,7 @@ class DualNoRedirect(urllib.request.HTTPRedirectHandler):
 
 def dual_api(endpoint,method='GET',body=None,token=None):
     allowed={('GET',x) for x in (DUAL_QUEUE,DUAL_LEASE_GET,DUAL_BASE+'/pulls/41',DUAL_BASE+'/pulls/43',DUAL_BASE+'/pulls?state=open&per_page=100')}
-    allowed|={('PUT',DUAL_LEASE),('POST',DUAL_BASE+'/issues/41/comments'),('POST',DUAL_BASE+'/issues/43/comments')}
+    allowed|={('PUT',DUAL_LEASE),('POST',DUAL_BASE+'/issues/41/comments'),('POST',DUAL_BASE+'/issues/43/comments'),('GET',MAIL_GET),('POST',MAIL_POST)}
     if (method,endpoint) not in allowed:
         raise ValueError('DUAL_ENDPOINT')
     data=json.dumps(body,separators=(',',':')).encode('utf-8') if body is not None else None
@@ -3525,6 +3525,78 @@ def handoff_result_text(saved):
     return '\n'.join(lines)
 
 
+# Fixed, public GitHub mailbox. Never evaluate comments as code.
+MAIL_POST=DUAL_BASE+'/issues/47/comments'
+MAIL_GET=MAIL_POST+'?per_page=100&page=1'
+MAIL_REQUEST='CTL_MAIL_REQUEST_V1\n'
+MAIL_RESULT='CTL_MAIL_RESULT_V1\n'
+
+def job_mail_body(record):
+    return (MAIL_REQUEST+handoff_job_text(record)+
+            '\nGitHub回答：PR #47 のコメントに CTL_MAIL_RESULT_V1 の1行と、その直後に回答JSONのみを投稿してください。'
+            '\n公開コメントに私有パス・認証情報・研究数値・生データを含めないこと。')
+
+
+def job_mail_scan(comments,record):
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('MAIL_LIMIT')
+    requests=[]
+    results=[]
+    expected=job_mail_body(record)
+    for comment in comments:
+        if type(comment) is not dict or type(comment.get('body')) is not str:
+            raise ValueError('MAIL_FORMAT')
+        body=comment['body']
+        if not body.startswith((MAIL_REQUEST,MAIL_RESULT)):
+            continue
+        if (comment.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(comment.get('id')) is not int or comment['id']<=0 or len(body)>8192):
+            raise ValueError('MAIL_AUTHOR_OR_FORMAT')
+        if body.startswith(MAIL_REQUEST):
+            if body!=expected:
+                raise ValueError('MAIL_REQUEST_MISMATCH')
+            requests.append(comment['id'])
+        else:
+            raw=body[len(MAIL_RESULT):]
+            handoff_result_validate(raw,record)
+            results.append((comment['id'],raw))
+    if len(requests)>1 or len(results)>1:
+        raise ValueError('MAIL_AMBIGUOUS')
+    if results and (not requests or results[0][0]<=requests[0]):
+        raise ValueError('MAIL_ORDER')
+    return (requests[0] if requests else None,results[0][1] if results else None)
+
+
+def job_mail_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('MAIL_APPROVAL')
+    parent=local_folder(str(parent))
+    record=resume_read(parent/HANDOFF_JOB_FILE)
+    live=job_fetch(api)
+    if record!=handoff_job_record(live) or not handoff_job_allowed(job_decision(live,'manual','CTL-001')):
+        raise ValueError('MAIL_STALE_REQUEST')
+    existing=handoff_result_saved(parent,record)
+    if existing is not None:
+        return ('SAVED',handoff_result_text(existing))
+    request_id,raw=job_mail_scan(api(MAIL_GET),record)
+    if action=='receive':
+        if raw is None:
+            return ('WAITING','GitHub回答なし・研究未実行')
+        saved=handoff_result_import(parent,api,raw,approved=True)
+        return ('SAVED',handoff_result_text(saved))
+    if request_id is not None:
+        return ('SENT','GitHub依頼は既に保存済み / PR #47 / 回答待ち')
+    if job_fetch(api)!=live:
+        raise ValueError('MAIL_STATE_CHANGED')
+    response=api(MAIL_POST,'POST',{'body':job_mail_body(record)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('MAIL_POST_UNCERTAIN')
+    seen,_=job_mail_scan(api(MAIL_GET),record)
+    if seen!=response['id']:
+        raise ValueError('MAIL_POST_UNCERTAIN')
+    return ('SENT','GitHub依頼送信・読取照合成功 / PR #47 / 回答待ち')
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -3716,7 +3788,7 @@ class DataDesktop(UpdateDesktop):
         self.folder_dialog=win
         win.title('研究ジョブ管理（計画・選択）')
         win.transient(self.root)
-        win.geometry('730x540')
+        win.geometry('730x570')
         pane=ttk.Frame(win,padding=12)
         pane.pack(fill='both',expand=True)
         ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
@@ -3751,6 +3823,18 @@ class DataDesktop(UpdateDesktop):
             ('報告受理済み：'+saved['state']) if saved is not None else
             ('依頼保存済み：外部AI結果待ち' if request is not None else '依頼未発行'))
         ttk.Label(pane,text=status).pack(anchor='w',pady=4)
+        mailbar=ttk.Frame(pane)
+        mailbar.pack(fill='x',pady=4)
+        def mail(action):
+            detail=('公開GitHub PR #47へ固定の依頼・回答形式のみを投稿します。私有パス・トークン・研究数値は送信しません。' if action=='send' else
+                    'PR #47から固定形式の回答を取得し、未検証の自己申告として保存します。')
+            if not messagebox.askyesno('GitHub AI通信',detail+' 研究実行は開始しません。',parent=win):
+                return
+            close()
+            self.exchange_job_mail(action)
+        mail_enabled=(not invalid and request is not None and saved is None and snapshot['remote']=='OBSERVED_IDLE_NOT_ACQUIRED')
+        for action,label in (('send','GitHubへ依頼送信'),('receive','GitHubから結果受信')):
+            ttk.Button(mailbar,text=label,command=lambda a=action:mail(a),state='normal' if mail_enabled else 'disabled').pack(side='left',padx=4)
         bar=ttk.Frame(pane)
         bar.pack(side='bottom',fill='x')
         def close():
@@ -3878,6 +3962,49 @@ class DataDesktop(UpdateDesktop):
                 self.root.clipboard_append(report)
             except tk.TclError:
                 self.log('結果コピーに失敗。保存済み報告は維持。')
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
+    def exchange_job_mail(self,action):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        parent=Path(self.path).parent
+        results=queue.Queue()
+        def run():
+            try:
+                api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                results.put(job_mail_exchange(parent,api,action,approved=True))
+            except Exception:
+                results.put(None)
+        def poll():
+            try:
+                result=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if result is None:
+                self.log('GitHub AI通信停止：依頼・回答形式・権限・現在の状態を確認。送信結果が不明な場合はPR #47を確認してください。自動再送なし。')
+                return
+            self.log(result[1])
+            if result[0]=='SAVED':
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(result[1])
+                except tk.TclError:
+                    pass
         threading.Thread(target=run,daemon=False).start()
         self.root.after(150,poll)
 
