@@ -5,6 +5,7 @@ The caller owns server lifecycle, permission, stop and update coordination.
 No endpoint discovery, credentials in logs, public bind or arbitrary routing.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import re
 import socket
 import threading
@@ -73,7 +74,11 @@ class LoopbackServer(ThreadingHTTPServer):
     The listener itself never calls serve_forever or creates a session.
     """
     address_family = socket.AF_INET
-    allow_reuse_address = False
+    # POSIX TIME_WAIT can outlive a fully drained previous process. Permit
+    # rebinding the same localhost address, not simultaneous listening.
+    # Windows SO_REUSEADDR has different semantics; leave it disabled there.
+    allow_reuse_address = os.name == 'posix'
+    allow_reuse_port = False
     daemon_threads = False
     block_on_close = True
     request_queue_size = 8

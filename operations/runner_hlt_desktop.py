@@ -158,6 +158,26 @@ class DesktopLink:
                 o.saved_token == self.expected_token and
                 consent_valid(self.root, session, o.saved_token))
 
+    def progress_text(self, host, snapshot, *, inactive=False):
+        """Display durable mutation slots, never HTTP count or inferred results."""
+        counters = journal.status(self.root, host.pairing_id, host.session_id)
+        pending = counters['pending_claim']
+        consumed = counters['next_seq'] - (0 if pending else 1)
+        if pending:
+            state = ('処理中' if host.mutation_lock.locked() else
+                     '記録要確認 / 自動再実行なし')
+            if inactive:
+                state += ' / 権限終了'
+        elif snapshot['state'] in ('COMPLETE', 'STOPPED'):
+            state = '終了済み / 保存済み結果保持'
+        elif inactive:
+            state = '取消・期限外 / 結果と上限保持'
+        else:
+            state = '接続待受'
+        return '%s / 状態変更枠 %d/%d / 人工サイクル %s/2' % (
+            state, consumed, counters['max_ticks'],
+            snapshot['completed_cycles'] if snapshot['completed_cycles'] is not None else '—')
+
     def poll(self):
         o = self.owner
         # Read Tk state on its owning thread, never in an HTTP callback.
@@ -173,14 +193,10 @@ class DesktopLink:
             try:
                 host = self.lifecycle.host
                 snapshot = host._snapshot()
-                if not host._authorized() or snapshot['state'] in ('COMPLETE','STOPPED'):
-                    self.status = snapshot['reason'] or '権限終了 / 保存済み結果保持'
+                inactive = not host._authorized()
+                self.status = self.progress_text(host, snapshot, inactive=inactive)
+                if inactive or snapshot['state'] in ('COMPLETE','STOPPED'):
                     self.shutdown()
-                else:
-                    counters = journal.status(self.root, host.pairing_id, host.session_id)
-                    self.status = '接続待受 / 通信 %d/40 / 人工サイクル %s/2' % (
-                        counters['next_seq']-1,
-                        snapshot['completed_cycles'] if snapshot['completed_cycles'] is not None else '—')
             except Exception:
                 self.blocked = True
                 self.status = '記録要確認 / 自動再実行なし'
@@ -199,17 +215,15 @@ class DesktopLink:
             self.expected_token = o.saved_token
             if not self.live(session):
                 raise ValueError('HLT_DESKTOP_AUTHORITY')
-            if (os.path.lexists(self.root / cycles.REVOKED) or
-                    not session['issued'] <= self.now() < session['expires']):
-                self.status = '取消・期限外 / 結果と上限保持'
-                return
             restored = pairing.restore_host(self.root, self.vault_factory, self.runtime,
                 now=self.now, execution_allowed=self.live, context_allowed=self.live,
                 execution_lock=o.runner_execution_lock, cancel=self.cancel,
                 app_version=self.runtime['VERSION'])
             host, port = restored
-            if host._snapshot()['state'] in ('COMPLETE','STOPPED'):
-                self.status = '終了済み / 保存済み結果保持'
+            snapshot = host._snapshot()
+            inactive = not host._authorized()
+            self.status = self.progress_text(host, snapshot, inactive=inactive)
+            if inactive or snapshot['state'] in ('COMPLETE','STOPPED'):
                 return
             lifecycle = ListenerLifecycle(host, port)
             # Exclude the existing desktop jobs and updater for the entire listener lifetime.
@@ -218,7 +232,7 @@ class DesktopLink:
             o.buttons()
             self.lifecycle = lifecycle
             lifecycle.start()
-            self.status = 'Hub接続待受 / 人工専用 / 研究ロック中'
+            self.status = self.progress_text(host, snapshot)
         except Exception:
             self.blocked = True
             self.status = '接続設定・認証・保存記録を要確認'

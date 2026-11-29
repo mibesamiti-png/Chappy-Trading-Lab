@@ -140,3 +140,296 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(link.root.name,'trial-03')
         with self.assertRaises(Exception):next_trial()
         self.assertEqual(before,{p:p.read_bytes() for p in before})
+
+
+    def test_active_checkpoint_restore_and_uncertain_claim_display(self):
+        # Exercise real desktop lifecycle and saved signed RPC state; no provider,
+        # external network or calculation. RPC is in-process to isolate recovery.
+        import hashlib
+        import hmac
+        import runner_hlt_wire as wire
+        import runner_hlt_journal as journal
+        self.setup()
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        counter=0
+        def request(op,seq=None,body=None):
+            nonlocal counter
+            counter+=1
+            return dict(v=1,kind='request',pairing_id=record['pairing_id'],
+                session_id=record['session_id'],request_id='%032x'%counter,
+                issued=101,op=op,seq=seq,body=body if body is not None else {})
+        def call(link,req):
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            result=wire.decode(link.lifecycle.host.rpc(raw))
+            mac=result.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(result),hashlib.sha256).hexdigest())
+            self.assertEqual(result['request_sha256'],wire.digest(req))
+            return result['body']
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        first=request('tick',1,{'response':None})
+        out=call(link,first)
+        self.assertEqual(out['state'],'NEED_DECISION')
+        link.poll()
+        self.assertIn('1/40',link.status)
+        self.drain(link)
+        self.assertFalse((self.root/cycles.REVOKED).exists())
+        restored=self.link();restored.poll();self.addCleanup(lambda:self.drain(restored))
+        self.assertTrue(restored.blocks_update())
+        status=call(restored,request('status'))
+        self.assertEqual(status['next_seq'],2)
+        self.assertEqual(call(restored,request('receipt',body=status['last_receipt']))['result'],out)
+        with self.assertRaises(ValueError):
+            call(restored,first)
+        accepted=call(restored,request('tick',2,{'response':self.f.answer(out)}))
+        self.assertEqual(accepted['state'],'SAVED')
+        # Model a process loss after durable claim, before transition/receipt.
+        pending=request('tick',3,{'response':None})
+        journal.claim(self.root,pending,now=101,authorized=lambda:True)
+        restored.poll()
+        self.assertIn('記録要確認',restored.status)
+        self.assertIn('3/40',restored.status)
+        self.drain(restored)
+        after=self.link();after.poll();self.addCleanup(lambda:self.drain(after))
+        self.assertIn('記録要確認',after.status)
+        self.assertIn('3/40',after.status)
+        status=call(after,request('status'))
+        self.assertEqual(status['state'],'NEEDS_REVIEW')
+        self.assertEqual(status['next_seq'],3)
+        self.assertEqual(call(after,request('receipt',body=dict(seq=3,request_sha256=wire.digest(pending))))['state'],'NEEDS_REVIEW')
+        self.assertEqual(call(after,request('tick',3,{'response':None}))['state'],'NEEDS_REVIEW')
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual(call(after,request('stop'))['state'],'STOPPED')
+        self.drain(after)
+        inactive=self.link();inactive.poll()
+        self.assertFalse(inactive.blocks_update())
+        self.assertIn('記録要確認',inactive.status)
+        self.assertIn('3/40',inactive.status)
+        self.assertIn('権限終了',inactive.status)
+        self.assertTrue((self.root/cycles.REVOKED).exists())
+
+
+    def test_socket_checkpoint_restart_receipt_and_next_transition(self):
+        """Actual loopback HTTP, original fixed port, saved authority; no live AI."""
+        import hashlib
+        import hmac
+        from http.client import HTTPConnection
+        import runner_hlt_wire as wire
+        import runner_hlt_journal as journal
+        self.setup()
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        counter=0
+        def request(op,seq=None,body=None):
+            nonlocal counter
+            counter+=1
+            return dict(v=1,kind='request',pairing_id=record['pairing_id'],
+                session_id=record['session_id'],request_id='%032x'%counter,
+                issued=101,op=op,seq=seq,body={} if body is None else body)
+        def http(req,expected=200,discard=False):
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            conn=HTTPConnection('127.0.0.1',record['port'],timeout=5)
+            try:
+                conn.request('POST','/hlt/v1/rpc',body=raw,
+                    headers={'Content-Type':'application/json'})
+                response=conn.getresponse()
+                self.assertEqual(response.status,expected)
+                payload=response.read()
+            finally:
+                conn.close()
+            if discard or expected!=200:
+                return None
+            result=wire.decode(payload)
+            mac=result.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(result),hashlib.sha256).hexdigest())
+            self.assertEqual(result['request_id'],req['request_id'])
+            self.assertEqual(result['request_sha256'],wire.digest(req))
+            return result['body']
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        self.assertTrue(link.blocks_update(),link.status)
+        first=request('tick',1,{'response':None})
+        # Client intentionally discards the first response, not a new execution.
+        http(first,discard=True)
+        before=journal.status(self.root,record['pairing_id'],record['session_id'])
+        self.assertEqual(before['next_seq'],2)
+        session_bytes=(self.root/cycles.SESSION).read_bytes()
+        self.drain(link)
+        self.assertFalse((self.root/cycles.REVOKED).exists())
+        # Exact same port and pairing; no new setup, no clock or budget reset.
+        restored=self.link();restored.poll();self.addCleanup(lambda:self.drain(restored))
+        self.assertTrue(restored.blocks_update() and not restored.blocked,restored.status)
+        status=http(request('status'))
+        self.assertTrue(status['authorized'])
+        self.assertEqual(status['next_seq'],2)
+        self.assertEqual(status['last_receipt'],before['last_receipt'])
+        receipt=http(request('receipt',body=before['last_receipt']))
+        self.assertEqual(receipt['state'],'FOUND')
+        self.assertEqual(receipt['result']['state'],'NEED_DECISION')
+        http(first,expected=400)
+        self.assertEqual(http(request('tick',2,{'response':self.f.answer(receipt['result'])}))['state'],'SAVED')
+        self.assertEqual(http(request('status'))['next_seq'],3)
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual((self.root/cycles.SESSION).read_bytes(),session_bytes)
+        self.assertEqual(http(request('stop'))['state'],'STOPPED')
+        self.drain(restored)
+        last=self.link();last.poll()
+        self.assertFalse(last.blocks_update())
+        self.assertIn('2/40',last.status)
+        self.assertTrue((self.root/cycles.REVOKED).exists())
+
+
+# Spawn entry point: separate interpreter, same saved synthetic root and existing
+# production DesktopLink. No private environment or real credentials.
+def _process_recovery_worker(root, pipe):
+    import base64
+    from types import SimpleNamespace
+    class FixtureVault:
+        def __init__(self,path):self.path=path
+        def load(self):return base64.b64decode(self.path.read_bytes(),validate=True).decode('utf-8')
+    owner=SimpleNamespace(path=str(Path(root)/'existing.sqlite'),busy=False,resident=False,
+        parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+        saved_token='artificial-saved-auth',token=SimpleNamespace(get=lambda:'artificial-saved-auth'),
+        runner_execution_lock=threading.Lock(),buttons=lambda:None)
+    runtime=dict(fixture.existing.scope,VERSION='0.8.52')
+    def forbidden(*args,**kwargs):raise AssertionError('unexpected calculation')
+    runtime['pilot_compare']=forbidden
+    link=desktop.DesktopLink(owner,runtime,vault_factory=FixtureVault,now=lambda:101)
+    # Expose only artificial test listener bind errors, never production data.
+    original_start=desktop.ListenerLifecycle.start
+    errors=[]
+    def observed_start(lifecycle):
+        try:return original_start(lifecycle)
+        except OSError as exc:
+            errors.append((type(exc).__name__,exc.errno,getattr(exc,'winerror',None)))
+            raise
+    desktop.ListenerLifecycle.start=observed_start
+    try:
+        link.poll()
+        pipe.send((os.getpid(),link.blocks_update() and not link.blocked,
+            link.status+(' / fixture bind error '+str(errors) if errors else '')))
+        while not pipe.poll(.05):
+            link.poll()
+        if pipe.recv()!='close':raise AssertionError('unexpected control')
+    finally:
+        link.shutdown()
+        deadline=time.monotonic()+8
+        while link.blocks_update() and time.monotonic()<deadline:
+            time.sleep(.02);link.poll()
+        pipe.close()
+    if link.blocks_update():raise AssertionError('worker did not drain')
+
+
+class ProcessRecoveryTests(unittest.TestCase):
+    def test_spawned_process_checkpoint_and_abrupt_exit(self):
+        import base64
+        import hashlib
+        import hmac
+        import multiprocessing
+        from http.client import HTTPConnection
+        import socket
+        import runner_hlt_wire as wire
+        import runner_hlt_journal as journal
+        f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+        f.setUp();self.addCleanup(f.doCleanups)
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name).resolve()
+        class FixtureVault:
+            def __init__(self,path):self.path=path
+            def save(self,raw):self.path.write_bytes(base64.b64encode(raw.encode('utf-8')))
+            def load(self):return base64.b64decode(self.path.read_bytes(),validate=True).decode('utf-8')
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        desktop.provision(root,f.s,f.session['queue_record'],'artificial-saved-auth',
+            now=100,approved=True,port=port,vault_factory=FixtureVault)
+        record=pairing.load(root,FixtureVault)
+        key=bytes.fromhex(record['key_hex'])
+        session=(root/cycles.SESSION).read_bytes()
+        consent=(root/desktop.CONSENT).read_bytes()
+        ctx=multiprocessing.get_context('spawn')
+        def cleanup(process,pipe):
+            if process.is_alive():process.terminate();process.join(10)
+            pipe.close()
+            process.close()
+        def start():
+            parent,child=ctx.Pipe()
+            process=ctx.Process(target=_process_recovery_worker,args=(str(root),child))
+            process.start();child.close()
+            self.addCleanup(cleanup,process,parent)
+            self.assertTrue(parent.poll(15),'child startup timeout')
+            pid,active,status=parent.recv()
+            self.assertEqual(pid,process.pid)
+            self.assertNotEqual(pid,os.getpid())
+            return process,parent,active,status
+        def close(process,pipe):
+            pipe.send('close');process.join(15)
+            self.assertFalse(process.is_alive())
+            self.assertEqual(process.exitcode,0)
+        count=0
+        def req(op,seq=None,body=None):
+            nonlocal count
+            count+=1
+            return dict(v=1,kind='request',pairing_id=record['pairing_id'],
+                session_id=record['session_id'],request_id='%032x'%count,
+                issued=101,op=op,seq=seq,body={} if body is None else body)
+        def call(request,expected=200):
+            raw=wire.canonical(dict(request,mac=hmac.new(key,wire.canonical(request),hashlib.sha256).hexdigest()))
+            conn=HTTPConnection('127.0.0.1',port,timeout=5)
+            try:
+                conn.request('POST','/hlt/v1/rpc',body=raw,headers={'Content-Type':'application/json'})
+                reply=conn.getresponse();self.assertEqual(reply.status,expected)
+                payload=reply.read()
+            finally:conn.close()
+            if expected!=200:return None
+            result=wire.decode(payload);mac=result.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(result),hashlib.sha256).hexdigest())
+            self.assertEqual(result['request_id'],request['request_id'])
+            self.assertEqual(result['request_sha256'],wire.digest(request))
+            return result['body']
+        a,pa,active,status=start()
+        self.assertTrue(active,status)
+        first=req('tick',1,{'response':None})
+        out=call(first)
+        self.assertEqual(out['state'],'NEED_DECISION')
+        close(a,pa)
+        b,pb,active,status=start()
+        self.assertTrue(active,status)
+        self.assertIn('1/40',status)
+        cursor=call(req('status'))
+        self.assertEqual(cursor['next_seq'],2)
+        self.assertEqual(call(req('receipt',body=cursor['last_receipt']))['result'],out)
+        call(first,expected=400)
+        self.assertEqual(call(req('tick',2,{'response':f.answer(out)}))['state'],'SAVED')
+        # Abruptly terminate only after confirmed durable receipt.
+        b.terminate();b.join(15)
+        self.assertFalse(b.is_alive())
+        self.assertNotEqual(b.exitcode,0)
+        c,pc,active,status=start()
+        self.assertTrue(active,status)
+        self.assertIn('2/40',status)
+        cursor=call(req('status'))
+        self.assertEqual(cursor['next_seq'],3)
+        self.assertEqual(call(req('receipt',body=cursor['last_receipt']))['result']['state'],'SAVED')
+        # Inject a pending claim using the existing journal to represent an
+        # interrupted transition. Do not invoke the computation or provider.
+        pending=req('tick',3,{'response':None})
+        journal.claim(root,pending,now=101,authorized=lambda:True)
+        c.terminate();c.join(15)
+        self.assertFalse(c.is_alive())
+        d,pd,active,status=start()
+        self.assertTrue(active,status)
+        self.assertIn('記録要確認',status)
+        self.assertIn('3/40',status)
+        self.assertEqual(call(req('status'))['state'],'NEEDS_REVIEW')
+        self.assertEqual(call(req('receipt',body=dict(seq=3,request_sha256=wire.digest(pending))))['state'],'NEEDS_REVIEW')
+        self.assertEqual(call(req('tick',3,{'response':None}))['state'],'NEEDS_REVIEW')
+        self.assertEqual(call(req('stop'))['state'],'STOPPED')
+        close(d,pd)
+        e,pe,active,status=start()
+        self.assertFalse(active,status)
+        self.assertIn('3/40',status)
+        self.assertIn('権限終了',status)
+        close(e,pe)
+        self.assertEqual((root/cycles.SESSION).read_bytes(),session)
+        self.assertEqual((root/desktop.CONSENT).read_bytes(),consent)
+        self.assertTrue((root/cycles.REVOKED).exists())
+        self.assertEqual(journal.status(root,record['pairing_id'],record['session_id'])['next_seq'],3)
