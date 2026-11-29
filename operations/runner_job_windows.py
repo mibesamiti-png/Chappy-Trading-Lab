@@ -30,6 +30,13 @@ def _history(root,comments,prior,*,closed,partition,batch_path):
     history=dict(prior)
     _,rest=partition(comments,history)
     sessions=set()
+    # Detect cross-window session reuse as well as within-window duplicates.
+    for c in comments:
+        if c['id'] in history and c['body'].startswith(MARKERS[0]):
+            nonce=json.loads(c['body'].split('\n',2)[1])['session_id']
+            if nonce in sessions:
+                raise ValueError('WINDOW_SESSION_REUSED')
+            sessions.add(nonce)
     for n in range(1,4):
         path=_directory(batch_path(root,n))
         saved=_read(path/'remote_sequence_v2_closed.local.json')
@@ -71,6 +78,9 @@ def create_grant(root,comments,grant_id,issued,seconds,windows,*,approved,closed
     if approved is not True:
         raise ValueError('WINDOW_APPROVAL')
     root=_directory(root)
+    # Refuse a second grant before inspecting a later or partial transcript.
+    if os.path.lexists(root/GRANT) or os.path.lexists(root/REVOKED):
+        raise FileExistsError('WINDOW_GRANT_ALREADY_BOUND')
     history=_history(root,comments,{},closed=closed,partition=partition,batch_path=batch_path)
     _,rest=partition(comments,history)
     if any(c['body'].startswith(MARKERS) for c in rest):

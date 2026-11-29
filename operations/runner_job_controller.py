@@ -13,8 +13,10 @@ COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
 RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
 
 
-def session_comments(comments, record, *, scan):
+def session_comments(comments, record, *, scan, max_sessions=3):
     """Validate every visible earlier complete session; never skip unknown history."""
+    if type(max_sessions) is not int or max_sessions not in (3,6,9):
+        raise ValueError('CONTROLLER_SESSION_LIMIT')
     if type(comments) is not list or len(comments)>=100:
         raise ValueError('CONTROLLER_MAIL_LIMIT')
     batches=[]
@@ -32,7 +34,7 @@ def session_comments(comments, record, *, scan):
                 nonce=rec['session_id']
             except (ValueError,KeyError,TypeError,IndexError):
                 raise ValueError('CONTROLLER_READY')
-            if type(nonce) is not str or nonce in seen or len(batches)>=3:
+            if type(nonce) is not str or nonce in seen or len(batches)>=max_sessions:
                 raise ValueError('CONTROLLER_SESSIONS')
             seen.add(nonce)
             batches.append((rec,[item]))
@@ -85,13 +87,15 @@ def _directory(path):
     return path
 
 
-def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,scan,digest):
+def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,scan,digest,max_sessions=3):
     """Return one state; at most one POST. The caller owns trusted auth and transport.
 
     root must be a persistent private shared directory for cooperating controllers.
     allowed(plan,record) must check the actual owner's current grant.
     live_record(record) must independently re-fetch and validate queue and lease.
     read/post are bound to the fixed authorized PR #47, never model-provided URLs.
+    max_sessions is a trusted caller-supplied bound (3 legacy; 6 or 9 only
+    for an explicitly authorized continuation). It is not permission.
     """
     def guard():
         if allowed(plan,record) is not True:
@@ -99,7 +103,7 @@ def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,s
         if digest(live_record(record))!=digest(record):
             raise ValueError('CONTROLLER_LIVE_CHANGED')
     guard()
-    items=session_comments(read(),record,scan=scan)
+    items=session_comments(read(),record,scan=scan,max_sessions=max_sessions)
     action=next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)
     if action['state'] in ('STOPPED','WAIT_READY'):
         return action
@@ -129,7 +133,7 @@ def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,s
     # Revalidate immediately before claiming; if an earlier attempt has
     # an uncertain post, never send another command automatically.
     guard()
-    current=session_comments(read(),record,scan=scan)
+    current=session_comments(read(),record,scan=scan,max_sessions=max_sessions)
     fresh=next_action(plan,record,current,now(),parse=parse,scan=scan,digest=digest)
     if current!=items or fresh!=action:
         raise ValueError('CONTROLLER_TRANSCRIPT_CHANGED')
@@ -141,7 +145,7 @@ def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,s
         return {'state':'POST_UNCERTAIN','command':None}
     # If interruption or revoke occurs after claim, the claim stays.
     guard()
-    if session_comments(read(),record,scan=scan)!=items:
+    if session_comments(read(),record,scan=scan,max_sessions=max_sessions)!=items:
         raise ValueError('CONTROLLER_TRANSCRIPT_CHANGED')
     if next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)!=action:
         return {'state':'STOPPED','command':None}
@@ -150,7 +154,7 @@ def controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,s
         response=post(body)
     except Exception:
         return {'state':'POST_UNCERTAIN','command':None}
-    after=session_comments(read(),record,scan=scan)
+    after=session_comments(read(),record,scan=scan,max_sessions=max_sessions)
     _,seen,results=scan(after,record)
     n=command['sequence']
     if (type(response) is not dict or type(response.get('id')) is not int or

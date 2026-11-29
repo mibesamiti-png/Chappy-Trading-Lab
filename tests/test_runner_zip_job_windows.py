@@ -1,4 +1,5 @@
 """Existing real V2 service plus bounded continuation; artificial only."""
+import json
 import sys
 import tempfile
 import threading
@@ -6,6 +7,8 @@ import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'operations'))
 from runner_job_windows import create_grant,tick,revoke,GRANT
+from runner_job_controller import controller_tick
+from runner_job_plan import build_plan
 import test_runner_zip_plan_proposals as existing
 
 
@@ -72,7 +75,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.run_new(grant),('COMPLETE',24))
         self.assertEqual(old,{p:p.read_bytes() for p in old})
         self.assertEqual(len(list(self.root.rglob('remote_sequence_v2_*_result.local.json'))),36)
-        with self.assertRaises(FileExistsError):
+        with self.assertRaisesRegex(FileExistsError,'WINDOW_GRANT_ALREADY_BOUND'):
             self.grant()
         self.assertEqual(len(self.comments),81)
     def test_no_grant_or_unsealed_history(self):
@@ -103,3 +106,47 @@ class WindowTests(unittest.TestCase):
         self.now=700
         self.assertEqual(self.run_new(grant),('STOPPED',None))
         self.assertEqual(len(self.comments),47)
+
+    def test_real_controller_uses_same_finite_grant_across_windows(self):
+        self.legacy()
+        grant=self.grant()
+        controller=self.root/'controller'
+        controller.mkdir()
+        def run():
+            return self.run_new(grant)
+        for batch in range(6):
+            self.assertEqual(run(),('WAITING',batch*4))
+            rec=json.loads(self.comments[-1]['body'].split('\n')[1])
+            kw=dict(parse=self.s['seq_parse'],digest=self.s['pilot_digest'])
+            steps=[dict(operation='horizon-completeness-v1',
+                        parameters=dict(horizon=15,missing=i+batch)) for i in range(4)]
+            plan=build_plan(rec,steps,100,600,**kw)
+            def ctl(limit=9):
+                return controller_tick(controller,plan,rec,read=lambda:self.comments[:],
+                    post=self.post,live_record=lambda r:self.s['seq_record'](
+                        self.live,r['session_id'],r['operations']),
+                    allowed=lambda *_:self.permit and self.s['resume_read'](self.root/GRANT)==grant,
+                    now=lambda:self.now,scan=self.s['seq_scan'],max_sessions=limit,**kw)
+            if batch==0:
+                with self.assertRaisesRegex(ValueError,'CONTROLLER_SESSIONS'):
+                    ctl(3)
+            for i in range(1,5):
+                self.assertEqual(ctl()['state'],'POSTED')
+                self.assertEqual(ctl()['state'],'WAIT_RESULT')
+                self.assertEqual(run(),('COMPLETE' if batch==5 and i==4 else 'WAITING',batch*4+i))
+            self.assertEqual(ctl()['state'],'COMPLETE')
+        self.assertEqual(run(),('COMPLETE',24))
+        self.assertEqual(len(self.comments),81)
+        self.assertEqual(len(list(controller.rglob('send_*.json'))),24)
+
+    def test_duplicate_grant_refused_before_and_after_revoke(self):
+        self.legacy()
+        grant=self.grant(windows=1)
+        before=(self.root/GRANT).read_bytes()
+        with self.assertRaisesRegex(FileExistsError,'WINDOW_GRANT_ALREADY_BOUND'):
+            self.grant()
+        revoke(self.root,grant)
+        with self.assertRaisesRegex(FileExistsError,'WINDOW_GRANT_ALREADY_BOUND'):
+            self.grant()
+        self.assertEqual((self.root/GRANT).read_bytes(),before)
+        self.assertEqual(self.run_new(grant),('STOPPED',None))
