@@ -3129,6 +3129,71 @@ def ctl001_dependency_text(report):
             ' / 元Work環境は未確認・研究ロック中')
 
 
+CTL001_ROUTE_FILE='ctl001_existing_runtime_routes.local.json'
+
+
+def ctl001_existing_routes(parent,version):
+    """Reuse the validated same-version diagnostics, without rerunning them.
+
+    A recorded PASS is evidence of a previous check, not a new execution
+    or a claim of current scientific permissions. Base Python and the
+    dedicated Parquet interpreter are deliberately separate.
+    """
+    parent=local_folder(str(parent))
+    report={'schema':1,'scope':'EXISTING_LOCAL_RUNTIME_EVIDENCE_ONLY',
+            'version':version,'parquet_route':'UNVERIFIED','calendar_index_route':'UNVERIFIED',
+            'scientific_pipeline_route':'UNVERIFIED','original_work':'UNVERIFIED',
+            'research_access':'LOCKED','holdout':'LOCKED','market_member_reads':0}
+    try:
+        diag=diagnostic_read(parent,version)
+    except (OSError,ValueError,TypeError,KeyError,RecursionError):
+        diag=None
+    if diag is not None:
+        checks={row['key']:row['status'] for row in diag['steps']}
+        def state(keys):
+            values=[checks.get(key) for key in keys]
+            if all(v=='PASS' for v in values):
+                return 'RECORDED_PASS'
+            if any(v not in ('PASS','SKIP_NOT_CONFIGURED',None) for v in values):
+                return 'RECORDED_FAILURE'
+            return 'UNVERIFIED'
+        report['parquet_route']=state(('parquet',))
+        report['calendar_index_route']=state(('calendar_index',))
+        report['scientific_pipeline_route']=state(('ohlcv','aggregation','horizons','session_map',
+                                                'statistics','pipeline','prefix','batch_adapter'))
+        # Evidence of a cached PASS does not substitute for the owned
+        # environment still being present. Do not search outside this folder.
+        if report['parquet_route']=='RECORDED_PASS':
+            try:
+                target=local_folder(str(parent/'ctl_pyarrow_26_0_1'))
+                marker=target/'ctl-owned.txt'
+                exe=target/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
+                local_folder(str(exe.parent))
+                for p in (marker,exe):
+                    st=p.lstat()
+                    if (not stat.S_ISREG(st.st_mode) or p.is_symlink() or
+                            getattr(st,'st_file_attributes',0)&0x400):
+                        raise ValueError('RUNTIME_ROUTE_PATH')
+                if marker.stat().st_size!=len(b'CTL_PYARROW_26_0_1\n') or marker.read_bytes()!=b'CTL_PYARROW_26_0_1\n':
+                    raise ValueError('RUNTIME_ROUTE_MARKER')
+            except (OSError,ValueError):
+                report['parquet_route']='UNVERIFIED'
+        if report['parquet_route']!='RECORDED_PASS' and report['scientific_pipeline_route']=='RECORDED_PASS':
+            report['scientific_pipeline_route']='UNVERIFIED'
+    dest=parent/CTL001_ROUTE_FILE
+    atomic(dest,json.dumps(report,sort_keys=True).encode())
+    if resume_read(dest)!=report:
+        raise ValueError('CTL001_ROUTE_SAVE')
+    return report
+
+
+def ctl001_route_text(report):
+    return ('CTL-001 既存環境の検査証拠（再計算なし）：専用PyArrow '+report['parquet_route']+
+            ' / 保存済みカレンダー索引 '+report['calendar_index_route']+
+            ' / 人工処理パイプライン '+report['scientific_pipeline_route']+
+            ' / 元Work環境未確認・研究ロック中')
+
+
 def ctl001_startup_save(parent):
     parent=local_folder(str(parent))
     report=ctl001_local_snapshot(parent)
@@ -6751,7 +6816,8 @@ class DataDesktop(UpdateDesktop):
             try:
                 local=ctl001_startup_text(ctl001_startup_save(parent))
                 deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
-                results.put((True,local+'\n'+deps))
+                routes=ctl001_route_text(ctl001_existing_routes(parent,VERSION))
+                results.put((True,local+'\n'+deps+'\n'+routes))
             except Exception:
                 results.put((False,'CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中'))
         def poll():
