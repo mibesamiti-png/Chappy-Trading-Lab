@@ -4286,6 +4286,165 @@ def revision_display(result):
             '\n'.join(axis+'：'+value for axis,value in obj['responses'].items()))
 
 
+
+REASSESS_REQUEST_FILE='ctl_plan_reassess_request_v1.json'
+REASSESS_RESULT_FILE='ctl_plan_reassess_result_v1.json'
+REASSESS_REQUEST='CTL_PLAN_REASSESS_REQUEST_V1\n'
+REASSESS_RESULT='CTL_PLAN_REASSESS_RESULT_V1\n'
+
+
+def reassess_record(pr,saved,crit,rv,rs):
+    if rv!=revision_record(pr,saved,crit) or rs!=revision_evaluate(json.dumps(rs['response'],ensure_ascii=False),rv,pr,saved,crit):
+        raise ValueError('REASSESS_REVISION_MISMATCH')
+    if rs['state']!='REASSESSMENT_REQUIRED':
+        raise ValueError('REASSESS_NOT_REQUIRED')
+    digest=hashlib.sha256(json.dumps(rs['response'],sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+    return {'schema':1,'revision':1,'revision_request_id':rs['response']['request_id'],
+            'revision_sha256':digest,'proposal_sha256':rv['proposal_sha256'],
+            'critique_sha256':rv['critique_sha256'],'queue_sha256':rv['queue_sha256'],
+            'scope':'FINAL_REVIEW_ONLY'}
+
+
+def reassess_template(record):
+    return {'schema':1,'request_id':handoff_request_id(record),'revision_sha256':record['revision_sha256'],
+            'assessments':{axis:{'status':'uncertain','evidence':''} for axis in PLAN_REVIEW_AXES},
+            'conclusion':''}
+
+
+def reassess_body(record):
+    return (REASSESS_REQUEST+'CTL 改訂計画の最終再評価依頼（実行禁止・追加改訂なし）\n'
+            'PR #47の元計画・批判評価・改訂計画と最新公開管理文書を確認。改訂ID='+record['revision_request_id']+'\n'
+            '改訂で未解決項目が本当に解決されたか、新たな問題がないかを全6軸で評価。'
+            '根拠不明はuncertain、問題ありはfailed、確認根拠ありのみsupported。自己申告の変更を証拠にしない。'
+            '各根拠と結論は1行300文字以内。問題が残れば今回は停止。全項目supportedでも所有者検討候補のみ。'
+            '独立性や科学的妥当性はこの通信では証明されない。私有データ、研究数値、私有パス、認証情報、コードの公開禁止。'
+            '実行・承認・キュー変更・売買・定期実行・封印アクセスは禁止。\n'
+            '次のマーカーとJSONのみ返信：\n'+REASSESS_RESULT
+            +json.dumps(reassess_template(record),ensure_ascii=False,indent=2))
+
+
+def reassess_evaluate(raw,record,rs):
+    if type(raw) is not str or not 1<=len(raw)<=8192:
+        raise ValueError('REASSESS_SIZE')
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out:
+                raise ValueError('REASSESS_DUPLICATE_KEY')
+            out[key]=value
+        return out
+    obj=json.loads(raw,object_pairs_hook=unique)
+    template=reassess_template(record)
+    if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
+            obj['schema']!=1 or obj['request_id']!=template['request_id'] or
+            obj['revision_sha256']!=record['revision_sha256']):
+        raise ValueError('REASSESS_IDENTITY')
+    digest=hashlib.sha256(json.dumps(rs['response'],sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+    if rs['state']!='REASSESSMENT_REQUIRED' or digest!=record['revision_sha256']:
+        raise ValueError('REASSESS_REVISION_MISMATCH')
+    conclusion=obj['conclusion']
+    if type(conclusion) is not str or not 1<=len(conclusion)<=300 or conclusion!=conclusion.strip() or any(not c.isprintable() for c in conclusion):
+        raise ValueError('REASSESS_CONCLUSION')
+    review=plan_review(plan_evaluate(rs['response']['proposal']),obj['assessments'])
+    state={'REVISION_REQUIRED':'FINAL_STOP_FAILED','EVIDENCE_REQUIRED':'FINAL_STOP_UNCERTAIN',
+           'READY_FOR_OWNER_CONSIDERATION':'READY_FOR_OWNER_CONSIDERATION'}[review['state']]
+    return {'schema':1,'response':obj,'state':state,'further_revision':'NOT_AUTHORIZED',
+            'provenance':'UNVERIFIED_AI_REASSESSMENT_INDEPENDENCE_NOT_PROVEN',
+            'research_access':'LOCKED','holdout':'LOCKED','dispatch':'NOT_AUTHORIZED'}
+
+
+def reassess_saved(parent,record,rs):
+    path=parent/REASSESS_RESULT_FILE
+    if not path.exists():
+        return None
+    result=resume_read(path)
+    if result!=reassess_evaluate(json.dumps(result['response'],ensure_ascii=False),record,rs):
+        raise ValueError('REASSESS_SAVED_MISMATCH')
+    return result
+
+
+def reassess_scan(comments,record,pr,saved,crit,rv,rs):
+    req,remote=revision_scan(comments,rv,pr,saved,crit)
+    if req is None or remote!=rs:
+        raise ValueError('REASSESS_REMOTE_REVISION_MISMATCH')
+    ids=[c['id'] for c in comments if c['body'].startswith(REVISION_RESULT)]
+    requests=[]
+    results=[]
+    for c in comments:
+        body=c['body']
+        if not body.startswith((REASSESS_REQUEST,REASSESS_RESULT)):
+            continue
+        if (c.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>9000):
+            raise ValueError('REASSESS_MAIL_AUTHOR')
+        if body.startswith(REASSESS_REQUEST):
+            if body!=reassess_body(record) or len(ids)!=1 or c['id']<=ids[0]:
+                raise ValueError('REASSESS_REQUEST_MISMATCH')
+            requests.append(c['id'])
+        else:
+            results.append((c['id'],reassess_evaluate(body[len(REASSESS_RESULT):],record,rs)))
+    if len(requests)>1 or len(results)>1 or (results and (not requests or results[0][0]<=requests[0])):
+        raise ValueError('REASSESS_MAIL_AMBIGUOUS')
+    return requests[0] if requests else None,results[0][1] if results else None
+
+
+def reassess_context(parent,pr):
+    saved,crit,rv=revision_context(parent,pr)
+    if resume_read(parent/REVISION_REQUEST_FILE)!=rv:
+        raise ValueError('REASSESS_STALE_REVISION')
+    rs=revision_saved(parent,rv,pr,saved,crit)
+    if rs is None:
+        raise ValueError('REASSESS_NO_REVISION')
+    return saved,crit,rv,rs,reassess_record(pr,saved,crit,rv,rs)
+
+
+def reassess_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('REASSESS_APPROVAL')
+    parent=local_folder(str(parent))
+    pr=plan_record(job_fetch(api))
+    saved,crit,rv,rs,record=reassess_context(parent,pr)
+    path=parent/REASSESS_REQUEST_FILE
+    issued=path.exists()
+    if issued and resume_read(path)!=record:
+        raise ValueError('REASSESS_STALE_REQUEST')
+    if not issued and ((parent/REASSESS_RESULT_FILE).exists() or action!='send'):
+        raise ValueError('REASSESS_NO_REQUEST')
+    prior=reassess_saved(parent,record,rs)
+    if prior is not None:
+        return ('SAVED','最終再評価：'+prior['state']+' / 実行不可・追加改訂なし')
+    request_id,result=reassess_scan(api(MAIL_GET),record,pr,saved,crit,rv,rs)
+    if not issued and request_id is not None:
+        raise ValueError('REASSESS_REMOTE_ORPHAN')
+    if plan_record(job_fetch(api))!=pr or reassess_context(parent,pr)!=(saved,crit,rv,rs,record):
+        raise ValueError('REASSESS_STATE_CHANGED')
+    if action=='receive':
+        if result is None:
+            return ('WAITING','最終再評価の回答待ち')
+        followup_write_once(parent/REASSESS_RESULT_FILE,result)
+        if reassess_saved(parent,record,rs)!=result:
+            raise ValueError('REASSESS_SAVED_MISMATCH')
+        return ('SAVED','最終再評価：'+result['state']+' / 実行不可・追加改訂なし')
+    if request_id is not None:
+        return ('SENT','最終再評価の依頼は送信済み')
+    if not issued:
+        followup_write_once(path,record)
+    response=api(MAIL_POST,'POST',{'body':reassess_body(record)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('REASSESS_POST_UNCERTAIN')
+    seen,_=reassess_scan(api(MAIL_GET),record,pr,saved,crit,rv,rs)
+    if seen!=response['id']:
+        raise ValueError('REASSESS_POST_UNCERTAIN')
+    return ('SENT','最終再評価の依頼を送信 / 研究未実行')
+
+
+def reassess_display(result):
+    obj=result['response']
+    return ('最終再評価：'+result['state']+' / 独立性・内容は未検証 / 実行不可・追加改訂なし\n'+
+            '\n'.join(axis+'：'+obj['assessments'][axis]['status']+' / '+obj['assessments'][axis]['evidence'] for axis in PLAN_REVIEW_AXES)+
+            '\n結論：'+obj['conclusion'])
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4614,6 +4773,27 @@ class DataDesktop(UpdateDesktop):
                                 if not ri:
                                     raise ValueError('REVISION_NO_REQUEST')
                                 ttk.Button(revision_bar,text='改訂計画・対応内容（未検証）',command=lambda:messagebox.showinfo('改訂計画',revision_display(rs),parent=win)).pack(side='left')
+                                if rs['state']=='REASSESSMENT_REQUIRED':
+                                    rr=reassess_record(pr,ps,cs,rv,rs)
+                                    ap=parent/REASSESS_REQUEST_FILE
+                                    ai=ap.exists()
+                                    if ai and resume_read(ap)!=rr:
+                                        raise ValueError('REASSESS_STALE_REQUEST')
+                                    final_review=reassess_saved(parent,rr,rs)
+                                    final_bar=ttk.Frame(pane)
+                                    final_bar.pack(fill='x',pady=4)
+                                    if final_review is not None:
+                                        if not ai:
+                                            raise ValueError('REASSESS_NO_REQUEST')
+                                        ttk.Button(final_bar,text='最終再評価・停止判定（未検証）',command=lambda:messagebox.showinfo('最終再評価',reassess_display(final_review),parent=win)).pack(side='left')
+                                    else:
+                                        def reassess_action(action):
+                                            detail=('公開PR #47へ改訂IDと固定評価依頼を送信します。' if action=='send' else '最終再評価の回答を保存します。')
+                                            if messagebox.askyesno('改訂計画の最終再評価',detail+' 実行・追加改訂は行いません。',parent=win):
+                                                close()
+                                                self.exchange_job_mail('reassess_'+action)
+                                        ttk.Button(final_bar,text='AIに最終再評価を依頼',command=lambda:reassess_action('send')).pack(side='left',padx=4)
+                                        ttk.Button(final_bar,text='最終再評価を受信',command=lambda:reassess_action('receive'),state='normal' if ai else 'disabled').pack(side='left',padx=4)
                             else:
                                 def revise(action):
                                     detail=('公開PR #47へ元提案と批判評価のIDのみを含む固定依頼を送信します。' if action=='send' else '改訂計画を受信・保存します。')
@@ -4786,7 +4966,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action.startswith('revision_'):
+                if action.startswith('reassess_'):
+                    results.put(reassess_exchange(parent,api,action[len('reassess_'):],approved=True))
+                elif action.startswith('revision_'):
                     results.put(revision_exchange(parent,api,action[len('revision_'):],approved=True))
                 elif action.startswith('critique_'):
                     results.put(critique_exchange(parent,api,action[len('critique_'):],approved=True))
