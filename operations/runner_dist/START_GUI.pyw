@@ -3737,6 +3737,171 @@ def followup_exchange(parent,api,action,approved=False):
     return ('SENT','第2回依頼送信・読取照合成功 / PR #47 / 別AI回答待ち')
 
 
+# Proposal intake is not a research execution contract.
+PLAN_REQUEST_FILE='research_plan_request.local.json'
+PLAN_RESULT_FILE='research_plan_proposal.local.json'
+PLAN_REQUEST='CTL_PLAN_REQUEST_V1\n'
+PLAN_RESULT='CTL_PLAN_PROPOSAL_V1\n'
+PLAN_FIELDS=('question','novelty','method','expected_evidence','stop_condition')
+PLAN_KINDS=('synthesis','synthetic_method','descriptive_research','no_proposal')
+
+def plan_record(snapshot):
+    if snapshot['revision']!=2 or snapshot['access']!='LOCKED' or snapshot['remote']!='OBSERVED_IDLE_NOT_ACQUIRED':
+        raise ValueError('PLAN_QUEUE_STOP')
+    return {'schema':1,'contract':'ctl-plan-proposal-v1','revision':2,
+            'queue_sha256':handoff_job_record(snapshot)['queue_sha256'],
+            'scope':'PROPOSAL_ONLY','research_access':'LOCKED','holdout':'LOCKED'}
+
+
+def plan_template(record):
+    return {'schema':1,'request_id':handoff_request_id(record),'kind':'no_proposal',
+            'data_scope':'NONE','question':'','novelty':'','method':'','expected_evidence':'',
+            'stop_condition':'','budget_minutes':0,'max_tests':0,'prior_tasks':[]}
+
+
+def plan_body(record):
+    return (PLAN_REQUEST+'CTL 研究計画の提案依頼（実行禁止）\n'
+            '最新mainのRESEARCH_CHARTER、AUTONOMY_RULES、STATE、TASK_QUEUEとHANDOFF、PR #47/#48を確認。CTL-001未完了、CTL-002〜005完了済み、予測モデル分岐はno-go、2026封印、CTL-006承認待ち。\n'
+            '既存研究と異なる問いを最大1件提案するか、提案なしと判断してください。既存資料の統合(synthesis)、人工データによる方法研究(synthetic_method)、将来の記述的学術研究(descriptive_research)のいずれか。実市場研究の実行、予測モデル、売買、封印データ、権限取得、スケジュールは禁止。\n'
+            '予算は最大30分・3比較。descriptive_researchのみdata_scope=PRE2026_DESCRIPTIVE_ONLY、それ以外はNONE。prior_tasksは参照するCTL-002〜005のみ。各文章は1行、300文字以内。問い・新規性・方法・必要な証拠・停止条件を明示。no_proposalなら文章を空、予算0、参照空とする。\n'
+            'PR #47のコメントに CTL_PLAN_PROPOSAL_V1 の1行とその直後に以下のJSONのみ。私有パス・認証情報・研究数値・生データ・実行コードを公開しないこと。提案は実行承認ではない。\n'
+            +json.dumps(plan_template(record),ensure_ascii=False,indent=2))
+
+
+def plan_validate(raw,record):
+    if type(raw) is not str or not 1<=len(raw)<=4096:
+        raise ValueError('PLAN_SIZE')
+    def unique(pairs):
+        obj={}
+        for key,value in pairs:
+            if key in obj:
+                raise ValueError('PLAN_DUPLICATE_KEY')
+            obj[key]=value
+        return obj
+    obj=json.loads(raw,object_pairs_hook=unique)
+    template=plan_template(record)
+    if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
+            obj['schema']!=1 or obj['request_id']!=template['request_id'] or obj['kind'] not in PLAN_KINDS):
+        raise ValueError('PLAN_SCHEMA')
+    if obj['data_scope']!=('PRE2026_DESCRIPTIVE_ONLY' if obj['kind']=='descriptive_research' else 'NONE'):
+        raise ValueError('PLAN_SCOPE')
+    refs=obj['prior_tasks']
+    if type(refs) is not list or len(refs)>4 or any(type(x) is not str or x not in ('CTL-002','CTL-003','CTL-004','CTL-005') for x in refs) or len(set(refs))!=len(refs):
+        raise ValueError('PLAN_REFERENCES')
+    for field in PLAN_FIELDS:
+        value=obj[field]
+        if type(value) is not str or len(value)>300 or any(not c.isprintable() for c in value) or value!=value.strip():
+            raise ValueError('PLAN_TEXT')
+    minutes,tests=obj['budget_minutes'],obj['max_tests']
+    if type(minutes) is not int or type(tests) is not int:
+        raise ValueError('PLAN_BUDGET')
+    if obj['kind']=='no_proposal':
+        if minutes or tests or refs or any(obj[field] for field in PLAN_FIELDS):
+            raise ValueError('PLAN_NO_PROPOSAL')
+    elif not (1<=minutes<=30 and 1<=tests<=3 and all(obj[field] for field in PLAN_FIELDS)):
+        raise ValueError('PLAN_BUDGET_OR_CONTENT')
+    return obj
+
+
+def plan_evaluate(obj):
+    return {'state':'NO_PROPOSAL_STOP' if obj['kind']=='no_proposal' else 'OWNER_SCOPE_AND_NOVELTY_REVIEW',
+            'provenance':'UNVERIFIED_AI_PROPOSAL','proposal':obj,
+            'research_access':'LOCKED','holdout':'LOCKED','dispatch':'NOT_AUTHORIZED'}
+
+
+def plan_saved(parent,record):
+    dest=parent/PLAN_RESULT_FILE
+    if not dest.exists():
+        return None
+    saved=resume_read(dest)
+    obj=plan_validate(json.dumps(saved.get('proposal'),ensure_ascii=False),record)
+    if saved!=plan_evaluate(obj):
+        raise ValueError('PLAN_SAVED_MISMATCH')
+    return saved
+
+
+def plan_scan(comments,record):
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('PLAN_MAIL_LIMIT')
+    requests=[]
+    results=[]
+    expected=plan_body(record)
+    for comment in comments:
+        if type(comment) is not dict or type(comment.get('body')) is not str:
+            raise ValueError('PLAN_MAIL_FORMAT')
+        body=comment['body']
+        if not body.startswith((PLAN_REQUEST,PLAN_RESULT)):
+            continue
+        if (comment.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(comment.get('id')) is not int or comment['id']<=0 or len(body)>8192):
+            raise ValueError('PLAN_MAIL_AUTHOR')
+        if body.startswith(PLAN_REQUEST):
+            if body!=expected:
+                raise ValueError('PLAN_REQUEST_MISMATCH')
+            requests.append(comment['id'])
+        else:
+            raw=body[len(PLAN_RESULT):]
+            results.append((comment['id'],plan_validate(raw,record)))
+    if len(requests)>1 or len(results)>1 or (results and (not requests or results[0][0]<=requests[0])):
+        raise ValueError('PLAN_MAIL_AMBIGUOUS')
+    return requests[0] if requests else None,results[0][1] if results else None
+
+
+def plan_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('PLAN_APPROVAL')
+    parent=local_folder(str(parent))
+    record=plan_record(job_fetch(api))
+    dest=parent/PLAN_REQUEST_FILE
+    issued=dest.exists()
+    if issued and resume_read(dest)!=record:
+        raise ValueError('PLAN_STALE_REQUEST')
+    if not issued and ((parent/PLAN_RESULT_FILE).exists() or action!='send'):
+        raise ValueError('PLAN_NO_REQUEST')
+    saved=plan_saved(parent,record)
+    if saved is not None:
+        return ('SAVED',plan_summary(saved))
+    request_id,obj=plan_scan(api(MAIL_GET),record)
+    if not issued and request_id is not None:
+        raise ValueError('PLAN_REMOTE_ORPHAN')
+    if plan_record(job_fetch(api))!=record:
+        raise ValueError('PLAN_STATE_CHANGED')
+    if action=='receive':
+        if obj is None:
+            return ('WAITING','研究計画の提案待ち')
+        expected=plan_evaluate(obj)
+        followup_write_once(parent/PLAN_RESULT_FILE,expected)
+        if plan_saved(parent,record)!=expected:
+            raise ValueError('PLAN_SAVED_MISMATCH')
+        return ('SAVED',plan_summary(expected))
+    if request_id is not None:
+        return ('SENT','研究計画の依頼は送信済み / PR #47')
+    if not issued:
+        followup_write_once(dest,record)
+    response=api(MAIL_POST,'POST',{'body':plan_body(record)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('PLAN_POST_UNCERTAIN')
+    seen,_=plan_scan(api(MAIL_GET),record)
+    if seen!=response['id']:
+        raise ValueError('PLAN_POST_UNCERTAIN')
+    return ('SENT','研究計画の提案依頼を送信 / PR #47 / 研究未実行')
+
+
+def plan_summary(saved):
+    return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
+            ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
+
+
+def plan_display(saved):
+    obj=saved['proposal']
+    if obj['kind']=='no_proposal':
+        return plan_summary(saved)+'\n提案なし・停止'
+    labels=('研究の問い','既存研究との差','方法','必要な証拠','停止条件')
+    return (plan_summary(saved)+'\n'+
+            '\n'.join(label+'：'+obj[field] for field,label in zip(PLAN_FIELDS,labels))+
+            '\n予算：%d分・最大%d比較\nデータ範囲：%s\n参照：%s'%(obj['budget_minutes'],obj['max_tests'],obj['data_scope'],', '.join(obj['prior_tasks']) or 'なし'))
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -3928,7 +4093,7 @@ class DataDesktop(UpdateDesktop):
         self.folder_dialog=win
         win.title('研究ジョブ管理（計画・選択）')
         win.transient(self.root)
-        win.geometry('760x620')
+        win.geometry('780x660')
         pane=ttk.Frame(win,padding=12)
         pane.pack(fill='both',expand=True)
         ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
@@ -4004,6 +4169,33 @@ class DataDesktop(UpdateDesktop):
                     ttk.Button(followbar,text='第2回結果受信',command=lambda:follow('receive'),state='normal' if issued else 'disabled').pack(side='left',padx=4)
             except Exception:
                 ttk.Label(followbar,text='再検証ジョブ：保存状態または実行権不整合・停止').pack(anchor='w')
+        planbar=ttk.Frame(pane)
+        planbar.pack(fill='x',pady=4)
+        try:
+            pr=plan_record(snapshot)
+            pp=parent/PLAN_REQUEST_FILE
+            pi=pp.exists()
+            if pi and resume_read(pp)!=pr:
+                raise ValueError('PLAN_STALE_REQUEST')
+            ps=plan_saved(parent,pr)
+            if ps is not None:
+                if not pi:
+                    raise ValueError('PLAN_NO_REQUEST')
+                ttk.Label(planbar,text='研究計画：'+ps['state']).pack(anchor='w')
+                def view_plan():
+                    messagebox.showinfo('AI研究計画（未検証・実行不可）',plan_display(ps),parent=win)
+                ttk.Button(planbar,text='保存された研究計画',command=view_plan).pack(side='left')
+            else:
+                def plan_action(action):
+                    detail=('公開PR #47へ固定の提案依頼を送信します。' if action=='send' else '公開PR #47から提案を取得し未検証の計画としてPC内に保存します。')
+                    if not messagebox.askyesno('AI研究計画',detail+' 研究実行・承認は行いません。',parent=win):
+                        return
+                    close()
+                    self.exchange_job_mail('plan_'+action)
+                ttk.Button(planbar,text='AIに研究計画を依頼',command=lambda:plan_action('send')).pack(side='left',padx=4)
+                ttk.Button(planbar,text='研究計画を受信',command=lambda:plan_action('receive'),state='normal' if pi else 'disabled').pack(side='left',padx=4)
+        except Exception:
+            ttk.Label(planbar,text='研究計画：状態不整合または実行権使用中・停止').pack(anchor='w')
         bar=ttk.Frame(pane)
         bar.pack(side='bottom',fill='x')
         def close():
@@ -4149,7 +4341,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action.startswith('followup_'):
+                if action.startswith('plan_'):
+                    results.put(plan_exchange(parent,api,action[len('plan_'):],approved=True))
+                elif action.startswith('followup_'):
                     results.put(followup_exchange(parent,api,action[len('followup_'):],approved=True))
                 else:
                     results.put(job_mail_exchange(parent,api,action,approved=True))

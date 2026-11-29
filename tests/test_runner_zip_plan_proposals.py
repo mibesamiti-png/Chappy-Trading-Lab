@@ -1,0 +1,111 @@
+"""AI proposal mailbox: fixed budget and non-executable draft."""
+import ast
+import hashlib
+import json
+import os
+import re
+import tempfile
+import unittest
+from pathlib import Path
+SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
+tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS'}
+nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
+scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
+exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.parent=Path(tmp.name)
+        tasks=[dict(id='CTL-%03d'%i,priority=i,status='completed') for i in range(1,7)]
+        tasks[0]['status']='blocked'
+        tasks[4]['decision']='no_go_for_new_predictive_models_on_this_branch'
+        tasks[5]['status']='approval_required'
+        q=dict(schema_version=1,revision=2,holdout=dict(year=2026,status='locked'),tasks=tasks)
+        lease=dict(schema_version=1,status='idle',owner=None,task_ids=[],expires_utc=None)
+        self.live=scope['job_snapshot'](q,lease)
+        scope['job_fetch']=lambda api:self.live
+        self.record=scope['plan_record'](self.live)
+        self.comments=[]
+        self.posts=0
+    def api(self,endpoint,method='GET',body=None):
+        if endpoint==scope['MAIL_GET'] and method=='GET':
+            return self.comments[:]
+        if endpoint==scope['MAIL_POST'] and method=='POST':
+            self.posts+=1
+            self.comments.append(dict(id=len(self.comments)+1,body=body['body'],author_association='OWNER'))
+            return self.comments[-1]
+        raise AssertionError(endpoint)
+    def exchange(self,action,approved=True):
+        return scope['plan_exchange'](self.parent,self.api,action,approved)
+    def proposal(self):
+        obj=scope['plan_template'](self.record)
+        obj.update(kind='synthetic_method',question='How is a known synthetic bias represented?',novelty='Compare a distinct fixture',method='Bounded invented data comparison',expected_evidence='Expected error classification',stop_condition='Stop after mismatch or fixed budget',budget_minutes=10,max_tests=2,prior_tasks=['CTL-002'])
+        return obj
+    def reply(self,obj,author='OWNER'):
+        self.comments.append(dict(id=len(self.comments)+1,author_association=author,body=scope['PLAN_RESULT']+json.dumps(obj)))
+    def test_roundtrip_review_only_and_reuse(self):
+        self.assertEqual(self.exchange('send')[0],'SENT')
+        self.assertEqual(self.exchange('send')[0],'SENT')
+        self.assertEqual(self.posts,1)
+        self.assertEqual(self.exchange('receive')[0],'WAITING')
+        obj=self.proposal()
+        self.reply(obj)
+        self.assertEqual(self.exchange('receive')[0],'SAVED')
+        saved=scope['plan_saved'](self.parent,self.record)
+        self.assertEqual(saved['proposal'],obj)
+        self.assertEqual(saved['dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(saved['research_access'],'LOCKED')
+        self.assertEqual(saved['state'],'OWNER_SCOPE_AND_NOVELTY_REVIEW')
+        self.assertIn(obj['question'],scope['plan_display'](saved))
+        self.assertEqual(self.exchange('receive')[0],'SAVED')
+    def test_no_proposal_stops(self):
+        self.exchange('send')
+        self.reply(scope['plan_template'](self.record))
+        self.exchange('receive')
+        self.assertEqual(scope['plan_saved'](self.parent,self.record)['state'],'NO_PROPOSAL_STOP')
+    def test_invalid_scope_and_budget(self):
+        for changes in (dict(kind='predictive'),dict(data_scope='HOLDOUT'),dict(budget_minutes=31),dict(max_tests=4),dict(prior_tasks=['CTL-006']),dict(question=''),dict(method='line\nbreak')):
+            obj=self.proposal()
+            obj.update(changes)
+            with self.assertRaises(ValueError):
+                scope['plan_validate'](json.dumps(obj),self.record)
+    def test_descriptive_scope_is_draft_only(self):
+        obj=self.proposal()
+        obj.update(kind='descriptive_research',data_scope='PRE2026_DESCRIPTIVE_ONLY')
+        result=scope['plan_evaluate'](scope['plan_validate'](json.dumps(obj),self.record))
+        self.assertEqual(result['dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['holdout'],'LOCKED')
+    def test_no_approval_busy_or_missing_request(self):
+        with self.assertRaises(ValueError):
+            self.exchange('send',False)
+        with self.assertRaises(ValueError):
+            self.exchange('receive')
+        self.live=dict(self.live,remote='OBSERVED_ACTIVE_STOP')
+        with self.assertRaises(ValueError):
+            self.exchange('send')
+        self.assertEqual(self.posts,0)
+    def test_bad_identity_and_untrusted(self):
+        self.exchange('send')
+        obj=self.proposal()
+        obj['request_id']='0'*64
+        self.reply(obj)
+        with self.assertRaises(ValueError):
+            self.exchange('receive')
+        self.comments.pop()
+        self.reply(self.proposal(),'NONE')
+        with self.assertRaises(ValueError):
+            self.exchange('receive')
+    def test_duplicate_response_rejected(self):
+        self.exchange('send')
+        self.reply(self.proposal())
+        self.reply(self.proposal())
+        with self.assertRaises(ValueError):
+            self.exchange('receive')
+    def test_remote_orphan(self):
+        self.comments.append(dict(id=1,author_association='OWNER',body=scope['plan_body'](self.record)))
+        with self.assertRaises(ValueError):
+            self.exchange('send')
+        self.assertEqual(self.posts,0)
