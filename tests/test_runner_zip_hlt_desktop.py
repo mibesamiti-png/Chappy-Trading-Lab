@@ -108,3 +108,35 @@ class DesktopTests(unittest.TestCase):
         for name,raw in ns['CONTINUATION_SOURCES'].items():
             expected=source.parents[1]/(name+'.py')
             self.assertEqual(raw,expected.read_text(encoding='utf-8'))
+
+
+    def test_new_explicit_trial_preserves_revoked_original_and_refuses_active_or_partial(self):
+        old=self.setup()
+        def next_trial(approved=True):
+            return desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+                self.owner.saved_token,now=102,approved=approved,port=self.port(),vault_factory=self.vault)
+        with self.assertRaisesRegex(ValueError,'HLT_PREVIOUS_NOT_REVOKED'):next_trial()
+        with self.assertRaisesRegex(ValueError,'HLT_SETUP_APPROVAL'):next_trial(False)
+        cycles.revoke(self.root)
+        old_session=desktop._read(self.root/cycles.SESSION)
+        before={p:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        new=next_trial()
+        self.assertEqual(new.parent,self.root/desktop.TRIALS/'trial-01')
+        self.assertEqual(desktop.current_root(self.root),new.parent)
+        self.assertNotEqual(desktop._read(new.parent/cycles.SESSION)['session_id'],old_session['session_id'])
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
+        self.assertEqual(self.link().root,new.parent)
+        self.assertTrue((self.root/cycles.REVOKED).exists())
+        self.assertFalse((new.parent/cycles.REVOKED).exists())
+        with self.assertRaisesRegex(ValueError,'HLT_PREVIOUS_NOT_REVOKED'):next_trial()
+        cycles.revoke(new.parent)
+        second=next_trial()
+        self.assertEqual(second.parent.name,'trial-02')
+        self.assertTrue((new.parent/cycles.REVOKED).exists())
+        # A partially allocated newest trial is review-only; never fallback to a prior grant.
+        (self.root/desktop.TRIALS/'trial-03').mkdir()
+        link=self.link();link.poll()
+        self.assertTrue(link.blocked)
+        self.assertEqual(link.root.name,'trial-03')
+        with self.assertRaises(Exception):next_trial()
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
