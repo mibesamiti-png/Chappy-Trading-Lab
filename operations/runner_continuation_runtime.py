@@ -1,14 +1,15 @@
 """Trusted Runner adapter for the existing finite continuation service.
 
-Repository-side integration only. This module never grants permission, opens a
-dialog, stores credentials, starts a timer or creates a replacement state DB.
-The host supplies its existing runtime, saved authentication and exclusive
-execution lock. Packaging into the signed six-file desktop is a separate gate.
+This module never grants permission, opens a dialog, stores credentials,
+starts a timer or creates a replacement state DB. The desktop host supplies
+its existing runtime, saved authentication and exclusive execution lock.
+The reviewed sources are bundled into the existing signed six-file release.
 """
 import os
 
 from runner_job_controller import _directory, _read
 from runner_job_windows import GRANT, REVOKED, _record, tick
+from runner_private_results import save_continuation_results
 
 BASE = '/repos/mibesamiti-png/Chappy-Trading-Lab'
 MAIL_POST = BASE + '/issues/47/comments'
@@ -66,9 +67,12 @@ def runner_tick(root, runtime, *, api, cancel, now, authorized, execution_lock):
                 return api(endpoint, method, body)
             raise ValueError('RUNTIME_ENDPOINT')
 
-        return tick(root, grant, read=lambda: transport(MAIL_GET), api=transport,
+        state,count = tick(root, grant, read=lambda: transport(MAIL_GET), api=transport,
                     cancel=cancel, now=now, allowed=lambda _: live(),
                     service=runtime['seq_service_tick'],
                     closed=runtime['seq_batch_closed'],
                     partition=runtime['seq_batch_partition'],
                     batch_path=runtime['seq_batch_path'], mail_get=MAIL_GET)
+        if live():
+            save_continuation_results(root,grant,runtime)
+        return state,count

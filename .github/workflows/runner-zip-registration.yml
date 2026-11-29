@@ -6,6 +6,9 @@ on:
     branches: [chat/runner-source-releases-20261128]
     paths:
       - 'operations/runner_continuation_runtime.py'
+      - 'operations/runner_private_results.py'
+      - 'scripts/bundle_runner_continuation.py'
+      - 'tests/test_runner_zip_continuation_host.py'
       - 'tests/test_runner_zip_continuation_runtime.py'
       - 'operations/runner_dist/START_GUI.pyw'
       - 'tests/test_runner_zip_registration.py'
@@ -62,6 +65,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_runner_market_selection.py -v
       - name: Verify release manifest for changed files
         run: python tests/verify_runner_zip_manifest.py
+      - name: Verify reviewed continuation bundle
+        run: python scripts/bundle_runner_continuation.py --check
       - name: Verify real Tk footer geometry (Windows)
         if: runner.os == 'Windows'
         run: python -m unittest discover -s tests -p test_runner_layout.py -v

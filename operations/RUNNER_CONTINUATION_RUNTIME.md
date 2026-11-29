@@ -29,13 +29,27 @@ wrong mailbox/grant rejection, authorization loss during a read, endpoint
 restriction, and release of the execution lock on error. The continuation
 fixture computes only invented data in temporary directories.
 
-This is repository-side Runner integration. The current signed desktop has
-a fixed six-file release manifest; this new module is not in that package.
-Do not advertise v0.8.46 as containing this adapter, enable a live additional
-window, or ask the user to install it manually. Next: reviewed packaging into
-the existing signed update path and connection to the real host lock and
-saved-consent validator, followed by CI and bounded real-PC acceptance once
-the necessary additional scope is explicitly authorized. D4 remains partial;
+v0.8.47 packages these reviewed modules inside START_GUI.pyw, keeping the
+existing fixed six-file manifest and signed automatic updater. The build
+script and CI verify exact source equality, with no runtime installation.
+DataDesktop restores the separate saved continuation grant, uses its saved
+DPAPI-token flow, holds its execution lock while busy/parquet flags block
+other operations and updates, and persists continuation revocation through
+the existing stop button. An explicit additional-budget choice can create a
+single 24-job/24-hour grant only after all legacy receipts reconcile. It is
+never created on startup or by a remote command, and consumed/revoked grants
+cannot be recreated. This development does not grant that additional scope.
+
+Results are also bound immutably by grant, session, sequence and command hash
+in private_runner_results.local. The local reader requires the exact binding
+and verifies the object digest. No result object or private reference is sent
+to GitHub or an external AI by this path. Scientific result handling still
+requires D3 and separate scientific/data/AI permissions; this is an initial
+local result route, not an approved market-data executor.
+
+Actual desktop methods, state restoration, cancellation, auth loss and update
+exclusion are tested with simulated GUI/authentication/transport. Full real-PC
+restart/update and extra-scope acceptance are still unverified. D4 remains partial;
 D1 restart/update acceptance, D3 original Work identity, private result path,
 D5 two-cycle integration and Hub acceptance remain open. PR47 receives no new
 commands from this work; its original 12/12 execution grant remains exhausted.
