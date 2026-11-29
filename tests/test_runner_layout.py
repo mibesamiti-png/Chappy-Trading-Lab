@@ -47,6 +47,11 @@ class LayoutTests(unittest.TestCase):
                 root.update_idletasks()
                 self.assertTrue(owner.auto_remote_btn.winfo_ismapped())
                 self.assertLessEqual(owner.auto_remote_btn.winfo_rootx()+owner.auto_remote_btn.winfo_width(),right)
+            owner.hlt_status_label.configure(text='Hub連携: 記録要確認 / 自動再実行なし / 権限終了 / 状態変更枠 40/40 / 人工サイクル 2/2')
+            root.update_idletasks()
+            self.assertTrue(owner.hlt_status_label.winfo_ismapped())
+            self.assertLessEqual(owner.hlt_status_label.winfo_rootx()+owner.hlt_status_label.winfo_width(),right)
+            self.assertLessEqual(owner.hlt_status_label.winfo_rooty()+owner.hlt_status_label.winfo_height(),bottom)
             for name in names:
                 btn=getattr(owner,name)
                 self.assertTrue(btn.winfo_ismapped(),name)
@@ -126,8 +131,9 @@ try:
             hlt.provision(base,runtime,f.session['queue_record'],app.saved_token,now=100,
                           approved=True,port=port,vault_factory=PairVault)
             link=hlt.DesktopLink(app,runtime,vault_factory=PairVault,now=lambda:101)
-            app.hlt_link=link;link.poll()
+            app.hlt_link=link;app.hlt_poll()
             assert link.blocks_update() and not link.blocked,link.status
+            assert app.hlt_status_label.cget('text')=='Hub連携: '+link.status
             saved=(base/'synthetic_cycle_session.local.json').read_bytes()
             (session/'update.json').write_text('{}',encoding='utf-8')
             assert not app.update_tick()
