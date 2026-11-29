@@ -5983,7 +5983,10 @@ class DataDesktop(UpdateDesktop):
 
     def hlt_poll(self):
         self.hlt_link.poll()
-        self.hlt_btn.configure(text='Hub: '+self.hlt_link.status)
+        self.hlt_btn.configure(text='Hub待受・停止' if self.hlt_link.blocks_update() else 'Hub連携')
+        if getattr(self,'hlt_last_status',None)!=self.hlt_link.status:
+            self.hlt_last_status=self.hlt_link.status
+            self.log('Hub連携: '+self.hlt_link.status)
         if not self.closing or self.hlt_link.blocks_update():
             self.root.after(500,self.hlt_poll)
 
