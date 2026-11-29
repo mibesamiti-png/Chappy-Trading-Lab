@@ -4986,12 +4986,16 @@ SEQ_COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
 SEQ_RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
 SEQ_FILE='remote_sequence_v2.local.json'
 SEQ_LIMIT=4
-SEQ_OPS=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+SEQ_OPS_LEGACY=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+SEQ_STATS='descriptive-pattern-v1'
+SEQ_OPS=SEQ_OPS_LEGACY+(SEQ_STATS,)
 
 
-def seq_record(live,nonce):
+def seq_record(live,nonce,operations=SEQ_OPS):
+    if tuple(operations) not in (SEQ_OPS_LEGACY,SEQ_OPS):
+        raise ValueError('SEQ_CAPABILITY_MISMATCH')
     return {**remote_ready_record(live,nonce),'schema':2,'max_commands':SEQ_LIMIT,
-            'operation':'SEQUENTIAL_SYNTHETIC','operations':list(SEQ_OPS)}
+            'operation':'SEQUENTIAL_SYNTHETIC','operations':list(operations)}
 
 
 def seq_template(record,number,previous):
@@ -5001,10 +5005,11 @@ def seq_template(record,number,previous):
 
 
 def seq_ready_body(record):
+    extension=('descriptive-pattern-v1: parametersにlength=2..60、horizon=1/5/15/30、pattern=flat/alternating/step、missing=昇順の異なる分位置（最大8件、0始まり）。' if SEQ_STATS in record['operations'] else '')
     return (SEQ_READY+json.dumps(record,sort_keys=True)+'\n'
             '最大4件、結果を確認してから次の指示を1件ずつ投稿。sequenceは1から連番、初回previous_result_sha256はnull、以後は直前の結果JSONのSHA256（ASCII・キー昇順・空白なし）。'
             'operationはadjacent-pair-missingness-v1（parametersに内部位置2個ずつ、A連続/B非連続）、session-boundary-v1（parameters={}）、horizon-completeness-v1（parametersにhorizon=1/5/15/30、missing=0..29の整数1個）。'
-            '人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
+            +extension+'人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
             +SEQ_COMMAND+json.dumps(seq_template(record,1,None),sort_keys=True))
 
 
@@ -5023,7 +5028,7 @@ def seq_parse(raw,record,number,previous):
     if type(obj) is not dict or set(obj)!=set(t) or any(type(obj[k]) is not type(t[k]) or obj[k]!=t[k] for k in ('schema','session_id','queue_sha256','sequence','previous_result_sha256')):
         raise ValueError('SEQ_IDENTITY')
     p=obj['parameters']
-    if type(p) is not dict or obj['operation'] not in SEQ_OPS:
+    if type(p) is not dict or obj['operation'] not in record['operations']:
         raise ValueError('SEQ_OPERATION')
     if obj['operation']==REMOTE_OPERATION:
         if set(p)!={'missing_a','missing_b'}:
@@ -5032,9 +5037,65 @@ def seq_parse(raw,record,number,previous):
     elif obj['operation']=='session-boundary-v1':
         if p!={}:
             raise ValueError('SEQ_PARAMETERS')
+    elif obj['operation']==SEQ_STATS:
+        seq_stats_validate(p)
     elif set(p)!={'horizon','missing'} or type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or type(p['missing']) is not int or not 0<=p['missing']<30:
         raise ValueError('SEQ_PARAMETERS')
     return obj
+
+
+def seq_stats_validate(p):
+    if (type(p) is not dict or set(p)!={'length','horizon','pattern','missing'} or
+            type(p['length']) is not int or not 2<=p['length']<=60 or
+            type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or
+            type(p['pattern']) is not str or p['pattern'] not in ('flat','alternating','step') or
+            type(p['missing']) is not list or len(p['missing'])>8 or
+            any(type(x) is not int or not 0<=x<p['length'] for x in p['missing']) or
+            p['missing']!=sorted(set(p['missing']))):
+        raise ValueError('SEQ_STATS_PARAMETERS')
+
+
+def seq_stats_observations(p,compute=False):
+    seq_stats_validate(p)
+    length,h,pattern,missing=p['length'],p['horizon'],p['pattern'],set(p['missing'])
+    prices=[100 if pattern=='flat' or (pattern=='alternating' and i%2==0) or
+            (pattern=='step' and i<length//2) else 200 for i in range(length)]
+    # Independent oracle: enumerate complete windows using sets and compute
+    # returns exactly in units of 1/2 (prices are always 100 or 200).
+    windows=[None if missing.intersection(range(i,i+h)) else prices[i+h-1]
+             for i in range(0,length-length%h,h)]
+    units=[2*(b-a)//a for a,b in zip(windows,windows[1:]) if a is not None and b is not None]
+    n=len(units)
+    total=sum(units)
+    squares=sum(x*x for x in units)
+    absolute=sum(abs(x) for x in units)
+    complete=sum(x is not None for x in windows)
+    possible=max(0,len(windows)-1)
+    expected={'complete_bars':complete,'missing_windows':len(windows)-complete,
+              'tail_minutes':length%h,'possible_pairs':possible,'observed_pairs':n,
+              'unobserved_pairs':possible-n,'positive':sum(x>0 for x in units),
+              'negative':sum(x<0 for x in units),'zero':sum(x==0 for x in units),
+              'volume_sum':complete*h,
+              'mean_return_ratio':[total,2*n] if n else None,
+              'mean_absolute_return_ratio':[absolute,2*n] if n else None,
+              'sample_return_variance_ratio':[n*squares-total*total,4*n*(n-1)] if n>1 else None}
+    if compute:
+        rows=[(i,c,c,c,c,1) for i,c in enumerate(prices) if i not in missing]
+        result=describe_session_horizon([(length,rows)],h)
+        if any(result[k]!=v for k,v in expected.items() if not k.endswith('_ratio')):
+            raise ValueError('SEQ_STATS_COUNT_MISMATCH')
+        for key,ratio_key in (('mean_return','mean_return_ratio'),
+                              ('mean_absolute_return','mean_absolute_return_ratio'),
+                              ('sample_return_sd','sample_return_variance_ratio')):
+            ratio=expected[ratio_key]
+            v=result[key]
+            if ratio is None:
+                if v is not None:
+                    raise ValueError('SEQ_STATS_NULL_MISMATCH')
+            elif v is None or not math.isclose(v*v if key=='sample_return_sd' else v,
+                                                ratio[0]/ratio[1],rel_tol=1e-12,abs_tol=1e-15):
+                raise ValueError('SEQ_STATS_VALUE_MISMATCH')
+    return expected
 
 
 def seq_observations(cmd,compute=False):
@@ -5043,6 +5104,8 @@ def seq_observations(cmd,compute=False):
         return remote_compute(p) if compute else remote_expected(p)
     if cmd['operation']=='session-boundary-v1':
         return pilot_compare() if compute else pilot_expected()
+    if cmd['operation']==SEQ_STATS:
+        return seq_stats_observations(p,compute)
     h,missing=p['horizon'],p['missing']
     expected={'complete_windows':30//h-1,'missing_windows':1,'tail_minutes':0,'observed_volume':30-h}
     if not compute:
@@ -5128,7 +5191,7 @@ def seq_tick(parent,api,cancel,approved=False):
     path=parent/SEQ_FILE
     if path.exists():
         record=resume_read(path)
-        if record!=seq_record(live,record['session_id']):
+        if record!=seq_record(live,record['session_id'],record['operations']):
             raise ValueError('SEQ_STATE_CHANGED')
     else:
         seq_scan(api(MAIL_GET),None)

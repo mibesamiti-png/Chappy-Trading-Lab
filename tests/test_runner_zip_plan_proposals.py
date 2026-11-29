@@ -1,6 +1,7 @@
 """AI proposal mailbox: fixed budget and non-executable draft."""
 import ast
 import hashlib
+import math
 import json
 import os
 import re
@@ -13,10 +14,10 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display','pilot_analysis_record','pilot_analysis_template','pilot_analysis_body','pilot_analysis_evaluate','pilot_analysis_saved','pilot_analysis_context','pilot_analysis_scan','pilot_analysis_exchange','pilot_analysis_display','remote_ready_record','remote_command_template','remote_ready_body','remote_parse_command','remote_expected','remote_compute','remote_result','remote_scan','remote_post_once','remote_tick','remote_listen','seq_record','seq_template','seq_ready_body','seq_parse','seq_observations','seq_receipt','seq_body','seq_scan','seq_post','seq_tick','seq_listen','seq_batch_path','seq_message_fingerprint','seq_batch_partition','seq_batch_closed','seq_service_tick','seq_service_listen'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS','PILOT_ANALYSIS_REQUEST_FILE','PILOT_ANALYSIS_RESULT_FILE','PILOT_ANALYSIS_REQUEST','PILOT_ANALYSIS_RESULT','REMOTE_READY','REMOTE_COMMAND','REMOTE_RESULT','REMOTE_READY_FILE','REMOTE_CLAIM_FILE','REMOTE_RESULT_FILE','REMOTE_POST_FILE','REMOTE_READY_POST_FILE','REMOTE_OWNER_ID','REMOTE_OPERATION','SEQ_READY','SEQ_COMMAND','SEQ_RESULT','SEQ_FILE','SEQ_LIMIT','SEQ_OPS','SEQ_SERVICE_BATCHES','SEQ_CLOSED'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display','pilot_analysis_record','pilot_analysis_template','pilot_analysis_body','pilot_analysis_evaluate','pilot_analysis_saved','pilot_analysis_context','pilot_analysis_scan','pilot_analysis_exchange','pilot_analysis_display','remote_ready_record','remote_command_template','remote_ready_body','remote_parse_command','remote_expected','remote_compute','remote_result','remote_scan','remote_post_once','remote_tick','remote_listen','seq_record','seq_template','seq_ready_body','seq_parse','seq_observations','seq_receipt','seq_body','seq_scan','seq_post','seq_tick','seq_listen','seq_batch_path','seq_message_fingerprint','seq_batch_partition','seq_batch_closed','seq_service_tick','seq_service_listen','seq_stats_validate','seq_stats_observations','describe_session_horizon'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS','PILOT_ANALYSIS_REQUEST_FILE','PILOT_ANALYSIS_RESULT_FILE','PILOT_ANALYSIS_REQUEST','PILOT_ANALYSIS_RESULT','REMOTE_READY','REMOTE_COMMAND','REMOTE_RESULT','REMOTE_READY_FILE','REMOTE_CLAIM_FILE','REMOTE_RESULT_FILE','REMOTE_POST_FILE','REMOTE_READY_POST_FILE','REMOTE_OWNER_ID','REMOTE_OPERATION','SEQ_READY','SEQ_COMMAND','SEQ_RESULT','SEQ_FILE','SEQ_LIMIT','SEQ_OPS','SEQ_SERVICE_BATCHES','SEQ_CLOSED','SEQ_OPS_LEGACY','SEQ_STATS'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
-scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,time=time,local_folder=lambda x:Path(x))
+scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,time=time,math=math,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
 class PlanTests(unittest.TestCase):
     def setUp(self):
@@ -1111,3 +1112,44 @@ print(json.dumps(out,ensure_ascii=True))
         self.assertEqual(scope['seq_service_listen'](self.parent,self.remote_api,threading.Event(),lambda n,m:progress.append((n,m)),True,max_polls=1)[0],'TIMEOUT')
         self.assertEqual(progress,[(4,12)])
         self.assertEqual(self.posts,6)
+
+
+    def test_stats_pattern_reference_all_horizons(self):
+        for length in (2,8,30,31,60):
+            for h in (1,5,15,30):
+                for pattern in ('flat','alternating','step'):
+                    for missing in ([],[0],list(range(min(8,length)))):
+                        p=dict(length=length,horizon=h,pattern=pattern,missing=missing)
+                        self.assertEqual(scope['seq_stats_observations'](p,True),scope['seq_stats_observations'](p))
+        p=dict(length=4,horizon=1,pattern='alternating',missing=[])
+        r=scope['seq_stats_observations'](p,True)
+        self.assertEqual((r['positive'],r['negative'],r['zero']),(2,1,0))
+        self.assertEqual(r['mean_return_ratio'],[3,6])
+        self.assertEqual(r['sample_return_variance_ratio'],[18,24])
+
+    def test_stats_parameter_refusal(self):
+        p=dict(length=30,horizon=5,pattern='step',missing=[1])
+        for bad in (dict(length=True),dict(length=61),dict(horizon=3),dict(pattern='file'),dict(missing=[2,1]),dict(missing=[1,1]),dict(missing=[True]),dict(missing=[30]),dict(missing=list(range(9))),dict(path='local.zip')):
+            with self.assertRaises(ValueError):
+                scope['seq_stats_validate'](dict(p,**bad))
+
+    def test_stats_remote_roundtrip(self):
+        rec=self.seq_setup()
+        cmd=self.seq_send(rec,1,None,'descriptive-pattern-v1',dict(length=8,horizon=1,pattern='alternating',missing=[2,3]))
+        self.assertEqual(self.seq_tick()[:2],('WAITING',1))
+        result=scope['resume_read'](self.parent/'remote_sequence_v2_1_result.local.json')
+        self.assertEqual(result,scope['seq_receipt'](cmd))
+        self.assertEqual(result['observations']['observed_pairs'],4)
+        self.assertEqual(self.posts,2)
+
+    def test_stats_legacy_session_unchanged(self):
+        rec=scope['seq_record'](self.live,'a'*32,scope['SEQ_OPS_LEGACY'])
+        scope['followup_write_once'](self.parent/scope['SEQ_FILE'],rec)
+        self.assertNotIn('descriptive-pattern-v1',scope['seq_ready_body'](rec))
+        self.assertEqual(self.seq_tick()[:2],('WAITING',0))
+        cmd=self.seq_send(rec,1,None,'descriptive-pattern-v1',dict(length=8,horizon=1,pattern='flat',missing=[]))
+        with self.assertRaises(ValueError):
+            self.seq_tick()
+        self.comments.pop()
+        self.seq_send(rec,1,None,'session-boundary-v1',{})
+        self.assertEqual(self.seq_tick()[:2],('WAITING',1))

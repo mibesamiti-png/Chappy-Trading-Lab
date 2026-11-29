@@ -53,6 +53,21 @@
         30
       ],
       "missing": "integer 0..29"
+    },
+    "descriptive-pattern-v1": {
+      "length": "integer 2..60",
+      "horizon": [
+        1,
+        5,
+        15,
+        30
+      ],
+      "pattern": [
+        "flat",
+        "alternating",
+        "step"
+      ],
+      "missing": "sorted distinct integer indices 0..length-1, at most 8"
     }
   },
   "prohibited": [
@@ -63,5 +78,7 @@
     "2026 holdout",
     "scientific research dispatch"
   ],
-  "actual_hub_acceptance": "UNVERIFIED"
+  "actual_hub_acceptance": "UNVERIFIED",
+  "capability_rule": "Use only operations advertised by current ready record; prior V2 sessions retain original three operations.",
+  "stats_result": "Counts and exact rational [numerator,denominator] for mean return, mean absolute return, sample return variance; null when undefined. Independent integer oracle checked against actual descriptive engine."
 }
