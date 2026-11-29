@@ -32,16 +32,21 @@ class LayoutTests(unittest.TestCase):
         owner.root=root
         calls=[]
         methods=('configure_folders','run_research_probe','run_ohlcv_probe','configure_parquet',
-                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics')
+                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics')
         for name in methods:
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
-        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn')
+        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn')
         for geometry in ('640x480','1000x600','640x480'):
             root.geometry(geometry)
             root.update()
             bottom=root.winfo_rooty()+root.winfo_height()
             right=root.winfo_rootx()+root.winfo_width()
+            for status in ('自動待受 12/12','自動待受 異常停止','自動待受 認証待ち'):
+                owner.auto_remote_btn.configure(text=status)
+                root.update_idletasks()
+                self.assertTrue(owner.auto_remote_btn.winfo_ismapped())
+                self.assertLessEqual(owner.auto_remote_btn.winfo_rootx()+owner.auto_remote_btn.winfo_width(),right)
             for name in names:
                 btn=getattr(owner,name)
                 self.assertTrue(btn.winfo_ismapped(),name)

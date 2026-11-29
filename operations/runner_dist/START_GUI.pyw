@@ -5522,6 +5522,9 @@ def install_runner_controls(owner):
         setattr(owner,attr,btn)
     for column in range(4):
         controls.columnconfigure(column,weight=1,uniform='research')
+    # Keep the auto-listener status/stop visible without crowding the report row.
+    owner.auto_remote_btn=ttk.Button(controls,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
+    owner.auto_remote_btn.grid(row=2,column=0,columnspan=4,sticky='ew',padx=2,pady=2)
     # A separate full-width row guarantees the report is right-aligned and
     # does not compete with any of the research or update controls.
     report_row=ttk.Frame(footer)
@@ -5534,8 +5537,6 @@ def install_runner_controls(owner):
     owner.job_manager_btn.pack(side='left',padx=2)
     owner.dual_guard_btn=ttk.Button(report_row,text='排他・再開テスト',command=owner.run_dual_guard)
     owner.dual_guard_btn.pack(side='left',padx=2)
-    owner.auto_remote_btn=ttk.Button(report_row,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
-    owner.auto_remote_btn.pack(side='left',padx=2)
     owner.diag_btn=ttk.Button(report_row,text='デバッグ報告',command=owner.open_diagnostics)
     owner.diag_btn.pack(side='right',padx=2)
     owner.runner_footer=footer
