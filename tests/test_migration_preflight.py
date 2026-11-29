@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
@@ -125,6 +126,68 @@ class PreflightTests(unittest.TestCase):
         self.make([(p.GUARD+"-wal", b"fixture")])
         with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
             p.compare_backups(first, self.path)
+
+    def origin_files(self):
+        registry = self.root / "registry.json"
+        catalog = self.root / "catalog.json"
+        guard = self.root / "origin.sqlite"
+        registry.write_text(json.dumps(self.registry), encoding="utf-8")
+        catalog.write_text(json.dumps(self.catalog), encoding="utf-8")
+        guard.write_bytes(self.raw)
+        return dict(registry_path=registry, catalog_path=catalog, guard_path=guard)
+
+    def test_origin_comparison_read_only(self):
+        self.make()
+        paths = self.origin_files()
+        before = {p:p.read_bytes() for p in paths.values()}
+        result = p.compare_origin_files(self.path, **paths)
+        self.assertEqual(result["status"], "ORIGIN_METADATA_MATCH")
+        self.assertEqual(result["origin_observation"], "TWO_READS_MATCH")
+        for key in ("atomic_snapshot","live_identity","freshness","old_writer_retirement"):
+            self.assertEqual(result[key], "UNVERIFIED")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual({p:p.read_bytes() for p in paths.values()}, before)
+        self.assertEqual(len(list(self.root.iterdir())), 5)
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+
+    def test_origin_divergent_completion(self):
+        self.make()
+        self.mutate_db("UPDATE completed SET revision='different' WHERE task='CTL-002'")
+        paths = self.origin_files()
+        result = p.compare_origin_files(self.path, **paths)
+        self.assertEqual(result["status"], "ORIGIN_METADATA_DIVERGENCE")
+        self.assertEqual(result["checks"]["completions"], "DIFFERENT")
+        self.assertEqual(result["execution"], "LOCKED")
+
+    def test_origin_sidecar_rejected_without_opening_database(self):
+        self.make()
+        paths = self.origin_files()
+        pathlib.Path(str(paths["guard_path"])+"-wal").write_bytes(b"fixture")
+        with patch.object(p, "_read_origin_file", side_effect=AssertionError("unexpected read")):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_DATABASE_SIDECAR_PRESENT"):
+                p.compare_origin_files(self.path, **paths)
+
+    def test_origin_change_between_reads_rejected(self):
+        self.make()
+        paths = self.origin_files()
+        original = p._read_origin_file
+        calls = []
+        def change(path, limit):
+            calls.append(path)
+            if len(calls) == 4:
+                paths["registry_path"].write_text("{}", encoding="utf-8")
+            return original(path, limit)
+        with patch.object(p, "_read_origin_file", side_effect=change):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_CHANGED"):
+                p.compare_origin_files(self.path, **paths)
+
+    def test_origin_missing_path_is_not_created(self):
+        self.make()
+        paths = self.origin_files()
+        paths["guard_path"].unlink()
+        with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_UNREADABLE_OR_INVALID"):
+            p.compare_origin_files(self.path, **paths)
+        self.assertFalse(paths["guard_path"].exists())
 
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
