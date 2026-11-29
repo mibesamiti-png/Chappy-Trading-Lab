@@ -140,3 +140,70 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(link.root.name,'trial-03')
         with self.assertRaises(Exception):next_trial()
         self.assertEqual(before,{p:p.read_bytes() for p in before})
+
+
+    def test_active_checkpoint_restore_and_uncertain_claim_display(self):
+        # Exercise real desktop lifecycle and saved signed RPC state; no provider,
+        # external network or calculation. RPC is in-process to isolate recovery.
+        import hashlib
+        import hmac
+        import runner_hlt_wire as wire
+        import runner_hlt_journal as journal
+        self.setup()
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        counter=0
+        def request(op,seq=None,body=None):
+            nonlocal counter
+            counter+=1
+            return dict(v=1,kind='request',pairing_id=record['pairing_id'],
+                session_id=record['session_id'],request_id='%032x'%counter,
+                issued=101,op=op,seq=seq,body=body if body is not None else {})
+        def call(link,req):
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            result=wire.decode(link.lifecycle.host.rpc(raw))
+            mac=result.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(result),hashlib.sha256).hexdigest())
+            self.assertEqual(result['request_sha256'],wire.digest(req))
+            return result['body']
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        first=request('tick',1,{'response':None})
+        out=call(link,first)
+        self.assertEqual(out['state'],'NEED_DECISION')
+        link.poll()
+        self.assertIn('1/40',link.status)
+        self.drain(link)
+        self.assertFalse((self.root/cycles.REVOKED).exists())
+        restored=self.link();restored.poll();self.addCleanup(lambda:self.drain(restored))
+        self.assertTrue(restored.blocks_update())
+        status=call(restored,request('status'))
+        self.assertEqual(status['next_seq'],2)
+        self.assertEqual(call(restored,request('receipt',body=status['last_receipt']))['result'],out)
+        with self.assertRaises(ValueError):
+            call(restored,first)
+        accepted=call(restored,request('tick',2,{'response':self.f.answer(out)}))
+        self.assertEqual(accepted['state'],'SAVED')
+        # Model a process loss after durable claim, before transition/receipt.
+        pending=request('tick',3,{'response':None})
+        journal.claim(self.root,pending,now=101,authorized=lambda:True)
+        restored.poll()
+        self.assertIn('記録要確認',restored.status)
+        self.assertIn('3/40',restored.status)
+        self.drain(restored)
+        after=self.link();after.poll();self.addCleanup(lambda:self.drain(after))
+        self.assertIn('記録要確認',after.status)
+        self.assertIn('3/40',after.status)
+        status=call(after,request('status'))
+        self.assertEqual(status['state'],'NEEDS_REVIEW')
+        self.assertEqual(status['next_seq'],3)
+        self.assertEqual(call(after,request('receipt',body=dict(seq=3,request_sha256=wire.digest(pending))))['state'],'NEEDS_REVIEW')
+        self.assertEqual(call(after,request('tick',3,{'response':None}))['state'],'NEEDS_REVIEW')
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual(call(after,request('stop'))['state'],'STOPPED')
+        self.drain(after)
+        inactive=self.link();inactive.poll()
+        self.assertFalse(inactive.blocks_update())
+        self.assertIn('記録要確認',inactive.status)
+        self.assertIn('3/40',inactive.status)
+        self.assertIn('権限終了',inactive.status)
+        self.assertTrue((self.root/cycles.REVOKED).exists())
