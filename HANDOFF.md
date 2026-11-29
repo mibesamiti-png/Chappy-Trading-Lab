@@ -1,4 +1,6 @@
 # Handoff
+
+**Latest Work transfer (2026-11-29 15:49 JST): [WORK_HANDOFF_CURRENT.md](WORK_HANDOFF_CURRENT.md). Read this first; earlier sections below describe historical research evidence, not the current next action. UX-01 remains mandatory.**
 Revision 2 proposed in [draft PR #1](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/1) | 2026-11-27 JST
 
 ## Mandatory design contract (2026-11-29 owner direction)
