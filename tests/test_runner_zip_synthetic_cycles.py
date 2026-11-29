@@ -91,6 +91,10 @@ class SyntheticCycleTests(unittest.TestCase):
         self.s['pilot_compare']=lambda:(_ for _ in ()).throw(AssertionError('no repeated computation'))
         self.assertEqual(self.run_tick(),out)
         self.assertEqual(before,{p:p.read_bytes() for p in before})
+        self.now=700
+        self.assertEqual(self.run_tick()['completed_cycles'],2)
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
+        self.now=101
         self.assertEqual(self.f.comments,[])
         with self.assertRaises(FileExistsError):
             cycles.create_session(self.root,'f'*32,100,600,self.f.record,approved=True)
