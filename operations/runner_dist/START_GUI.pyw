@@ -4979,6 +4979,233 @@ def remote_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_se
     return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔実行：停止または待受期限 / 新規計算なし')
 
 
+
+# Hub-compatible sequential protocol. V1 receipts remain untouched.
+SEQ_READY='CTL_REMOTE_SEQUENCE_READY_V2\n'
+SEQ_COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
+SEQ_RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
+SEQ_FILE='remote_sequence_v2.local.json'
+SEQ_LIMIT=4
+SEQ_OPS=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+
+
+def seq_record(live,nonce):
+    return {**remote_ready_record(live,nonce),'schema':2,'max_commands':SEQ_LIMIT,
+            'operation':'SEQUENTIAL_SYNTHETIC','operations':list(SEQ_OPS)}
+
+
+def seq_template(record,number,previous):
+    return {'schema':2,'session_id':record['session_id'],'queue_sha256':record['queue_sha256'],
+            'sequence':number,'previous_result_sha256':previous,'operation':REMOTE_OPERATION,
+            'parameters':{'missing_a':[2,3],'missing_b':[2,5]}}
+
+
+def seq_ready_body(record):
+    return (SEQ_READY+json.dumps(record,sort_keys=True)+'\n'
+            '最大4件、結果を確認してから次の指示を1件ずつ投稿。sequenceは1から連番、初回previous_result_sha256はnull、以後は直前の結果JSONのSHA256（ASCII・キー昇順・空白なし）。'
+            'operationはadjacent-pair-missingness-v1（parametersに内部位置2個ずつ、A連続/B非連続）、session-boundary-v1（parameters={}）、horizon-completeness-v1（parametersにhorizon=1/5/15/30、missing=0..29の整数1個）。'
+            '人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
+            +SEQ_COMMAND+json.dumps(seq_template(record,1,None),sort_keys=True))
+
+
+def seq_parse(raw,record,number,previous):
+    def unique(pairs):
+        obj={}
+        for k,v in pairs:
+            if k in obj:
+                raise ValueError('SEQ_DUPLICATE_KEY')
+            obj[k]=v
+        return obj
+    if type(raw) is not str or not 1<=len(raw)<=2048:
+        raise ValueError('SEQ_SIZE')
+    obj=json.loads(raw,object_pairs_hook=unique)
+    t=seq_template(record,number,previous)
+    if type(obj) is not dict or set(obj)!=set(t) or any(type(obj[k]) is not type(t[k]) or obj[k]!=t[k] for k in ('schema','session_id','queue_sha256','sequence','previous_result_sha256')):
+        raise ValueError('SEQ_IDENTITY')
+    p=obj['parameters']
+    if type(p) is not dict or obj['operation'] not in SEQ_OPS:
+        raise ValueError('SEQ_OPERATION')
+    if obj['operation']==REMOTE_OPERATION:
+        if set(p)!={'missing_a','missing_b'}:
+            raise ValueError('SEQ_PARAMETERS')
+        remote_parse_command(json.dumps(dict(remote_command_template(record),**p)),record)
+    elif obj['operation']=='session-boundary-v1':
+        if p!={}:
+            raise ValueError('SEQ_PARAMETERS')
+    elif set(p)!={'horizon','missing'} or type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or type(p['missing']) is not int or not 0<=p['missing']<30:
+        raise ValueError('SEQ_PARAMETERS')
+    return obj
+
+
+def seq_observations(cmd,compute=False):
+    p=cmd['parameters']
+    if cmd['operation']==REMOTE_OPERATION:
+        return remote_compute(p) if compute else remote_expected(p)
+    if cmd['operation']=='session-boundary-v1':
+        return pilot_compare() if compute else pilot_expected()
+    h,missing=p['horizon'],p['missing']
+    expected={'complete_windows':30//h-1,'missing_windows':1,'tail_minutes':0,'observed_volume':30-h}
+    if not compute:
+        return expected
+    rows=[(i,100+i,100+i,100+i,100+i,1) for i in range(30) if i!=missing]
+    a=aggregate_session_rows(rows,30,h)
+    actual={'complete_windows':len(a['bars']),'missing_windows':a['missing_windows'],
+            'tail_minutes':a['tail_minutes'],'observed_volume':sum(b[5] for b in a['bars'])}
+    if actual!=expected:
+        raise ValueError('SEQ_COMPUTE_MISMATCH')
+    return actual
+
+
+def seq_receipt(cmd,compute=False):
+    return {'schema':2,'session_id':cmd['session_id'],'sequence':cmd['sequence'],
+            'command_sha256':pilot_digest(cmd),'operation':cmd['operation'],'scope':'SYNTHETIC_ONLY',
+            'status':'PASS','observations':seq_observations(cmd,compute),'market_member_reads':0,
+            'holdout_evaluation':'NOT_PERFORMED','scientific_research_authorized':False}
+
+
+def seq_body(receipt):
+    return SEQ_RESULT+json.dumps(receipt,sort_keys=True)
+
+
+def seq_scan(comments,record):
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('SEQ_MAIL_LIMIT')
+    ready=None; commands=[]; replies=[]
+    for c in comments:
+        if type(c) is not dict or type(c.get('body')) is not str:
+            raise ValueError('SEQ_MAIL_FORMAT')
+        body=c['body']
+        if not body.startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT)):
+            continue
+        if (c.get('author_association')!='OWNER' or type(c.get('user')) is not dict or c['user'].get('id')!=REMOTE_OWNER_ID or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>8192):
+            raise ValueError('SEQ_AUTHOR')
+        if record is None:
+            raise ValueError('SEQ_ORPHAN')
+        if body.startswith(SEQ_READY):
+            if ready is not None or commands or body!=seq_ready_body(record):
+                raise ValueError('SEQ_READY_MISMATCH')
+            ready=c['id']
+        elif body.startswith(SEQ_COMMAND):
+            if ready is None or len(commands)!=len(replies) or len(commands)>=SEQ_LIMIT:
+                raise ValueError('SEQ_COMMAND_ORDER')
+            if c['id']<=(replies[-1][0] if replies else ready):
+                raise ValueError('SEQ_COMMAND_ORDER')
+            previous=pilot_digest(replies[-1][1]) if replies else None
+            commands.append((c['id'],seq_parse(body[len(SEQ_COMMAND):],record,len(commands)+1,previous)))
+        else:
+            if len(commands)!=len(replies)+1 or c['id']<=commands[-1][0]:
+                raise ValueError('SEQ_REPLY_ORDER')
+            expected=seq_receipt(commands[-1][1])
+            if body!=seq_body(expected):
+                raise ValueError('SEQ_REPLY_MISMATCH')
+            replies.append((c['id'],expected))
+    return ready,commands,replies
+
+
+def seq_post(parent,name,api,body,record,index):
+    marker=parent/name
+    try:
+        with marker.open('xb') as f:
+            f.write(json.dumps({'body_sha256':hashlib.sha256(body.encode()).hexdigest()}).encode())
+            f.flush(); os.fsync(f.fileno())
+    except FileExistsError:
+        raise ValueError('SEQ_POST_UNCERTAIN')
+    response=api(MAIL_POST,'POST',{'body':body})
+    seen=seq_scan(api(MAIL_GET),record)
+    actual=seen[0] if index==0 else seen[2][index-1][0] if len(seen[2])>=index else None
+    if type(response) is not dict or type(response.get('id')) is not int or response['id']!=actual:
+        raise ValueError('SEQ_POST_UNCERTAIN')
+
+
+def seq_tick(parent,api,cancel,approved=False):
+    if approved is not True:
+        raise ValueError('SEQ_APPROVAL')
+    if cancel.is_set():
+        return ('STOPPED',0,'遠隔実行：停止')
+    parent=local_folder(str(parent))
+    live=job_fetch(api)
+    path=parent/SEQ_FILE
+    if path.exists():
+        record=resume_read(path)
+        if record!=seq_record(live,record['session_id']):
+            raise ValueError('SEQ_STATE_CHANGED')
+    else:
+        seq_scan(api(MAIL_GET),None)
+        if any(parent.glob('remote_sequence_v2_*.local.json')):
+            raise ValueError('SEQ_LOCAL_ORPHAN')
+        record=seq_record(live,os.urandom(16).hex())
+        if cancel.is_set():
+            return ('STOPPED',0,'遠隔実行：停止')
+        followup_write_once(path,record)
+    ready,commands,replies=seq_scan(api(MAIL_GET),record)
+    if job_fetch(api)!=live:
+        raise ValueError('SEQ_STATE_CHANGED')
+    if cancel.is_set():
+        return ('STOPPED',len(replies),'遠隔実行：停止')
+    if ready is None:
+        if any(parent.glob('remote_sequence_v2_*.local.json')):
+            raise ValueError('SEQ_READY_ORPHAN')
+        seq_post(parent,'remote_sequence_v2_ready_post.local.json',api,seq_ready_body(record),record,0)
+        return ('WAITING',0,'遠隔実行：待受通知送信 / PR #47')
+    n=len(replies)
+    # Reconcile all previous replies against immutable local claim/result.
+    for idx,(comment_id,cmd) in enumerate(commands,1):
+        prefix='remote_sequence_v2_%d_'%idx
+        claim_path=parent/(prefix+'claim.local.json')
+        result_path=parent/(prefix+'result.local.json')
+        post_name=prefix+'post.local.json'
+        claim={'schema':2,'comment_id':comment_id,'command_sha256':pilot_digest(cmd)}
+        expected=seq_receipt(cmd)
+        if idx<=n:
+            if resume_read(claim_path)!=claim or resume_read(result_path)!=expected:
+                raise ValueError('SEQ_HISTORY_MISMATCH')
+            continue
+        if result_path.exists():
+            if resume_read(claim_path)!=claim or resume_read(result_path)!=expected:
+                raise ValueError('SEQ_SAVED_MISMATCH')
+            result=expected
+        else:
+            if cancel.is_set():
+                return ('STOPPED',n,'遠隔実行：停止')
+            try:
+                with claim_path.open('xb') as f:
+                    f.write(json.dumps(claim,sort_keys=True).encode())
+                    f.flush(); os.fsync(f.fileno())
+            except FileExistsError:
+                raise ValueError('SEQ_INTERRUPTED_RECONCILE')
+            result=seq_receipt(cmd,True)
+            if result!=expected:
+                raise ValueError('SEQ_RESULT_MISMATCH')
+            followup_write_once(result_path,result)
+        if cancel.is_set():
+            return ('STOPPED',n,'遠隔実行：保存済み・返信前停止')
+        if job_fetch(api)!=live or seq_scan(api(MAIL_GET),record)!=(ready,commands,replies):
+            raise ValueError('SEQ_STATE_CHANGED')
+        if cancel.is_set():
+            return ('STOPPED',n,'遠隔実行：保存済み・返信前停止')
+        seq_post(parent,post_name,api,seq_body(result),record,idx)
+        n+=1
+    return ('SAVED' if n==SEQ_LIMIT else 'WAITING',n,'遠隔人工実行 %d/%d / 市場未読'%(n,SEQ_LIMIT))
+
+
+def seq_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_seconds=10,max_polls=60):
+    if approved is not True or type(wait_seconds) is not int or not 1<=wait_seconds<=10 or type(max_polls) is not int or not 1<=max_polls<=60:
+        raise ValueError('SEQ_LISTEN_LIMIT')
+    deadline=time.monotonic()+600
+    count=0
+    for attempt in range(max_polls):
+        if cancel.is_set() or time.monotonic()>=deadline:
+            break
+        state,count,report=seq_tick(parent,api,cancel,approved=True)
+        notify(count,SEQ_LIMIT)
+        if state!='WAITING':
+            return state,report
+        if attempt+1<max_polls and cancel.wait(wait_seconds):
+            break
+    return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔人工実行 %d/%d / 待受停止・保存済み結果は維持'%(count,SEQ_LIMIT))
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -5647,7 +5874,7 @@ class DataDesktop(UpdateDesktop):
         token=self.get_token()
         if not token:
             return
-        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大10分・固定人工計算1件のみ自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
+        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大10分・人工計算4件まで自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
             return
         self.parquet_busy=True
         self.busy=True
@@ -5673,7 +5900,7 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                answer=remote_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
+                answer=seq_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
                 results.put(('done',answer))
             except Exception:
                 results.put(('done',('ERROR','遠隔実行停止：指示・権限・保存状態・PR #47を確認。自動再送なし。')))
@@ -5688,7 +5915,7 @@ class DataDesktop(UpdateDesktop):
                     return
                 if kind=='progress':
                     if not cancelled.is_set():
-                        label.set('AI指示待受：%d/%d回確認済み'%value)
+                        label.set('AI指示待受：%d/%d件返信済み'%value)
                     continue
                 self.folder_dialog=None
                 win.destroy()
