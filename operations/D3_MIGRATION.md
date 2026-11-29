@@ -12,3 +12,6 @@ PR86 established original read-only continuity and a write-access blocker. The s
 6. Accept D3 only after actual intended executor normal-permission read/write/guard/CAS/dependency and restart evidence, preservation of completions/checkpoint and no duplicates. Keep D6/2026 disabled, no live AI/research/schedule.
 
 This increment implements stage 1 only, with fabricated tests; no new UI or signed update. The supplied private backup is never committed. All later stages remain gated. UX01: no routine user actions; explicit authorization required for cutover, new access or egress.
+
+## Snapshot comparison increment
+Compare two explicitly chosen, valid metadata archives using canonical type-sensitive registry/catalog and full logical guard/completion records (including exact checkpoint text, revision, owner and timestamps). Expose only fixed MATCH/DIFFERENT statuses and counts, never private digests or paths. Same count is not identity. Same archived snapshot is not evidence of freshness, authorized live source or writer retirement. No actual source snapshot, export or cutover in this increment. Fresh independently obtained source evidence and artifact accessibility remain mandatory. Existing code/API/lease unchanged.
