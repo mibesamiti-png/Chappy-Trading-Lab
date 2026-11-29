@@ -8,7 +8,9 @@ Research reproducible statistical properties of markets under explicit data lice
 
 ## Start here
 
-- [ROADMAP.md](ROADMAP.md) — gates and acceptance criteria.
+- [ROADMAP.md](ROADMAP.md) — research gates and acceptance criteria.
+- [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) — software completion gates and priorities (separate from research).
+- [DEVELOPMENT_SPEC.md](DEVELOPMENT_SPEC.md) — software responsibilities, control, data boundary, and acceptance specification.
 - [RESEARCH_CHARTER.md](RESEARCH_CHARTER.md) — detailed questions, evidence and identification limits.
 - [STATE.md](STATE.md) — latest reported status and limitations.
 - [TASK_QUEUE.json](TASK_QUEUE.json) — prioritized research work.
