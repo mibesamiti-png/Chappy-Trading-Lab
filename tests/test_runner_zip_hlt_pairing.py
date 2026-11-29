@@ -50,3 +50,17 @@ class PairingTests(unittest.TestCase):
         self.assertFalse(pairing.valid(self.root,self.vault,self.record))
         with self.assertRaises(FileExistsError):
             pairing.provision(self.root,self.vault,self.record,approved=True)
+
+
+    def test_restore_cannot_create_session_or_journal(self):
+        import threading
+        def restore():
+            return pairing.restore_host(self.root,self.vault,{},now=lambda:100,
+                execution_allowed=lambda _:True,context_allowed=lambda _:True,
+                execution_lock=threading.Lock(),cancel=threading.Event(),
+                app_version='0.8.49')
+        self.assertIsNone(restore())
+        pairing.provision(self.root,self.vault,self.record,approved=True)
+        with self.assertRaises(FileNotFoundError):
+            restore()
+        self.assertEqual([p.name for p in self.root.iterdir()],[pairing.NAME])
