@@ -14,8 +14,8 @@ from pathlib import Path
 import unittest
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','dual_contents','dual_local_guard','dual_remote_lease','dual_auth_check','dual_remote_write','dual_owned','dual_run','resume_file','resume_read','resume_db_identity','resume_expected_bars','resume_checkpoint_read','resume_next','resume_do_stage','aggregate_session_rows','handoff_guard_read','handoff_summary','handoff_text'}
-constants={'CONTROL_IDS','DUAL_PR','DUAL_HEAD','DUAL_BASE','DUAL_LEASE','DUAL_LEASE_GET','DUAL_QUEUE','DUAL_JOURNAL','DUAL_STATUS_TEXT','RESUME_PR','RESUME_HEAD','RESUME_PROTOCOL','RESEARCH_HORIZONS'}
+names={'control_queue_summary','dual_contents','dual_local_guard','dual_remote_lease','dual_auth_check','dual_remote_write','dual_owned','dual_run','resume_file','resume_read','resume_db_identity','resume_expected_bars','resume_checkpoint_read','resume_next','resume_do_stage','aggregate_session_rows','handoff_guard_read','handoff_summary','handoff_text','ctl001_local_snapshot','ctl001_startup_text','ctl001_startup_save'}
+constants={'CONTROL_IDS','DUAL_PR','DUAL_HEAD','DUAL_BASE','DUAL_LEASE','DUAL_LEASE_GET','DUAL_QUEUE','DUAL_JOURNAL','DUAL_STATUS_TEXT','RESUME_PR','RESUME_HEAD','RESUME_PROTOCOL','RESEARCH_HORIZONS','CTL001_STARTUP_FILE'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(base64=base64,hashlib=hashlib,json=json,os=os,re=re,sqlite3=sqlite3,stat=stat,Path=Path,
            datetime=datetime,timezone=timezone,timedelta=timedelta,local_folder=Path,CONTROL_LAUNCH='a'*32,
@@ -175,6 +175,64 @@ class DualGuardTests(unittest.TestCase):
         self.assertEqual(self.api.writes,0)
         with self.assertRaisesRegex(ValueError,'RECONCILE'):
             self.run_pilot()
+
+
+    def startup_fixture(self):
+        self.run_pilot()
+        scope['dual_run'](self.p,self.db,self.api,resume_stage=1)
+        scope['dual_run'](self.p,self.db,self.api,resume_stage=2)
+
+    def test_ctl001_snapshot_does_not_discover_or_create_db(self):
+        before=self.db.read_bytes()
+        r=scope['ctl001_local_snapshot'](self.p)
+        self.assertEqual(r['selected_db'],'UNVERIFIED')
+        self.assertEqual(r['ctl001'],'BLOCKED')
+        self.assertEqual(before,self.db.read_bytes())
+        self.assertEqual((self.api.writes,self.api.comments),(0,0))
+
+    def test_ctl001_snapshot_existing_ids_without_revision_claim(self):
+        self.startup_fixture()
+        with closing(sqlite3.connect(self.db)) as c,c:
+            for task in ('CTL-002','CTL-003','CTL-005'):
+                c.execute("INSERT INTO completed VALUES(?,'private-revision','previous','old')",(task,))
+        before=self.db.read_bytes()
+        r=scope['ctl001_startup_save'](self.p)
+        self.assertEqual((r['pilot_receipts'],r['selected_db'],r['completed_task_ids'],r['completed_count']),('PASS','PASS','PASS',4))
+        self.assertEqual(r['exact_protocol_revisions'],'UNVERIFIED')
+        self.assertEqual(r['original_registry_identity'],'UNVERIFIED')
+        self.assertEqual(r['research_dependencies'],'UNVERIFIED')
+        self.assertEqual(r['ctl001'],'BLOCKED')
+        self.assertEqual(r['holdout'],'LOCKED')
+        self.assertEqual(before,self.db.read_bytes())
+        raw=(self.p/scope['CTL001_STARTUP_FILE']).read_text()
+        for private in (str(self.p),'private-revision','private-checkpoint'):
+            self.assertNotIn(private,raw)
+            self.assertNotIn(private,scope['ctl001_startup_text'](r))
+        self.assertEqual((self.api.writes,self.api.comments),(6,3))
+
+    def test_ctl001_snapshot_partial_ids_not_complete(self):
+        self.startup_fixture()
+        r=scope['ctl001_local_snapshot'](self.p)
+        self.assertEqual((r['selected_db'],r['completed_task_ids'],r['completed_count']),('PASS','FAIL',1))
+        self.assertEqual(r['ctl001'],'BLOCKED')
+
+    def test_ctl001_snapshot_changed_guard_refused(self):
+        self.startup_fixture()
+        with closing(sqlite3.connect(self.db)) as c,c:
+            c.execute("UPDATE guard SET owner='other',status='active'")
+        before=self.db.read_bytes()
+        r=scope['ctl001_local_snapshot'](self.p)
+        self.assertEqual((r['selected_db'],r['completed_task_ids']),('FAIL','UNVERIFIED'))
+        self.assertEqual(before,self.db.read_bytes())
+
+    def test_ctl001_snapshot_missing_checkpoint_or_db_stops(self):
+        self.startup_fixture()
+        self.db.unlink()
+        r=scope['ctl001_local_snapshot'](self.p)
+        self.assertEqual(r['selected_db'],'FAIL')
+        self.assertFalse(self.db.exists())
+        scope['resume_file'](self.p,2,'checkpoint').unlink()
+        self.assertEqual(scope['ctl001_local_snapshot'](self.p)['pilot_receipts'],'FAIL')
 
 if __name__=='__main__':
     unittest.main()

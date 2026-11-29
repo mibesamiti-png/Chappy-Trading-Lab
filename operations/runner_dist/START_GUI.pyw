@@ -2978,6 +2978,81 @@ def handoff_guard_read(identity,journal):
         db.close()
 
 
+CTL001_STARTUP_FILE='ctl001_startup_readonly.local.json'
+
+
+def ctl001_local_snapshot(parent):
+    # Use only the previously selected DB, bound to both existing artificial
+    # checkpoints. Never search drives, create a DB, read research values,
+    # acquire ownership, or claim identity with the original Work registry.
+    parent=local_folder(str(parent))
+    report={'schema':1,'scope':'LOCAL_SELECTED_DB_ONLY','ctl001':'BLOCKED',
+            'pilot_receipts':'UNVERIFIED','selected_db':'UNVERIFIED',
+            'completed_task_ids':'UNVERIFIED','completed_count':0,
+            'original_registry_identity':'UNVERIFIED','exact_protocol_revisions':'UNVERIFIED',
+            'independent_agent':'UNVERIFIED','research_dependencies':'UNVERIFIED',
+            'research_access':'LOCKED','holdout':'LOCKED','market_member_reads':0}
+    if not (parent/DUAL_JOURNAL).exists():
+        return report
+    try:
+        if resume_next(parent)!=0:
+            return report
+        checkpoint=resume_checkpoint_read(parent,2)
+        journal=resume_read(resume_file(parent,2,'journal'))
+        report['pilot_receipts']='PASS'
+    except Exception:
+        report['pilot_receipts']='FAIL'
+        return report
+    identity=checkpoint['db']
+    try:
+        path=Path(identity['path'])
+        if resume_db_identity(path)!=identity:
+            raise ValueError('CTL001_SELECTED_IDENTITY')
+        # Single consistent read transaction, not a scientific lease.
+        db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=2,isolation_level=None)
+        try:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            for table,cols in (('guard',['id','owner','status','deadline','checkpoint']),
+                               ('completed',['task','revision','owner','finished'])):
+                if (db.execute('SELECT type FROM sqlite_master WHERE name=?',(table,)).fetchone()!=('table',)
+                        or [r[1] for r in db.execute('PRAGMA table_info('+table+')')]!=cols):
+                    raise ValueError('CTL001_DB_SCHEMA')
+            if db.execute('SELECT owner,status,deadline FROM guard WHERE id=1').fetchone()!=(journal['owner'],'released',journal['deadline']):
+                raise ValueError('CTL001_GUARD_CHANGED')
+            expected=('CTL-002','CTL-003','CTL-004','CTL-005')
+            tasks={r[0] for r in db.execute('SELECT DISTINCT task FROM completed WHERE task IN (?,?,?,?)',expected)}
+            db.rollback()
+        finally:
+            db.close()
+        if resume_db_identity(path)!=identity:
+            raise ValueError('CTL001_SELECTED_IDENTITY')
+        report['selected_db']='PASS'
+        report['completed_count']=len(tasks)
+        report['completed_task_ids']='PASS' if tasks==set(expected) else 'FAIL'
+    except Exception:
+        report['selected_db']='FAIL'
+    return report
+
+
+def ctl001_startup_text(report):
+    return ('CTL-001 起動時読取検査：人工保存記録 '+report['pilot_receipts']+
+            ' / 選択済みDB '+report['selected_db']+
+            ' / 完了ID '+str(report['completed_count'])+'/4 '+report['completed_task_ids']+
+            ' / 元Workとの同一性・研究ライブラリ・独立AI未確認 / 研究ロック中')
+
+
+def ctl001_startup_save(parent):
+    parent=local_folder(str(parent))
+    report=ctl001_local_snapshot(parent)
+    dest=parent/CTL001_STARTUP_FILE
+    atomic(dest,json.dumps(report,sort_keys=True).encode('utf-8'))
+    if resume_read(dest)!=report:
+        raise ValueError('CTL001_REPORT_SAVE')
+    return report
+
+
 def handoff_summary(parent,api):
     parent=local_folder(str(parent))
     _,q=dual_contents(api(DUAL_QUEUE))
@@ -5551,6 +5626,7 @@ class DataDesktop(UpdateDesktop):
         self.catalog_results = queue.Queue()
         super().__init__(*args, **kwargs)
         self.diag_results=queue.Queue()
+        self.ctl001_snapshot_done=False
         install_runner_controls(self)
         self.remote_auto_blocked=False
         self.remote_auto_cancel=None
@@ -6439,10 +6515,42 @@ class DataDesktop(UpdateDesktop):
             return
         try:
             if diagnostic_read(Path(self.path).parent,VERSION) is not None:
+                self.start_ctl001_snapshot()
                 return
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             self.log('旧デバッグ報告を検証できません。今回の検査を実施します。')
         self.start_diagnostics()
+
+    def start_ctl001_snapshot(self):
+        if self.closing or self.ctl001_snapshot_done:
+            return
+        self.ctl001_snapshot_done=True
+        if self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            self.log('CTL-001 起動時読取検査：他処理のため未確認 / 研究ロック中')
+            return
+        parent=Path(self.path).parent
+        self.busy=True
+        self.parquet_busy=True
+        self.buttons()
+        results=queue.Queue()
+        def run():
+            try:
+                results.put(ctl001_startup_text(ctl001_startup_save(parent)))
+            except Exception:
+                results.put('CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中')
+        def poll():
+            try:
+                report=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.busy=False
+            self.parquet_busy=False
+            self.buttons()
+            if not self.closing:
+                self.log(report)
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
 
     def start_diagnostics(self):
         if self.closing or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
@@ -6486,6 +6594,7 @@ class DataDesktop(UpdateDesktop):
                     self.log('自動コピーできませんでした。デバッグ報告からコピーできます。')
             else:
                 self.log('自動デバッグ報告の保存に失敗しました。')
+            self.start_ctl001_snapshot()
             return
 
     def open_diagnostics(self):
