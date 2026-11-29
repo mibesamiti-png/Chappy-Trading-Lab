@@ -1,8 +1,8 @@
 {
   "files": {
-    "START_GUI.pyw": "384b34dae025ae910c0f486b740727d4a885a3a167a2db37a31b1ce64e693ceb",
+    "START_GUI.pyw": "e702ade070cebc59bbd35606b8505808b454f64b5e6e58973d0917ba40677c27",
     "api_bridge.py": "9fe3bc27ae45554d5d069a45d9aad5e36c873c290bca0260bc4c388ff98cf7c4",
-    "app_version.py": "5452f03f75d20ff75d45a0d1d85eec36c15d35312ed9fa95cd910c35b9731572",
+    "app_version.py": "973eb6452da759b6aec9e786dda6c45c6fadbc54bc0801cf287737e7b666d6ce",
     "desktop.py": "76d0c2b0655150f41308ae79e8b3419c97a30ddad2dbc726321ae0a7c828c502",
     "synthetic_mailbox.py": "637396af2621023165e1533fc9a0cec83f051d6f1419a6c07fa811db9f172e5a",
     "vault.py": "3a653fbc656016e1a2236107f62d08fbda57631c21dd5185ca86e338e56e2ad2"
@@ -10,5 +10,5 @@
   "min_launcher": 1,
   "schema": 1,
   "scope": "SYNTHETIC_ONLY",
-  "version": "0.8.35"
+  "version": "0.8.36"
 }
