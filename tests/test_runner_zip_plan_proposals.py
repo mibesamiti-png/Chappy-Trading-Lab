@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
@@ -357,3 +357,111 @@ class PlanTests(unittest.TestCase):
         crit=scope['critique_evaluate'](json.dumps(obj),cr,saved)
         with self.assertRaises(ValueError):
             scope['revision_record'](self.record,saved,crit)
+
+    def setup_reassess(self):
+        saved,crit,rv=self.setup_revision()
+        self.revision_exchange('send')
+        self.revision_reply(self.revision_response(saved,crit,rv))
+        self.revision_exchange('receive')
+        rs=scope['revision_saved'](self.parent,rv,self.record,saved,crit)
+        rr=scope['reassess_record'](self.record,saved,crit,rv,rs)
+        return saved,crit,rv,rs,rr
+
+    def reassess_exchange(self,action,approved=True):
+        return scope['reassess_exchange'](self.parent,self.api,action,approved)
+
+    def reassess_response(self,rr,status='supported'):
+        obj=scope['reassess_template'](rr)
+        obj['assessments']=self.assessments(status)
+        obj['conclusion']='Bounded review, not research approval.'
+        return obj
+
+    def reassess_reply(self,obj,author='OWNER'):
+        self.comments.append(dict(id=len(self.comments)+1,author_association=author,body=scope['REASSESS_RESULT']+json.dumps(obj)))
+
+    def test_reassess_roundtrip_all_supported_still_locked(self):
+        saved,crit,rv,rs,rr=self.setup_reassess()
+        self.assertEqual(self.reassess_exchange('send')[0],'SENT')
+        self.assertEqual(self.reassess_exchange('send')[0],'SENT')
+        self.assertEqual(self.posts,4)
+        self.assertEqual(self.reassess_exchange('receive')[0],'WAITING')
+        self.reassess_reply(self.reassess_response(rr))
+        self.assertEqual(self.reassess_exchange('receive')[0],'SAVED')
+        result=scope['reassess_saved'](self.parent,rr,rs)
+        self.assertEqual(result['state'],'READY_FOR_OWNER_CONSIDERATION')
+        self.assertEqual(result['dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['research_access'],'LOCKED')
+        self.assertEqual(result['holdout'],'LOCKED')
+        self.assertEqual(result['further_revision'],'NOT_AUTHORIZED')
+        self.assertEqual(scope['revision_saved'](self.parent,rv,self.record,saved,crit),rs)
+        self.assertIn('独立性・内容は未検証',scope['reassess_display'](result))
+
+    def test_reassess_failure_and_uncertainty_terminal(self):
+        _,_,_,rs,rr=self.setup_reassess()
+        for status,state in [('uncertain','FINAL_STOP_UNCERTAIN'),('failed','FINAL_STOP_FAILED')]:
+            obj=self.reassess_response(rr)
+            obj['assessments']['novelty']['status']=status
+            result=scope['reassess_evaluate'](json.dumps(obj),rr,rs)
+            self.assertEqual(result['state'],state)
+            self.assertEqual(result['further_revision'],'NOT_AUTHORIZED')
+        obj=self.reassess_response(rr,'uncertain')
+        obj['assessments']['novelty']['status']='failed'
+        self.assertEqual(scope['reassess_evaluate'](json.dumps(obj),rr,rs)['state'],'FINAL_STOP_FAILED')
+
+    def test_reassess_terminal_saved_no_reissue(self):
+        _,_,_,rs,rr=self.setup_reassess()
+        self.reassess_exchange('send')
+        self.reassess_reply(self.reassess_response(rr,'uncertain'))
+        self.reassess_exchange('receive')
+        self.assertEqual(scope['reassess_saved'](self.parent,rr,rs)['state'],'FINAL_STOP_UNCERTAIN')
+        self.assertEqual(self.reassess_exchange('send')[0],'SAVED')
+        self.assertEqual(self.revision_exchange('send')[0],'SAVED')
+        self.assertEqual(self.posts,4)
+
+    def test_reassess_identity_conclusion_and_axis_validation(self):
+        _,_,_,rs,rr=self.setup_reassess()
+        for key,val in [('request_id','0'*64),('revision_sha256','0'*64),('conclusion',''),('assessments',{})]:
+            obj=self.reassess_response(rr)
+            obj[key]=val
+            with self.assertRaises(ValueError):
+                scope['reassess_evaluate'](json.dumps(obj),rr,rs)
+
+    def test_reassess_remote_revision_changed(self):
+        saved,crit,rv,rs,rr=self.setup_reassess()
+        obj=self.revision_response(saved,crit,rv)
+        obj['proposal']['method']='Different bounded method.'
+        self.comments[-1]['body']=scope['REVISION_RESULT']+json.dumps(obj)
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('send')
+        self.assertEqual(self.posts,3)
+
+    def test_reassess_duplicate_and_untrusted(self):
+        _,_,_,rs,rr=self.setup_reassess()
+        self.reassess_exchange('send')
+        self.reassess_reply(self.reassess_response(rr),'NONE')
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('receive')
+        self.comments.pop()
+        self.reassess_reply(self.reassess_response(rr))
+        self.reassess_reply(self.reassess_response(rr))
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('receive')
+
+    def test_reassess_requires_approval_and_prior_request(self):
+        self.setup_reassess()
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('send',False)
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('receive')
+        self.assertEqual(self.posts,3)
+
+    def test_reassess_not_available_after_revision_stop(self):
+        saved,crit,rv=self.setup_revision()
+        self.revision_exchange('send')
+        obj=self.revision_response(saved,crit,rv)
+        obj['proposal']=scope['plan_template'](self.record)
+        self.revision_reply(obj)
+        self.revision_exchange('receive')
+        with self.assertRaises(ValueError):
+            self.reassess_exchange('send')
+        self.assertEqual(self.posts,3)
