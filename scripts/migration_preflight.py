@@ -69,7 +69,10 @@ def _canonical_digest(value):
                                      allow_nan=False, separators=(',', ':')).encode('ascii')).hexdigest()
 
 
-def _inspect_database(raw):
+RETIREMENT_DEADLINE = "2000-01-01T00:00:00+00:00"
+
+
+def _inspect_database(raw, retirement_owner=None):
     _require(raw.startswith(b"SQLite format 3\x00"), "INVALID_DATABASE")
     conn = sqlite3.connect(":memory:")
     try:
@@ -90,8 +93,12 @@ def _inspect_database(raw):
         _require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
                  "DATABASE_INTEGRITY")
         rows = conn.execute("SELECT id,owner,status,deadline,checkpoint FROM guard").fetchall()
-        _require(len(rows) == 1 and rows[0][0] == 1 and rows[0][2] == "released",
-                 "GUARD_NOT_RELEASED")
+        _require(len(rows) == 1 and rows[0][0] == 1, "INVALID_GUARD")
+        if retirement_owner is None:
+            _require(rows[0][2] == "released", "GUARD_NOT_RELEASED")
+        else:
+            _require(rows[0][1:4] == (retirement_owner, "active", RETIREMENT_DEADLINE),
+                     "RETIREMENT_FENCE_MISMATCH")
         _, owner, _, deadline, checkpoint = rows[0]
         _require(type(owner) is str and bool(owner) and type(checkpoint) is str,
                  "INVALID_GUARD")
@@ -110,6 +117,7 @@ def _inspect_database(raw):
             counts[task] += 1
         _require(all(counts.values()), "MISSING_COMPLETED_TASK")
         return counts, {"guard":_canonical_digest(rows[0]),
+                        "checkpoint":_canonical_digest(checkpoint),
                         "completions":_canonical_digest(completions)}
     finally:
         conn.close()
@@ -321,3 +329,44 @@ def stage_metadata(backup_path, destination, *, registry_path, catalog_path,
             RecursionError, sqlite3.Error, zipfile.BadZipFile, RuntimeError,
             NotImplementedError):
         raise PreflightBlocked("STAGING_UNAVAILABLE_OR_INCOMPLETE") from None
+
+
+def inspect_retirement_candidate(stage_path, *, guard_path, retirement_owner):
+    """Check a proposed expired-active legacy fence, without installing it.
+
+    This is an observation, not proof of retirement or authority. An older
+    client can still release a guard if it knows its owner or ignores protocol;
+    genuine retirement and reviewed remote CAS are separate prerequisites.
+    No writer, remote call, automatic reconciliation or activation is exposed.
+    """
+    _require(type(retirement_owner) is str and
+             re.fullmatch(r"ctl-retired-[a-f0-9]{32}", retirement_owner) is not None,
+             "INVALID_RETIREMENT_OWNER")
+    try:
+        stage_path = Path(stage_path)
+        _require(stage_path.suffix == ".ctl-stage", "INVALID_STAGE_DESTINATION")
+        _, raw_stage = _read_origin_file(stage_path, MAX_DB + 2 * MAX_MEMBER + 65536)
+        with zipfile.ZipFile(io.BytesIO(raw_stage)) as z:
+            _require(_canonical_digest(_json(_read_member(z, STAGE_MARKER, MAX_MEMBER))) ==
+                     _canonical_digest(STAGE_STATE), "STAGE_MARKER_INVALID")
+        staged_report, staged = _snapshot(io.BytesIO(raw_stage))
+        _no_sidecars(guard_path)
+        before = _read_origin_file(guard_path, MAX_DB)
+        _no_sidecars(guard_path)
+        after = _read_origin_file(guard_path, MAX_DB)
+        _no_sidecars(guard_path)
+        _require(before == after, "ORIGIN_CHANGED")
+        counts, observed = _inspect_database(after[1], retirement_owner)
+        _require(staged["checkpoint"] == observed["checkpoint"] and
+                 staged["completions"] == observed["completions"], "RETIRED_HISTORY_CHANGED")
+        return {"status":"RETIREMENT_FENCE_OBSERVED", "checkpoint":"MATCH",
+                "completions":"MATCH", "completion_total":sum(counts.values()),
+                "staged_completion_total":staged_report["completion_total"],
+                "old_writer_retirement":"UNVERIFIED", "remote_lease":"UNVERIFIED",
+                "artifact_contents":"UNVERIFIED", "authority":"NONE",
+                "execution":"LOCKED", "migration":"NOT_PERFORMED", "holdout":"LOCKED"}
+    except PreflightBlocked:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        raise PreflightBlocked("RETIREMENT_OBSERVATION_UNAVAILABLE") from None
