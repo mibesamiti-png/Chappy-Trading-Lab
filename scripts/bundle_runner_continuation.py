@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 START = '# BEGIN REVIEWED CONTINUATION BUNDLE\n'
 END = '# END REVIEWED CONTINUATION BUNDLE\n'
 NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runner_private_results',
+         'runner_synthetic_cycles',
          'runner_continuation_runtime')
 
 
