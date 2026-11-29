@@ -14,10 +14,10 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display','pilot_analysis_record','pilot_analysis_template','pilot_analysis_body','pilot_analysis_evaluate','pilot_analysis_saved','pilot_analysis_context','pilot_analysis_scan','pilot_analysis_exchange','pilot_analysis_display','remote_ready_record','remote_command_template','remote_ready_body','remote_parse_command','remote_expected','remote_compute','remote_result','remote_scan','remote_post_once','remote_tick','remote_listen','seq_record','seq_template','seq_ready_body','seq_parse','seq_observations','seq_receipt','seq_body','seq_scan','seq_post','seq_tick','seq_listen','seq_batch_path','seq_message_fingerprint','seq_batch_partition','seq_batch_closed','seq_service_tick','seq_service_listen','seq_stats_validate','seq_stats_observations','describe_session_horizon'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS','PILOT_ANALYSIS_REQUEST_FILE','PILOT_ANALYSIS_RESULT_FILE','PILOT_ANALYSIS_REQUEST','PILOT_ANALYSIS_RESULT','REMOTE_READY','REMOTE_COMMAND','REMOTE_RESULT','REMOTE_READY_FILE','REMOTE_CLAIM_FILE','REMOTE_RESULT_FILE','REMOTE_POST_FILE','REMOTE_READY_POST_FILE','REMOTE_OWNER_ID','REMOTE_OPERATION','SEQ_READY','SEQ_COMMAND','SEQ_RESULT','SEQ_FILE','SEQ_LIMIT','SEQ_OPS','SEQ_SERVICE_BATCHES','SEQ_CLOSED','SEQ_OPS_LEGACY','SEQ_STATS'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display','pilot_analysis_record','pilot_analysis_template','pilot_analysis_body','pilot_analysis_evaluate','pilot_analysis_saved','pilot_analysis_context','pilot_analysis_scan','pilot_analysis_exchange','pilot_analysis_display','remote_ready_record','remote_command_template','remote_ready_body','remote_parse_command','remote_expected','remote_compute','remote_result','remote_scan','remote_post_once','remote_tick','remote_listen','seq_record','seq_template','seq_ready_body','seq_parse','seq_observations','seq_receipt','seq_body','seq_scan','seq_post','seq_tick','seq_listen','seq_batch_path','seq_message_fingerprint','seq_batch_partition','seq_batch_closed','seq_service_tick','seq_service_listen','seq_stats_validate','seq_stats_observations','describe_session_horizon','auto_remote_record','auto_remote_read','auto_remote_save','auto_remote_enable','auto_remote_disable','auto_remote_tick'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS','PILOT_ANALYSIS_REQUEST_FILE','PILOT_ANALYSIS_RESULT_FILE','PILOT_ANALYSIS_REQUEST','PILOT_ANALYSIS_RESULT','REMOTE_READY','REMOTE_COMMAND','REMOTE_RESULT','REMOTE_READY_FILE','REMOTE_CLAIM_FILE','REMOTE_RESULT_FILE','REMOTE_POST_FILE','REMOTE_READY_POST_FILE','REMOTE_OWNER_ID','REMOTE_OPERATION','SEQ_READY','SEQ_COMMAND','SEQ_RESULT','SEQ_FILE','SEQ_LIMIT','SEQ_OPS','SEQ_SERVICE_BATCHES','SEQ_CLOSED','SEQ_OPS_LEGACY','SEQ_STATS','AUTO_REMOTE_FILE','AUTO_REMOTE_SECONDS','AUTO_REMOTE_OPS'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
-scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,time=time,math=math,local_folder=lambda x:Path(x))
+scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,time=time,math=math,atomic=lambda p,data:p.write_bytes(data),local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
 class PlanTests(unittest.TestCase):
     def setUp(self):
@@ -1153,3 +1153,62 @@ print(json.dumps(out,ensure_ascii=True))
         self.comments.pop()
         self.seq_send(rec,1,None,'session-boundary-v1',{})
         self.assertEqual(self.seq_tick()[:2],('WAITING',1))
+
+
+    def test_auto_remote_grant_expiry_and_revoke(self):
+        now=1000
+        self.assertIsNone(scope['auto_remote_read'](self.parent,now))
+        with self.assertRaises(ValueError):
+            scope['auto_remote_enable'](self.parent,now)
+        grant=scope['auto_remote_enable'](self.parent,now,True)
+        self.assertEqual(scope['auto_remote_read'](self.parent,now+1),grant)
+        self.assertIsNone(scope['auto_remote_read'](self.parent,now-1))
+        self.assertIsNone(scope['auto_remote_read'](self.parent,now+86400))
+        scope['auto_remote_disable'](self.parent)
+        self.assertIsNone(scope['auto_remote_read'](self.parent,now+2))
+
+    def test_auto_remote_no_network_without_grant(self):
+        now=lambda:1000
+        grant=scope['auto_remote_enable'](self.parent,now(),True)
+        scope['auto_remote_disable'](self.parent)
+        self.assertEqual(scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,now)[0],'STOPPED')
+        self.assertEqual(self.posts,0)
+
+    def test_auto_remote_reuses_grant_and_ready(self):
+        now=lambda:1000
+        grant=scope['auto_remote_enable'](self.parent,now(),True)
+        self.assertEqual(scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,now)[:2],('WAITING',0))
+        rec=scope['resume_read'](self.parent/scope['SEQ_FILE'])
+        cmd=self.seq_send(rec,1)
+        self.assertEqual(scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,now)[:2],('WAITING',1))
+        before=self.posts
+        self.assertEqual(scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,now)[:2],('WAITING',1))
+        self.assertEqual(self.posts,before)
+
+    def test_auto_remote_expired_or_changed_scope(self):
+        now=lambda:1000
+        grant=scope['auto_remote_enable'](self.parent,now(),True)
+        self.assertEqual(scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,lambda:87400)[0],'STOPPED')
+        bad=dict(grant,max_total_commands=13)
+        scope['auto_remote_save'](self.parent,bad)
+        with self.assertRaises(ValueError):
+            scope['auto_remote_read'](self.parent,now())
+        self.assertEqual(self.posts,0)
+
+    def test_auto_remote_guard_rechecks_before_api(self):
+        now=lambda:1000
+        grant=scope['auto_remote_enable'](self.parent,now(),True)
+        original=scope['seq_service_tick']
+        def service(parent,api,gate,approved=False):
+            self.assertTrue(approved)
+            self.assertFalse(gate.is_set())
+            scope['auto_remote_disable'](parent)
+            self.assertTrue(gate.is_set())
+            return api(scope['MAIL_GET'])
+        scope['seq_service_tick']=service
+        try:
+            with self.assertRaisesRegex(ValueError,'AUTO_REMOTE_STOP'):
+                scope['auto_remote_tick'](self.parent,self.remote_api,threading.Event(),grant,now)
+        finally:
+            scope['seq_service_tick']=original
+        self.assertEqual(self.posts,0)

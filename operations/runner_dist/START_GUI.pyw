@@ -5422,6 +5422,73 @@ def plan_display(saved):
             '\n予算：%d分・最大%d比較\nデータ範囲：%s\n参照：%s'%(obj['budget_minutes'],obj['max_tests'],obj['data_scope'],', '.join(obj['prior_tasks']) or 'なし'))
 
 
+AUTO_REMOTE_FILE='remote_auto_permission.local.json'
+AUTO_REMOTE_SECONDS=86400
+AUTO_REMOTE_OPS=('adjacent-pair-missingness-v1','session-boundary-v1','horizon-completeness-v1','descriptive-pattern-v1')
+
+
+def auto_remote_record(now,nonce):
+    if type(now) is not int or now<1 or type(nonce) is not str or not re.fullmatch('[0-9a-f]{32}',nonce):
+        raise ValueError('AUTO_REMOTE_GRANT')
+    return {'schema':1,'scope':'SYNTHETIC_ONLY','grant_id':nonce,
+            'issued_utc':now,'expires_utc':now+AUTO_REMOTE_SECONDS,
+            'max_total_commands':12,'operations':list(AUTO_REMOTE_OPS),
+            'market_access':'LOCKED','holdout':'LOCKED'}
+
+
+def auto_remote_read(parent,now):
+    path=parent/AUTO_REMOTE_FILE
+    try:
+        grant=resume_read(path)
+    except FileNotFoundError:
+        return None
+    if grant=={'schema':1,'disabled':True}:
+        return None
+    if grant!=auto_remote_record(grant.get('issued_utc'),grant.get('grant_id')):
+        raise ValueError('AUTO_REMOTE_GRANT')
+    if tuple(SEQ_OPS)!=AUTO_REMOTE_OPS or SEQ_LIMIT*SEQ_SERVICE_BATCHES!=12:
+        raise ValueError('AUTO_REMOTE_SCOPE_CHANGED')
+    if type(now) is not int or not grant['issued_utc']<=now<grant['expires_utc']:
+        return None
+    return grant
+
+
+def auto_remote_save(parent,grant):
+    parent=local_folder(str(parent))
+    atomic(parent/AUTO_REMOTE_FILE,json.dumps(grant,sort_keys=True).encode('utf-8'))
+    if resume_read(parent/AUTO_REMOTE_FILE)!=grant:
+        raise ValueError('AUTO_REMOTE_SAVE')
+
+
+def auto_remote_enable(parent,now,approved=False):
+    if approved is not True:
+        raise ValueError('AUTO_REMOTE_APPROVAL')
+    if tuple(SEQ_OPS)!=AUTO_REMOTE_OPS or SEQ_LIMIT*SEQ_SERVICE_BATCHES!=12:
+        raise ValueError('AUTO_REMOTE_SCOPE_CHANGED')
+    grant=auto_remote_record(now,os.urandom(16).hex())
+    auto_remote_save(parent,grant)
+    return grant
+
+
+def auto_remote_disable(parent):
+    auto_remote_save(parent,{'schema':1,'disabled':True})
+
+
+def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
+    parent=local_folder(str(parent))
+    class Gate:
+        def is_set(self):
+            return cancel.is_set() or auto_remote_read(parent,now())!=grant
+    gate=Gate()
+    if grant is None or gate.is_set():
+        return ('STOPPED',0,'自動待受：許可なし・期限切れ・停止')
+    def guarded(endpoint,method='GET',body=None):
+        if gate.is_set():
+            raise ValueError('AUTO_REMOTE_STOP')
+        return api(endpoint,method,body)
+    return seq_service_tick(parent,guarded,gate,approved=True)
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -5467,6 +5534,8 @@ def install_runner_controls(owner):
     owner.job_manager_btn.pack(side='left',padx=2)
     owner.dual_guard_btn=ttk.Button(report_row,text='排他・再開テスト',command=owner.run_dual_guard)
     owner.dual_guard_btn.pack(side='left',padx=2)
+    owner.auto_remote_btn=ttk.Button(report_row,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
+    owner.auto_remote_btn.pack(side='left',padx=2)
     owner.diag_btn=ttk.Button(report_row,text='デバッグ報告',command=owner.open_diagnostics)
     owner.diag_btn.pack(side='right',padx=2)
     owner.runner_footer=footer
@@ -5482,7 +5551,109 @@ class DataDesktop(UpdateDesktop):
         super().__init__(*args, **kwargs)
         self.diag_results=queue.Queue()
         install_runner_controls(self)
+        self.remote_auto_blocked=False
         self.root.after(800,self.auto_diagnostics)
+        self.root.after(2000,self.auto_remote_poll)
+
+    def toggle_remote_auto(self):
+        if self.closing:
+            return
+        parent=Path(self.path).parent
+        try:
+            active=auto_remote_read(parent,int(time.time()))
+        except Exception:
+            active=True
+        if active:
+            self.remote_auto_blocked=True
+            self.cancel.set()
+            try:
+                auto_remote_disable(parent)
+                self.auto_remote_btn.configure(text='自動待受 OFF')
+                self.log('自動待受：許可取消。再起動後も停止します。')
+            except Exception:
+                self.log('自動待受：許可の保存に失敗。今の起動中は停止。設定ファイルを確認してください。')
+            return
+        if self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        if not self.saved_token or self.token.get().strip()!=self.saved_token:
+            self.log('自動待受：既存の暗号化トークン保存を先に有効にしてください。')
+            return
+        if not messagebox.askyesno('自動待受の許可','起動・更新後も24時間以内、全履歴合計12件までの人工計算をPR #47から自動受信・返信します。市場・封印データは対象外。停止で取消できます。許可しますか？',parent=self.root):
+            return
+        try:
+            auto_remote_enable(parent,int(time.time()),approved=True)
+            self.remote_auto_blocked=False
+            self.auto_remote_btn.configure(text='自動待受 ON')
+            self.log('自動待受：許可保存。次回起動・更新でも期限内なら自動再開。')
+        except Exception:
+            self.log('自動待受：許可保存失敗。開始しません。')
+
+    def auto_remote_poll(self):
+        if self.closing:
+            return
+        def later():
+            if not self.closing:
+                self.root.after(10000,self.auto_remote_poll)
+        parent=Path(self.path).parent
+        try:
+            grant=auto_remote_read(parent,int(time.time()))
+        except Exception:
+            self.remote_auto_blocked=True
+            self.auto_remote_btn.configure(text='自動待受 異常停止')
+            later()
+            return
+        if grant is None or self.remote_auto_blocked:
+            self.auto_remote_btn.configure(text='自動待受 OFF')
+            later()
+            return
+        self.auto_remote_btn.configure(text='自動待受 ON')
+        if self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            later()
+            return
+        if not self.saved_token or self.token.get().strip()!=self.saved_token:
+            self.auto_remote_btn.configure(text='自動待受 認証待ち')
+            later()
+            return
+        token=self.saved_token
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        self.cancel=threading.Event()
+        cancel=self.cancel
+        results=queue.Queue()
+        def run():
+            try:
+                api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                results.put(auto_remote_tick(parent,api,cancel,grant))
+            except Exception:
+                results.put(('ERROR',0,'自動待受：異常停止。再送・再実行なし。'))
+        def poll():
+            try:
+                state,count,report=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if state=='WAITING':
+                self.auto_remote_btn.configure(text='自動待受 %d/12'%count)
+            else:
+                self.remote_auto_blocked=True
+                try:
+                    auto_remote_disable(parent)
+                    self.auto_remote_btn.configure(text='自動待受 OFF')
+                except Exception:
+                    self.auto_remote_btn.configure(text='自動待受 異常停止')
+                    self.log('自動待受：許可取消の保存に失敗。今の起動中は停止。')
+                self.log(report)
+            later()
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
 
     def run_footer_probe(self):
         if self.closing or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
@@ -6070,6 +6241,13 @@ class DataDesktop(UpdateDesktop):
         self.root.after(150,poll)
 
     def start_remote_synthetic(self):
+        try:
+            if auto_remote_read(Path(self.path).parent,int(time.time())) is not None:
+                self.log('自動待受を有効にしています。手動待受は不要です。')
+                return
+        except Exception:
+            self.log('自動待受の許可状態を確認してください。')
+            return
         if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
             return
         token=self.get_token()
