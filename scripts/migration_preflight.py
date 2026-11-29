@@ -3,6 +3,7 @@ No extraction, path resolution from private metadata, migration, lease or execut
 The report is deliberately status-only; a backup is not the authoritative DB.
 """
 import datetime as dt
+import hashlib
 import json
 import re
 import sqlite3
@@ -59,6 +60,12 @@ def _datetime(value):
     _require(parsed.tzinfo is not None, "INVALID_TIMESTAMP")
 
 
+def _canonical_digest(value):
+    # Type-sensitive canonical representation; no private hashes in public reports.
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
+                                     allow_nan=False, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
 def _inspect_database(raw):
     _require(raw.startswith(b"SQLite format 3\x00"), "INVALID_DATABASE")
     conn = sqlite3.connect(":memory:")
@@ -89,8 +96,9 @@ def _inspect_database(raw):
         _require(type(_json(checkpoint)) is dict, "INVALID_CHECKPOINT")
         counts = dict.fromkeys(sorted(TASKS), 0)
         seen = set()
-        for task, revision, owner, finished in conn.execute(
-                "SELECT task,revision,owner,finished FROM completed"):
+        completions = conn.execute(
+            "SELECT task,revision,owner,finished FROM completed ORDER BY task,revision").fetchall()
+        for task, revision, owner, finished in completions:
             _require(task in TASKS and type(revision) is str and bool(revision)
                      and type(owner) is str and bool(owner)
                      and (task, revision) not in seen, "INVALID_COMPLETION")
@@ -98,13 +106,14 @@ def _inspect_database(raw):
             seen.add((task, revision))
             counts[task] += 1
         _require(all(counts.values()), "MISSING_COMPLETED_TASK")
-        return counts
+        return counts, {"guard":_canonical_digest(rows[0]),
+                        "completions":_canonical_digest(completions)}
     finally:
         conn.close()
 
 
-def inspect_backup(path):
-    """Return safe counts only. Never interprets stored paths as local access grants."""
+def _snapshot(path):
+    """Read and compare only the exact metadata members from this archive opening."""
     try:
         with zipfile.ZipFile(path, "r") as archive:
             names = archive.namelist()
@@ -126,15 +135,41 @@ def inspect_backup(path):
                          and type(entry["sha256"]) is str
                          and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]) is not None,
                          "INVALID_ARTIFACT_METADATA")
-            counts = _inspect_database(_read_member(archive, GUARD, MAX_DB))
-        return {"status":"BACKUP_METADATA_VERIFIED", "artifact_references":len(artifacts),
+            counts, private = _inspect_database(_read_member(archive, GUARD, MAX_DB))
+            private.update(registry=_canonical_digest(registry), catalog=_canonical_digest(catalog))
+        report = {"status":"BACKUP_METADATA_VERIFIED", "artifact_references":len(artifacts),
                 "completion_counts":counts, "completion_total":sum(counts.values()),
                 "checkpoint":"PRESENT", "archived_guard":"RELEASED",
                 "live_identity":"UNVERIFIED", "artifact_contents":"UNVERIFIED",
                 "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
+        return report, private
     except PreflightBlocked:
         raise
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
         # Never expose private paths, SQLite contents or exception payloads.
         raise PreflightBlocked("BACKUP_UNREADABLE_OR_INVALID") from None
+
+
+def inspect_backup(path):
+    """Safe status-only report; saved paths are not access grants."""
+    return _snapshot(path)[0]
+
+
+def compare_backups(backup_path, candidate_path):
+    """Compare two explicitly selected snapshots, NOT live filesystem identity.
+
+    A matching pair can be two copies of the same stale backup. This function
+    has no ability to attest freshness, stop writers or authorize a cutover.
+    """
+    left, first = _snapshot(backup_path)
+    right, second = _snapshot(candidate_path)
+    checks = {key: "MATCH" if first[key] == second[key] else "DIFFERENT"
+              for key in ("registry", "catalog", "guard", "completions")}
+    return {"status":"SNAPSHOT_METADATA_MATCH" if all(v == "MATCH" for v in checks.values())
+            else "SNAPSHOT_DIVERGENCE",
+            "checks":checks, "backup_completion_total":left["completion_total"],
+            "candidate_completion_total":right["completion_total"],
+            "freshness":"UNVERIFIED", "live_identity":"UNVERIFIED",
+            "artifact_contents":"UNVERIFIED", "old_writer_retirement":"UNVERIFIED",
+            "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
