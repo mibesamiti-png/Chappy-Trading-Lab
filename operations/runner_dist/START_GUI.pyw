@@ -3476,8 +3476,8 @@ def handoff_result_evaluate(result):
             'research_access':'LOCKED','holdout':'LOCKED','schedule':'NOT_STARTED'}
 
 
-def handoff_result_saved(parent,record):
-    dest=parent/HANDOFF_RESULT_FILE
+def handoff_result_saved(parent,record,filename=HANDOFF_RESULT_FILE):
+    dest=parent/filename
     if not dest.exists():
         return None
     saved=resume_read(dest)
@@ -3537,27 +3537,28 @@ def job_mail_body(record):
             '\n公開コメントに私有パス・認証情報・研究数値・生データを含めないこと。')
 
 
-def job_mail_scan(comments,record):
+def job_mail_scan(comments,record,request_tag=MAIL_REQUEST,result_tag=MAIL_RESULT,expected=None):
     if type(comments) is not list or len(comments)>=100:
         raise ValueError('MAIL_LIMIT')
     requests=[]
     results=[]
-    expected=job_mail_body(record)
+    if expected is None:
+        expected=job_mail_body(record)
     for comment in comments:
         if type(comment) is not dict or type(comment.get('body')) is not str:
             raise ValueError('MAIL_FORMAT')
         body=comment['body']
-        if not body.startswith((MAIL_REQUEST,MAIL_RESULT)):
+        if not body.startswith((request_tag,result_tag)):
             continue
         if (comment.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
                 type(comment.get('id')) is not int or comment['id']<=0 or len(body)>8192):
             raise ValueError('MAIL_AUTHOR_OR_FORMAT')
-        if body.startswith(MAIL_REQUEST):
+        if body.startswith(request_tag):
             if body!=expected:
                 raise ValueError('MAIL_REQUEST_MISMATCH')
             requests.append(comment['id'])
         else:
-            raw=body[len(MAIL_RESULT):]
+            raw=body[len(result_tag):]
             handoff_result_validate(raw,record)
             results.append((comment['id'],raw))
     if len(requests)>1 or len(results)>1:
@@ -3641,6 +3642,99 @@ def job_auto_receive(parent,api,cancel,notify=lambda *_:None,approved=False,wait
         if attempt+1<max_polls and cancel.wait(wait_seconds):
             return ('STOPPED','自動受信を停止しました。')
     return ('TIMEOUT','自動受信：確認上限に到達。回答未着のため停止。再開は手動。')
+
+
+# One follow-up attempt, separate immutable files and mailbox tags.
+FOLLOWUP_JOB_FILE='fresh_agent_followup_request.local.json'
+FOLLOWUP_RESULT_FILE='fresh_agent_followup_result.local.json'
+FOLLOWUP_REQUEST='CTL_MAIL_FOLLOWUP_REQUEST_V1\n'
+FOLLOWUP_RESULT='CTL_MAIL_FOLLOWUP_RESULT_V1\n'
+
+def followup_record(first,saved):
+    if saved['state']!='BLOCKED' or job_next_action(saved) not in ('FRESH_SESSION_REQUIRED','RESOLVE_UNVERIFIED_CHECKS'):
+        raise ValueError('FOLLOWUP_NOT_REQUIRED')
+    return {**first,'attempt':2,'previous_request_id':handoff_request_id(first),
+            'previous_result_sha256':handoff_request_id(saved)}
+
+
+def followup_context(parent,snapshot):
+    first=resume_read(parent/HANDOFF_JOB_FILE)
+    if first!=handoff_job_record(snapshot) or not handoff_job_allowed(job_decision(snapshot,'manual','CTL-001')):
+        raise ValueError('FOLLOWUP_STALE')
+    saved=handoff_result_saved(parent,first)
+    if saved is None:
+        raise ValueError('FOLLOWUP_NO_PRIOR_RESULT')
+    expected=followup_record(first,saved)
+    path=parent/FOLLOWUP_JOB_FILE
+    if path.exists():
+        if resume_read(path)!=expected:
+            raise ValueError('FOLLOWUP_REQUEST_MISMATCH')
+        result=handoff_result_saved(parent,expected,FOLLOWUP_RESULT_FILE)
+        return expected,True,result
+    if (parent/FOLLOWUP_RESULT_FILE).exists():
+        raise ValueError('FOLLOWUP_ORPHAN')
+    return expected,False,None
+
+
+def followup_body(record):
+    return (FOLLOWUP_REQUEST+'CTL-001 独立AI再検証依頼（第2回・別セッション必須）\n'
+            '対象：mibesamiti-png/Chappy-Trading-Lab / queue revision 2\n'
+            '契約：'+HANDOFF_JOB_CONTRACT+'\n'
+            '前回の報告は未解決。新規AIセッションで最新main、PR #47 HANDOFF、PR #48の環境修復記録を確認してください。\n'
+            '既存の私有成果、チェックポイント、元ZIP同一性の既存証拠、共通DB同一性、通常権限の依存関係、完了済み課題の認識を確認してください。前回の自己申告を独立確認済みと扱わないこと。\n'
+            '既存研究・人工ジョブは再実行せず、アクセス不能なら停止。新規研究・市場本体読取・2026年評価・定期実行・実行権取得は禁止。\n'
+            'PR #47のコメントに CTL_MAIL_FOLLOWUP_RESULT_V1 の1行と、その直後に以下のJSONのみ投稿してください。各値はPASS / FAIL / UNVERIFIED。キーとrequest_idは変更しないこと。\n'
+            '公開コメントに私有パス・認証情報・研究数値・生データを含めないこと。\n'
+            +json.dumps(handoff_result_template(record),ensure_ascii=False,indent=2))
+
+
+def followup_write_once(path,expected):
+    try:
+        with path.open('xb') as f:
+            f.write(json.dumps(expected,sort_keys=True).encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        pass
+    if resume_read(path)!=expected:
+        raise ValueError('FOLLOWUP_SAVE_MISMATCH')
+
+
+def followup_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('FOLLOWUP_APPROVAL')
+    parent=local_folder(str(parent))
+    live=job_fetch(api)
+    record,issued,saved=followup_context(parent,live)
+    if saved is not None:
+        return ('SAVED',handoff_result_text(saved)+'\n'+job_next_text(saved))
+    if not issued and action!='send':
+        raise ValueError('FOLLOWUP_NOT_ISSUED')
+    body=followup_body(record)
+    request_id,raw=job_mail_scan(api(MAIL_GET),record,FOLLOWUP_REQUEST,FOLLOWUP_RESULT,body)
+    if not issued and request_id is not None:
+        raise ValueError('FOLLOWUP_REMOTE_ORPHAN')
+    if followup_context(parent,job_fetch(api))!=(record,issued,None):
+        raise ValueError('FOLLOWUP_STATE_CHANGED')
+    if action=='receive':
+        if raw is None:
+            return ('WAITING','第2回回答待ち')
+        result=handoff_result_evaluate(handoff_result_validate(raw,record))
+        followup_write_once(parent/FOLLOWUP_RESULT_FILE,result)
+        if handoff_result_saved(parent,record,FOLLOWUP_RESULT_FILE)!=result:
+            raise ValueError('FOLLOWUP_RESULT_MISMATCH')
+        return ('SAVED',handoff_result_text(result)+'\n'+job_next_text(result))
+    if request_id is not None:
+        return ('SENT','第2回依頼は送信済み / PR #47 / 回答待ち')
+    if not issued:
+        followup_write_once(parent/FOLLOWUP_JOB_FILE,record)
+    response=api(MAIL_POST,'POST',{'body':body})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('FOLLOWUP_POST_UNCERTAIN')
+    seen,_=job_mail_scan(api(MAIL_GET),record,FOLLOWUP_REQUEST,FOLLOWUP_RESULT,body)
+    if seen!=response['id']:
+        raise ValueError('FOLLOWUP_POST_UNCERTAIN')
+    return ('SENT','第2回依頼送信・読取照合成功 / PR #47 / 別AI回答待ち')
 
 
 def install_runner_controls(owner):
@@ -3834,7 +3928,7 @@ class DataDesktop(UpdateDesktop):
         self.folder_dialog=win
         win.title('研究ジョブ管理（計画・選択）')
         win.transient(self.root)
-        win.geometry('730x570')
+        win.geometry('760x620')
         pane=ttk.Frame(win,padding=12)
         pane.pack(fill='both',expand=True)
         ttk.Label(pane,text='実行モード選択（現在は計画のみ。研究実行・常駐は開始しません。）',wraplength=620).pack(anchor='w')
@@ -3887,6 +3981,29 @@ class DataDesktop(UpdateDesktop):
         mail_enabled=(not invalid and request is not None and saved is None and snapshot['remote']=='OBSERVED_IDLE_NOT_ACQUIRED')
         for action,label in (('send','GitHubへ依頼送信'),('receive','GitHubから結果受信'),('auto','自動受信開始')):
             ttk.Button(mailbar,text=label,command=lambda a=action:mail(a),state='normal' if mail_enabled else 'disabled').pack(side='left',padx=4)
+        if not invalid and saved is not None and saved['state']=='BLOCKED':
+            followbar=ttk.Frame(pane)
+            followbar.pack(fill='x',pady=4)
+            try:
+                _,issued,followed=followup_context(parent,snapshot)
+                if followed is not None:
+                    ttk.Label(followbar,text='第2回報告：'+followed['state']+' / 追加自動発行なし').pack(anchor='w')
+                    def copy_followed():
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(handoff_result_text(followed)+'\n'+job_next_text(followed))
+                    ttk.Button(followbar,text='第2回結果をコピー',command=copy_followed).pack(side='left')
+                else:
+                    def follow(action):
+                        detail=('前回結果は保持します。別AI用の第2回依頼を公開PR #47に送信します。' if action=='send' else
+                                '第2回の回答だけを取得・保存します。')
+                        if not messagebox.askyesno('再検証ジョブ',detail+' 研究実行は開始しません。',parent=win):
+                            return
+                        close()
+                        self.exchange_job_mail('followup_'+action)
+                    ttk.Button(followbar,text='第2回依頼を送信'+('（再確認）' if issued else ''),command=lambda:follow('send')).pack(side='left',padx=4)
+                    ttk.Button(followbar,text='第2回結果受信',command=lambda:follow('receive'),state='normal' if issued else 'disabled').pack(side='left',padx=4)
+            except Exception:
+                ttk.Label(followbar,text='再検証ジョブ：保存状態または実行権不整合・停止').pack(anchor='w')
         bar=ttk.Frame(pane)
         bar.pack(side='bottom',fill='x')
         def close():
@@ -4032,7 +4149,10 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                results.put(job_mail_exchange(parent,api,action,approved=True))
+                if action.startswith('followup_'):
+                    results.put(followup_exchange(parent,api,action[len('followup_'):],approved=True))
+                else:
+                    results.put(job_mail_exchange(parent,api,action,approved=True))
             except Exception:
                 results.put(None)
         def poll():
