@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
@@ -154,3 +154,93 @@ class PlanTests(unittest.TestCase):
         other['question']='A changed question'
         with self.assertRaises(ValueError):
             scope['plan_review_saved'](self.parent,scope['plan_evaluate'](other))
+
+    def setup_critique(self):
+        self.exchange('send')
+        self.reply(self.proposal())
+        self.exchange('receive')
+        saved=scope['plan_saved'](self.parent,self.record)
+        rec=scope['critique_record'](self.record,saved)
+        return saved,rec
+
+    def critique_exchange(self,action,approved=True):
+        return scope['critique_exchange'](self.parent,self.api,action,approved)
+
+    def critique_response(self,rec):
+        obj=scope['critique_template'](rec)
+        obj['assessments']=self.assessments('supported')
+        obj['assessments']['novelty']['status']='uncertain'
+        obj['improvement']='Check the unpublished prior work before making a novelty claim.'
+        return obj
+
+    def critique_reply(self,obj,author='OWNER'):
+        self.comments.append(dict(id=len(self.comments)+1,author_association=author,body=scope['CRITIQUE_RESULT']+json.dumps(obj)))
+
+    def test_critique_roundtrip(self):
+        saved,rec=self.setup_critique()
+        self.assertEqual(self.critique_exchange('send')[0],'SENT')
+        self.assertEqual(self.critique_exchange('send')[0],'SENT')
+        self.assertEqual(self.posts,2)
+        self.assertEqual(self.critique_exchange('receive')[0],'WAITING')
+        self.critique_reply(self.critique_response(rec))
+        self.assertEqual(self.critique_exchange('receive')[0],'SAVED')
+        result=scope['critique_saved'](self.parent,rec,saved)
+        self.assertEqual(result['state'],'EVIDENCE_REQUIRED')
+        self.assertEqual(result['dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['holdout'],'LOCKED')
+        self.assertIn('独立性・内容は未検証',scope['critique_display'](result))
+        self.assertIsNone(scope['plan_review_saved'](self.parent,saved))
+
+    def test_critique_no_local_evidence_publication(self):
+        saved,rec=self.setup_critique()
+        assessment=self.assessments()
+        assessment['novelty']['evidence']='PRIVATE_SENTINEL'
+        scope['plan_review_store'](self.parent,saved,assessment)
+        self.critique_exchange('send')
+        self.assertNotIn('PRIVATE_SENTINEL',self.comments[-1]['body'])
+        self.assertNotIn(saved['proposal']['question'],self.comments[-1]['body'])
+
+    def test_critique_invalid_identity_or_improvement(self):
+        saved,rec=self.setup_critique()
+        for key,val in [('request_id','0'*64),('proposal_sha256','0'*64),('improvement',''),('improvement','bad\nline')]:
+            obj=self.critique_response(rec)
+            obj[key]=val
+            with self.assertRaises(ValueError):
+                scope['critique_evaluate'](json.dumps(obj),rec,saved)
+
+    def test_critique_duplicate_and_untrusted_rejected(self):
+        saved,rec=self.setup_critique()
+        self.critique_exchange('send')
+        self.critique_reply(self.critique_response(rec),'NONE')
+        with self.assertRaises(ValueError):
+            self.critique_exchange('receive')
+        self.comments.pop()
+        self.critique_reply(self.critique_response(rec))
+        self.critique_reply(self.critique_response(rec))
+        with self.assertRaises(ValueError):
+            self.critique_exchange('receive')
+
+    def test_critique_remote_proposal_changed(self):
+        saved,rec=self.setup_critique()
+        other=self.proposal()
+        other['question']='Changed public proposal'
+        self.comments[-1]['body']=scope['PLAN_RESULT']+json.dumps(other)
+        with self.assertRaises(ValueError):
+            self.critique_exchange('send')
+        self.assertEqual(self.posts,1)
+
+    def test_critique_no_approval_or_request(self):
+        saved,rec=self.setup_critique()
+        with self.assertRaises(ValueError):
+            self.critique_exchange('send',False)
+        with self.assertRaises(ValueError):
+            self.critique_exchange('receive')
+        self.assertEqual(self.posts,1)
+
+    def test_critique_no_proposal(self):
+        self.exchange('send')
+        self.reply(scope['plan_template'](self.record))
+        self.exchange('receive')
+        with self.assertRaises(ValueError):
+            self.critique_exchange('send')
+        self.assertEqual(self.posts,1)
