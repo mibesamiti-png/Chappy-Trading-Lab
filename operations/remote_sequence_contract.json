@@ -1,0 +1,67 @@
+{
+  "schema": 2,
+  "repository": "mibesamiti-png/Chappy-Trading-Lab",
+  "pull_request": 47,
+  "scope": "SYNTHETIC_ONLY",
+  "ready_marker": "CTL_REMOTE_SEQUENCE_READY_V2",
+  "command_marker": "CTL_REMOTE_SEQUENCE_COMMAND_V2",
+  "result_marker": "CTL_REMOTE_SEQUENCE_RESULT_V2",
+  "account_id": 290672948,
+  "author_association": "OWNER",
+  "max_commands_per_session": 4,
+  "max_sessions_per_protocol": 3,
+  "command_order": "one outstanding command; wait for exact matching result; new ready resets sequence and previous_result_sha256",
+  "digest": {
+    "algorithm": "SHA256",
+    "encoding": "UTF-8",
+    "sort_keys": true,
+    "ensure_ascii": true,
+    "separators": [
+      ",",
+      ":"
+    ]
+  },
+  "command_example": {
+    "schema": 2,
+    "session_id": "<from current ready>",
+    "queue_sha256": "<from current ready>",
+    "sequence": 1,
+    "previous_result_sha256": null,
+    "operation": "adjacent-pair-missingness-v1",
+    "parameters": {
+      "missing_a": [
+        2,
+        3
+      ],
+      "missing_b": [
+        2,
+        5
+      ]
+    }
+  },
+  "operations": {
+    "adjacent-pair-missingness-v1": {
+      "missing_a": "two sorted distinct internal integers 1..6, adjacent",
+      "missing_b": "two sorted distinct internal integers 1..6, nonadjacent"
+    },
+    "session-boundary-v1": {},
+    "horizon-completeness-v1": {
+      "horizon": [
+        1,
+        5,
+        15,
+        30
+      ],
+      "missing": "integer 0..29"
+    }
+  },
+  "prohibited": [
+    "arbitrary code",
+    "file paths",
+    "URLs",
+    "market data",
+    "2026 holdout",
+    "scientific research dispatch"
+  ],
+  "actual_hub_acceptance": "UNVERIFIED"
+}

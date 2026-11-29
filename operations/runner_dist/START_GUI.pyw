@@ -5206,6 +5206,144 @@ def seq_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_secon
     return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔人工実行 %d/%d / 待受停止・保存済み結果は維持'%(count,SEQ_LIMIT))
 
 
+
+# Bounded reusable batches; the wire protocol and existing V2 receipts are unchanged.
+SEQ_SERVICE_BATCHES=3
+SEQ_CLOSED='remote_sequence_v2_closed.local.json'
+
+
+def seq_batch_path(parent,batch):
+    if type(batch) is not int or not 1<=batch<=SEQ_SERVICE_BATCHES:
+        raise ValueError('SEQ_BATCH_NUMBER')
+    return parent if batch==1 else parent/('remote_sequence_batch_%02d'%batch)
+
+
+def seq_message_fingerprint(c):
+    if (type(c) is not dict or type(c.get('id')) is not int or c['id']<=0 or
+            type(c.get('body')) is not str or not c['body'].startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT)) or
+            c.get('author_association')!='OWNER' or type(c.get('user')) is not dict or
+            c['user'].get('id')!=REMOTE_OWNER_ID or len(c['body'])>8192):
+        raise ValueError('SEQ_BATCH_MESSAGE')
+    return {'id':c['id'],'body_sha256':hashlib.sha256(c['body'].encode('utf-8')).hexdigest()}
+
+
+def seq_batch_partition(comments,history):
+    # Every archived message must still be present, exact and trusted.
+    # All other messages remain visible to the existing strict V2 parser.
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('SEQ_MAIL_LIMIT')
+    seen=set(); prior=[]; current=[]
+    for c in comments:
+        if type(c) is not dict or type(c.get('id')) is not int or c['id']<=0 or c['id'] in seen or type(c.get('body')) is not str:
+            raise ValueError('SEQ_BATCH_MAIL')
+        seen.add(c['id'])
+        if c['id'] in history:
+            if seq_message_fingerprint(c)!=history[c['id']]:
+                raise ValueError('SEQ_BATCH_HISTORY_CHANGED')
+            prior.append(c)
+        else:
+            current.append(c)
+    if set(history)-seen:
+        raise ValueError('SEQ_BATCH_HISTORY_MISSING')
+    return prior,current
+
+
+def seq_batch_closed(path,comments):
+    rec=resume_read(path/SEQ_FILE)
+    ready,commands,replies=seq_scan(comments,rec)
+    if ready is None or len(commands)!=SEQ_LIMIT or len(replies)!=SEQ_LIMIT:
+        raise ValueError('SEQ_BATCH_INCOMPLETE')
+    messages=[seq_message_fingerprint(c) for c in comments if c['body'].startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT))]
+    if len(messages)!=1+2*SEQ_LIMIT:
+        raise ValueError('SEQ_BATCH_COUNT')
+    # Reuse local claims/results; do not run any computation again.
+    for idx,(comment_id,cmd) in enumerate(commands,1):
+        prefix='remote_sequence_v2_%d_'%idx
+        claim={'schema':2,'comment_id':comment_id,'command_sha256':pilot_digest(cmd)}
+        if resume_read(path/(prefix+'claim.local.json'))!=claim or resume_read(path/(prefix+'result.local.json'))!=replies[idx-1][1]:
+            raise ValueError('SEQ_BATCH_RECEIPT')
+    return {'schema':1,'session_id':rec['session_id'],'messages':messages}
+
+
+def seq_service_tick(parent,api,cancel,approved=False):
+    if approved is not True:
+        raise ValueError('SEQ_APPROVAL')
+    if cancel.is_set():
+        return ('STOPPED',0,'遠隔実行：停止')
+    parent=local_folder(str(parent))
+    history={}
+    raw=api(MAIL_GET)
+    _,remaining=seq_batch_partition(raw,history)
+    for batch in range(1,SEQ_SERVICE_BATCHES+1):
+        path=seq_batch_path(parent,batch)
+        if path.exists():
+            local_folder(str(path))
+        closed=path/SEQ_CLOSED
+        if closed.exists():
+            saved=resume_read(closed)
+            if (set(saved)!={'schema','session_id','messages'} or type(saved['schema']) is not int or saved['schema']!=1 or
+                    type(saved['messages']) is not list or len(saved['messages'])!=1+2*SEQ_LIMIT):
+                raise ValueError('SEQ_BATCH_CLOSE_SCHEMA')
+            fingerprints={}
+            for f in saved['messages']:
+                if (type(f) is not dict or set(f)!={'id','body_sha256'} or type(f['id']) is not int or f['id']<=0 or
+                        type(f['body_sha256']) is not str or not re.fullmatch('[0-9a-f]{64}',f['body_sha256']) or
+                        f['id'] in fingerprints or f['id'] in history):
+                    raise ValueError('SEQ_BATCH_CLOSE_SCHEMA')
+                fingerprints[f['id']]=f
+            old,remaining=seq_batch_partition(remaining,fingerprints)
+            if seq_batch_closed(path,old)!=saved:
+                raise ValueError('SEQ_BATCH_CLOSE_MISMATCH')
+            history.update(fingerprints)
+            continue
+        if any(seq_batch_path(parent,i).exists() for i in range(batch+1,SEQ_SERVICE_BATCHES+1)):
+            raise ValueError('SEQ_BATCH_LOCAL_GAP')
+        if cancel.is_set():
+            return ('STOPPED',(batch-1)*SEQ_LIMIT,'遠隔実行：停止')
+        if not path.exists():
+            path.mkdir()
+            local_folder(str(path))
+        # Do not start another batch if its nine comments cannot fit in
+        # the existing fixed PR mailbox. No pagination/issue creation yet.
+        if not (path/SEQ_FILE).exists() and len(raw)+1+2*SEQ_LIMIT>=100:
+            raise ValueError('SEQ_BATCH_MAIL_CAPACITY')
+        def scoped(endpoint,method='GET',body=None):
+            result=api(endpoint,method,body)
+            if endpoint==MAIL_GET and method=='GET':
+                return seq_batch_partition(result,history)[1]
+            return result
+        state,n,report=seq_tick(path,scoped,cancel,approved=True)
+        total=(batch-1)*SEQ_LIMIT+n
+        if state!='SAVED':
+            return state,total,report
+        # Seal only a fully observed completed batch; retain all files.
+        now=scoped(MAIL_GET)
+        record=seq_batch_closed(path,now)
+        followup_write_once(closed,record)
+        if resume_read(closed)!=record:
+            raise ValueError('SEQ_BATCH_CLOSE_MISMATCH')
+        return ('SAVED' if batch==SEQ_SERVICE_BATCHES else 'WAITING',total,
+                '遠隔人工実行 %d/%d / バッチ保存完了'%(total,SEQ_LIMIT*SEQ_SERVICE_BATCHES))
+    return ('SAVED',SEQ_LIMIT*SEQ_SERVICE_BATCHES,'遠隔人工実行：全バッチ完了 / 再計算なし')
+
+
+def seq_service_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_seconds=10,max_polls=180):
+    if approved is not True or type(wait_seconds) is not int or not 1<=wait_seconds<=10 or type(max_polls) is not int or not 1<=max_polls<=180:
+        raise ValueError('SEQ_SERVICE_LIMIT')
+    deadline=time.monotonic()+1800
+    count=0
+    for attempt in range(max_polls):
+        if cancel.is_set() or time.monotonic()>=deadline:
+            break
+        state,count,report=seq_service_tick(parent,api,cancel,approved=True)
+        notify(count,SEQ_LIMIT*SEQ_SERVICE_BATCHES)
+        if state!='WAITING':
+            return state,report
+        if attempt+1<max_polls and cancel.wait(wait_seconds):
+            break
+    return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔人工実行 %d/%d / 待受停止・保存済み結果は維持'%(count,SEQ_LIMIT*SEQ_SERVICE_BATCHES))
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -5874,7 +6012,7 @@ class DataDesktop(UpdateDesktop):
         token=self.get_token()
         if not token:
             return
-        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大10分・人工計算4件まで自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
+        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大30分・4件×3バッチの人工計算を自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
             return
         self.parquet_busy=True
         self.busy=True
@@ -5900,7 +6038,7 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                answer=seq_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
+                answer=seq_service_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
                 results.put(('done',answer))
             except Exception:
                 results.put(('done',('ERROR','遠隔実行停止：指示・権限・保存状態・PR #47を確認。自動再送なし。')))
