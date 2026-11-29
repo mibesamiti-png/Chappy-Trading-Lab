@@ -286,7 +286,7 @@ class PreflightTests(unittest.TestCase):
 
     def mark_fixture_retired(self, guard, owner):
         # Artificial fixture only. No actual retirement writer is implemented.
-        with sqlite3.connect(guard) as c:
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
             c.execute("UPDATE guard SET owner=?,status='active',deadline=? WHERE id=1",
                       (owner, p.RETIREMENT_DEADLINE))
 
@@ -322,7 +322,7 @@ class PreflightTests(unittest.TestCase):
     def test_retired_guard_changed_history_refused(self):
         dest, guard, owner = self.retirement_fixture()
         self.mark_fixture_retired(guard, owner)
-        with sqlite3.connect(guard) as c:
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
             c.execute("UPDATE guard SET checkpoint='{}'")
         with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
             p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
@@ -330,7 +330,7 @@ class PreflightTests(unittest.TestCase):
     def test_retired_guard_same_count_changed_revision_refused(self):
         dest, guard, owner = self.retirement_fixture()
         self.mark_fixture_retired(guard, owner)
-        with sqlite3.connect(guard) as c:
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
             c.execute("UPDATE completed SET revision='other' WHERE task='CTL-002'")
         with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
             p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
