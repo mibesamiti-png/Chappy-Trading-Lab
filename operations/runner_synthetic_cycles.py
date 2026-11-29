@@ -59,7 +59,18 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
             return (not os.path.lexists(root/REVOKED) and type(moment) is int and
                     session['issued']<=moment<session['expires'] and
                     _read(root/SESSION)==session and authorized(session) is True)
-        if not live():return dict(state='STOPPED',completed_cycles=0)
+        if not live():
+            # Expiry stops execution; it must not erase recorded progress.
+            terminal=root/'synthetic_cycle_terminal.local.json'
+            completed=None
+            if os.path.lexists(terminal):
+                saved=_read(terminal)
+                completed=saved.get('completed_cycles')
+                if (type(completed) is not int or not 0<=completed<=2 or
+                        saved.get('scope')!=session.get('scope')):
+                    raise ValueError('CYCLE_TERMINAL_CHANGED')
+            return dict(state='STOPPED',reason='AUTHORITY_INACTIVE',completed_cycles=completed,
+                        saved_results='PRESERVED')
         if (session.get('scope')!='LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY' or
                 session.get('max_cycles')!=2 or session.get('max_revisions')!=1 or
                 session.get('research_access')!='LOCKED' or session.get('holdout')!='LOCKED'):
