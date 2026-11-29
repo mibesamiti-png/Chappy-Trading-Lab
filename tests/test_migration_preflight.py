@@ -189,6 +189,77 @@ class PreflightTests(unittest.TestCase):
             p.compare_origin_files(self.path, **paths)
         self.assertFalse(paths["guard_path"].exists())
 
+    def test_stage_requires_separate_approval(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGING_APPROVAL_REQUIRED"):
+            p.stage_metadata(self.path, dest, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_preserves_exact_source_bytes_but_has_no_authority(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        before = {path:path.read_bytes() for path in paths.values()}
+        result = p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertEqual(result["status"], "INERT_METADATA_STAGED")
+        self.assertEqual(result["stage_readback"], "MATCH")
+        self.assertEqual(result["authority"], "NONE")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        with zipfile.ZipFile(dest) as archive:
+            for name, key in ((p.REGISTRY,"registry_path"), (p.CATALOG,"catalog_path"),
+                              (p.GUARD,"guard_path")):
+                self.assertEqual(archive.read(name), before[paths[key]])
+            self.assertEqual(json.loads(archive.read(p.STAGE_MARKER)), p.STAGE_STATE)
+        self.assertEqual({path:path.read_bytes() for path in paths.values()}, before)
+        self.assertEqual(p.compare_backups(self.path, dest)["status"], "SNAPSHOT_METADATA_MATCH")
+        self.assertFalse(dest.read_bytes().startswith(b"SQLite format 3"))
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+
+    def test_stage_refuses_divergent_metadata(self):
+        self.make()
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_DIVERGENCE"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_never_overwrites(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        dest.write_bytes(b"prior interrupted or existing stage")
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_ALREADY_EXISTS"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertEqual(dest.read_bytes(), b"prior interrupted or existing stage")
+
+    def test_stage_refuses_live_sqlite_destination(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "live.sqlite"
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_STAGE_DESTINATION"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_readback_failure_never_reports_success(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        original = p._read_origin_file
+        def fail(path, limit):
+            if path == dest:
+                raise OSError("fixture readback failure")
+            return original(path, limit)
+        with patch.object(p, "_read_origin_file", side_effect=fail):
+            with self.assertRaisesRegex(p.PreflightBlocked, "STAGING_UNAVAILABLE_OR_INCOMPLETE"):
+                p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertTrue(dest.exists())  # Inert stage retained for explicit reconciliation.
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_ALREADY_EXISTS"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
         with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
