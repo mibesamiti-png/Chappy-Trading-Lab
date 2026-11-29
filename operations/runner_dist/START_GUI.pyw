@@ -5635,6 +5635,112 @@ def auto_remote_disable(parent):
     auto_remote_save(parent,{'schema':1,'disabled':True})
 
 
+CTL001_STATUS_PERMISSION='ctl001_status_permission.local.json'
+CTL001_STATUS_MARKER='CTL001_STARTUP_STATUS_V1\n'
+
+
+def ctl001_status_allow(parent,grant,approved=False):
+    if approved is not True:
+        raise ValueError('CTL001_STATUS_APPROVAL')
+    parent=local_folder(str(parent))
+    if auto_remote_read(parent,int(time.time()))!=grant:
+        raise ValueError('CTL001_STATUS_GRANT')
+    obj={'schema':1,'scope':'PUBLIC_FIXED_STARTUP_STATUS_ONCE',
+         'grant_id':grant['grant_id']}
+    atomic(parent/CTL001_STATUS_PERMISSION,json.dumps(obj,sort_keys=True).encode())
+    if resume_read(parent/CTL001_STATUS_PERMISSION)!=obj:
+        raise ValueError('CTL001_STATUS_SAVE')
+
+
+def ctl001_status_body(local,deps,grant,version):
+    if (local.get('schema')!=1 or local.get('scope')!='LOCAL_SELECTED_DB_ONLY' or
+            local.get('ctl001')!='BLOCKED' or deps.get('schema')!=1 or
+            deps.get('scope')!='RUNNER_BASE_ISOLATED_INTERPRETER_ONLY' or
+            deps.get('work_environment')!='UNVERIFIED' or
+            any(x.get('research_access')!='LOCKED' or x.get('holdout')!='LOCKED' or
+                type(x.get('market_member_reads')) is not int or x['market_member_reads']!=0 for x in (local,deps))):
+        raise ValueError('CTL001_STATUS_SCOPE')
+    keys=('pilot_receipts','selected_db','completed_task_ids')
+    checks={k:local[k] for k in keys}
+    if any(type(v) is not str or v not in ('PASS','FAIL','UNVERIFIED') for v in checks.values()):
+        raise ValueError('CTL001_STATUS_LOCAL')
+    dep=deps['checks']
+    if (type(dep) is not dict or set(dep)!=set(CTL001_DEP_KEYS) or
+            any(type(v) is not str or v not in CTL001_DEP_CODES for v in dep.values())):
+        raise ValueError('CTL001_STATUS_DEPS')
+    if type(version) is not str or not re.fullmatch(r'[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}',version):
+        raise ValueError('CTL001_STATUS_VERSION')
+    obj={'schema':1,'scope':'PUBLIC_FIXED_STARTUP_STATUS_ONCE',
+         'report_id':hashlib.sha256(grant['grant_id'].encode('ascii')).hexdigest(),
+         'version':version,'local_checks':checks,'dependency_checks':dep,
+         'ctl001':'BLOCKED','original_work':'UNVERIFIED','research_access':'LOCKED',
+         'holdout':'LOCKED','market_member_reads':0}
+    return CTL001_STATUS_MARKER+json.dumps(obj,sort_keys=True,ensure_ascii=True)
+
+
+def ctl001_status_publish(parent,api,cancel,grant,version,now=lambda:int(time.time())):
+    parent=local_folder(str(parent))
+    def valid():
+        if cancel.is_set() or auto_remote_read(parent,now())!=grant:
+            return False
+        try:
+            return resume_read(parent/CTL001_STATUS_PERMISSION)=={
+                'schema':1,'scope':'PUBLIC_FIXED_STARTUP_STATUS_ONCE','grant_id':grant['grant_id']}
+        except FileNotFoundError:
+            return False
+    if grant is None or not valid():
+        return 'NOT_AUTHORIZED'
+    body=ctl001_status_body(resume_read(parent/CTL001_STARTUP_FILE),
+                             resume_read(parent/CTL001_DEP_FILE),grant,version)
+    obj=json.loads(body[len(CTL001_STATUS_MARKER):])
+    def observe():
+        comments=api(MAIL_GET)
+        if type(comments) is not list or len(comments)>=100:
+            raise ValueError('CTL001_STATUS_MAIL_LIMIT')
+        found=[]
+        for c in comments:
+            raw=c.get('body') if type(c) is dict else None
+            if type(raw) is not str:
+                raise ValueError('CTL001_STATUS_MAIL_FORMAT')
+            if not raw.startswith(CTL001_STATUS_MARKER):
+                continue
+            other=json.loads(raw[len(CTL001_STATUS_MARKER):])
+            if type(other) is not dict:
+                raise ValueError('CTL001_STATUS_MAIL_FORMAT')
+            if other.get('report_id')==obj['report_id']:
+                if (raw!=body or c.get('author_association')!='OWNER' or
+                        type(c.get('user')) is not dict or c['user'].get('id')!=REMOTE_OWNER_ID or
+                        type(c.get('id')) is not int or c['id']<=0):
+                    raise ValueError('CTL001_STATUS_MISMATCH')
+                found.append(c['id'])
+        if len(found)>1:
+            raise ValueError('CTL001_STATUS_DUPLICATE')
+        return found[0] if found else None
+    marker=parent/('ctl001_status_'+grant['grant_id']+'.local.json')
+    intent={'schema':1,'body_sha256':hashlib.sha256(body.encode()).hexdigest()}
+    if marker.exists():
+        if resume_read(marker)!=intent:
+            # Later startups may have different local statuses; never send again.
+            return 'ALREADY_ATTEMPTED'
+        return 'POSTED' if observe() is not None else 'POST_UNCERTAIN'
+    if observe() is not None:
+        raise ValueError('CTL001_STATUS_ORPHAN')
+    if not valid():
+        return 'NOT_AUTHORIZED'
+    try:
+        followup_write_once(marker,intent)
+    except FileExistsError:
+        return 'ALREADY_ATTEMPTED'
+    if resume_read(marker)!=intent or not valid():
+        return 'POST_UNCERTAIN'
+    try:
+        response=api(MAIL_POST,'POST',{'body':body})
+        seen=observe()
+    except Exception:
+        return 'POST_UNCERTAIN'
+    return 'POSTED' if type(response) is dict and type(response.get('id')) is int and response['id']==seen else 'POST_UNCERTAIN'
+
+
 def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
     parent=local_folder(str(parent))
     class Gate:
@@ -5713,6 +5819,8 @@ class DataDesktop(UpdateDesktop):
         super().__init__(*args, **kwargs)
         self.diag_results=queue.Queue()
         self.ctl001_snapshot_done=False
+        self.ctl001_status_ready=False
+        self.ctl001_status_attempted=False
         install_runner_controls(self)
         self.remote_auto_blocked=False
         self.remote_auto_cancel=None
@@ -5745,8 +5853,15 @@ class DataDesktop(UpdateDesktop):
             return
         if not messagebox.askyesno('自動待受の許可','起動・更新後も24時間以内、全履歴合計12件までの人工計算をPR #47から自動受信・返信します。市場・封印データは対象外。停止で取消できます。許可しますか？',parent=self.root):
             return
+        status_approved=messagebox.askyesno('起動検査の公開許可','公開GitHub PR #47へ起動検査の固定状態（PASS/FAIL等・版番号）をこの許可枠で1回だけ自動返信しますか？ パス・研究数値・資格情報は送りません。いいえでも人工計算は利用できます。',parent=self.root)
         try:
-            auto_remote_enable(parent,int(time.time()),approved=True)
+            grant=auto_remote_enable(parent,int(time.time()),approved=True)
+            self.ctl001_status_attempted=False
+            if status_approved:
+                try:
+                    ctl001_status_allow(parent,grant,approved=True)
+                except Exception:
+                    self.log('起動検査公開許可の保存失敗：公開しません。')
             self.remote_auto_blocked=False
             self.auto_remote_btn.configure(text='自動待受 ON')
             self.log('自動待受：許可保存。次回起動・更新でも期限内なら自動再開。')
@@ -5788,15 +5903,26 @@ class DataDesktop(UpdateDesktop):
         cancel=self.cancel
         self.remote_auto_cancel=cancel
         results=queue.Queue()
+        send_status=self.ctl001_status_ready and not self.ctl001_status_attempted
+        if send_status:
+            self.ctl001_status_attempted=True
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                results.put(auto_remote_tick(parent,api,cancel,grant))
+                if send_status:
+                    try:
+                        status=ctl001_status_publish(parent,api,cancel,grant,VERSION)
+                    except Exception:
+                        status='ERROR'
+                else:
+                    status=None
+                state,count,report=auto_remote_tick(parent,api,cancel,grant)
+                results.put((state,count,report,status))
             except Exception:
-                results.put(('ERROR',0,'自動待受：異常停止。再送・再実行なし。'))
+                results.put(('ERROR',0,'自動待受：異常停止。再送・再実行なし。',None))
         def poll():
             try:
-                state,count,report=results.get_nowait()
+                state,count,report,status=results.get_nowait()
             except queue.Empty:
                 self.root.after(150,poll)
                 return
@@ -5807,6 +5933,8 @@ class DataDesktop(UpdateDesktop):
             self.job_manager_btn.configure(state='normal')
             if self.closing:
                 return
+            if status not in (None,'NOT_AUTHORIZED'):
+                self.log('起動検査の公開返信：'+status)
             if state=='WAITING':
                 self.auto_remote_btn.configure(text='自動待受 %d/12'%count)
             else:
@@ -6623,17 +6751,18 @@ class DataDesktop(UpdateDesktop):
             try:
                 local=ctl001_startup_text(ctl001_startup_save(parent))
                 deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
-                results.put(local+'\n'+deps)
+                results.put((True,local+'\n'+deps))
             except Exception:
-                results.put('CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中')
+                results.put((False,'CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中'))
         def poll():
             try:
-                report=results.get_nowait()
+                ready,report=results.get_nowait()
             except queue.Empty:
                 self.root.after(150,poll)
                 return
             self.busy=False
             self.parquet_busy=False
+            self.ctl001_status_ready=ready
             self.buttons()
             if not self.closing:
                 self.log(report)
