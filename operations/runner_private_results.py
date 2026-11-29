@@ -5,6 +5,7 @@ access and scientific execution still require their own permissions.
 """
 import hashlib
 import json
+import os
 import re
 
 from runner_job_controller import _directory, _read, _once
@@ -27,6 +28,19 @@ def _id(value,pattern):
     return value
 
 
+def _binding(run_id,job_id,input_sha256,digest):
+    return dict(schema=1,scope='PRIVATE_LOCAL_ONLY',run_id=run_id,job_id=job_id,
+                input_sha256=input_sha256,result_sha256=digest,
+                external_ai_access='NOT_AUTHORIZED')
+
+
+def _check_object(path,digest):
+    value=_read(path)
+    if type(value) is not dict or _digest(value)!=digest:
+        raise ValueError('PRIVATE_RESULT_HASH')
+    return value
+
+
 def save_result(root,run_id,job_id,input_sha256,result):
     """Bind one existing input/plan digest to its private JSON result.
 
@@ -44,20 +58,26 @@ def save_result(root,run_id,job_id,input_sha256,result):
     bindings=_folder(folder,'bindings')
     object_path=objects/(digest+'.local.json')
     binding_path=bindings/(run_id+'_'+job_id+'.local.json')
-    binding=dict(schema=1,scope='PRIVATE_LOCAL_ONLY',run_id=run_id,job_id=job_id,
-                 input_sha256=input_sha256,result_sha256=digest,
-                 external_ai_access='NOT_AUTHORIZED')
-    # Check an existing binding before creating any unrelated object.
-    if binding_path.exists() and _read(binding_path)!=binding:
+    binding=_binding(run_id,job_id,input_sha256,digest)
+    # Once bound, a missing or changed object is a review condition, not a
+    # reason to recreate a supposedly completed result.
+    if os.path.lexists(binding_path):
+        if _digest(_read(binding_path))!=_digest(binding):
+            raise ValueError('PRIVATE_RESULT_REBIND')
+        _check_object(object_path,digest)
+        return binding
+    try:
+        _once(object_path,result)
+    except FileExistsError:
+        pass
+    _check_object(object_path,digest)
+    try:
+        _once(binding_path,binding)
+    except FileExistsError:
+        pass
+    if _digest(_read(binding_path))!=_digest(binding):
         raise ValueError('PRIVATE_RESULT_REBIND')
-    for path,value in ((object_path,result),(binding_path,binding)):
-        try:
-            _once(path,value)
-        except FileExistsError:
-            if _read(path)!=value:
-                raise ValueError('PRIVATE_RESULT_CHANGED')
-        if _read(path)!=value:
-            raise ValueError('PRIVATE_RESULT_SAVE')
+    _check_object(object_path,digest)
     return binding
 
 
@@ -69,16 +89,12 @@ def read_result(root,run_id,job_id,input_sha256):
     folder=_directory(root)/'private_runner_results.local'
     bindings=_directory(folder/'bindings')
     binding=_read(bindings/(run_id+'_'+job_id+'.local.json'))
-    if (type(binding) is not dict or binding.get('run_id')!=run_id or
-            binding.get('job_id')!=job_id or binding.get('input_sha256')!=input_sha256 or
-            binding.get('scope')!='PRIVATE_LOCAL_ONLY' or
-            binding.get('external_ai_access')!='NOT_AUTHORIZED'):
+    if type(binding) is not dict:
         raise ValueError('PRIVATE_RESULT_BINDING')
     digest=_id(binding.get('result_sha256'),r'[0-9a-f]{64}')
-    result=_read(_directory(folder/'objects')/(digest+'.local.json'))
-    if _digest(result)!=digest:
-        raise ValueError('PRIVATE_RESULT_HASH')
-    return result
+    if _digest(binding)!=_digest(_binding(run_id,job_id,input_sha256,digest)):
+        raise ValueError('PRIVATE_RESULT_BINDING')
+    return _check_object(_directory(folder/'objects')/(digest+'.local.json'),digest)
 
 
 def save_continuation_results(root,grant,runtime):
