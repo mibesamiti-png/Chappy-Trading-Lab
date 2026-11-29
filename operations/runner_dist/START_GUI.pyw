@@ -5552,6 +5552,7 @@ class DataDesktop(UpdateDesktop):
         self.diag_results=queue.Queue()
         install_runner_controls(self)
         self.remote_auto_blocked=False
+        self.remote_auto_cancel=None
         self.root.after(800,self.auto_diagnostics)
         self.root.after(2000,self.auto_remote_poll)
 
@@ -5565,7 +5566,8 @@ class DataDesktop(UpdateDesktop):
             active=True
         if active:
             self.remote_auto_blocked=True
-            self.cancel.set()
+            if self.remote_auto_cancel is not None:
+                self.remote_auto_cancel.set()
             try:
                 auto_remote_disable(parent)
                 self.auto_remote_btn.configure(text='自動待受 OFF')
@@ -5621,6 +5623,7 @@ class DataDesktop(UpdateDesktop):
         self.job_manager_btn.configure(state='disabled')
         self.cancel=threading.Event()
         cancel=self.cancel
+        self.remote_auto_cancel=cancel
         results=queue.Queue()
         def run():
             try:
@@ -5634,6 +5637,7 @@ class DataDesktop(UpdateDesktop):
             except queue.Empty:
                 self.root.after(150,poll)
                 return
+            self.remote_auto_cancel=None
             self.parquet_busy=False
             self.busy=False
             self.buttons()
