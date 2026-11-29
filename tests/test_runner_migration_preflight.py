@@ -417,6 +417,47 @@ class PreflightTests(unittest.TestCase):
             p.stage_backup_pair(self.path,outputs,dest,approved=True,
                                 approved_artifacts=list(data))
 
+    def test_reopen_bundle_requires_original_and_explicit_scope(self):
+        outputs, data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path, outputs, dest, approved=True,
+                            approved_artifacts=list(data))
+        before = dest.read_bytes()
+        with self.assertRaisesRegex(p.PreflightBlocked, "FULL_ARTIFACT_SCOPE_REQUIRED"):
+            p.inspect_staged_bundle(self.path, dest)
+        args = ["--work", str(self.path), "--reopen", str(dest), "--verify-registered"]
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args), 0)
+        report = json.loads(result.getvalue())
+        self.assertEqual(report["status"], "INERT_BACKUP_BUNDLE_REOPENED")
+        self.assertEqual(report["hash_matches"], 2)
+        self.assertEqual(report["authority"], "NONE")
+        self.assertEqual(report["freshness"], "UNVERIFIED")
+        self.assertEqual(report["execution"], "LOCKED")
+        self.assertEqual(dest.read_bytes(), before)
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_CONTENT_CHANGED"):
+            p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
+
+    def test_reopen_bundle_refuses_tampered_output_or_extra_member(self):
+        outputs, data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path, outputs, dest, approved=True,
+                            approved_artifacts=list(data))
+        with zipfile.ZipFile(dest) as z:
+            entries = {name:z.read(name) for name in z.namelist()}
+        for changed, reason in (
+                ({**entries, p.OUTPUT_ROOT+"fixture.json":b"x"*len(data["fixture.json"])},
+                 "OUTPUT_DIGEST_MISMATCH"),
+                ({**entries, "extra.txt":b"fixture"}, "STAGE_CONTENT_CHANGED")):
+            with zipfile.ZipFile(dest, "w") as z:
+                for name, raw in changed.items():
+                    z.writestr(name, raw)
+            with self.assertRaisesRegex(p.PreflightBlocked, reason):
+                p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
+
     def test_local_entry_default_metadata_only_and_explicit_hash(self):
         outputs,data = self.output_pair()
         args = ["--work",str(self.path),"--outputs",str(outputs)]

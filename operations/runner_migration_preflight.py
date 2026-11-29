@@ -523,6 +523,45 @@ def inspect_output_backup(work_path, outputs_path, *, approved_artifacts=()):
         raise PreflightBlocked("OUTPUT_BACKUP_UNREADABLE_OR_INVALID") from None
 
 
+def _verify_staged_bundle(staged, private, raw, scope):
+    _, current, staged_raw, catalog = _pair_metadata(staged)
+    _require(current == private and staged_raw == raw, "STAGE_CONTENT_CHANGED")
+    _require(_canonical_digest(_json(_read_member(staged, BUNDLE_MARKER, MAX_MEMBER))) ==
+             _canonical_digest(BUNDLE_STATE), "STAGE_MARKER_INVALID")
+    _require(set(staged.namelist()) == {REGISTRY, CATALOG, GUARD, BUNDLE_MARKER} |
+             {OUTPUT_ROOT + name for name in scope}
+             and len(staged.infolist()) == 4 + len(scope), "STAGE_CONTENT_CHANGED")
+    verified = _output_members(staged, catalog)
+    for name in sorted(scope):
+        _stream_output(staged, verified[name], catalog[name])
+
+
+def inspect_staged_bundle(work_path, bundle_path, *, approved_artifacts=()):
+    """Reopen an inert bundle against its separately retained original backup.
+
+    Byte identity at the reviewed scope is not live freshness, retirement,
+    authorization, or a scientific execution qualification. No writes.
+    """
+    try:
+        with zipfile.ZipFile(work_path, "r") as work:
+            report, private, raw, artifacts = _pair_metadata(work)
+        scope = _selected_scope(approved_artifacts, artifacts)
+        _require(scope == set(artifacts), "FULL_ARTIFACT_SCOPE_REQUIRED")
+        _require(Path(bundle_path).suffix == ".ctl-bundle", "INVALID_STAGE_DESTINATION")
+        with zipfile.ZipFile(bundle_path, "r") as staged:
+            _verify_staged_bundle(staged, private, raw, scope)
+        return {**report, "status":"INERT_BACKUP_BUNDLE_REOPENED",
+                "size_matches":len(scope), "hash_matches":len(scope), "hash_pending":0,
+                "artifact_contents":"ALL_HASH_MATCH", "stage_readback":"MATCH",
+                "freshness":"UNVERIFIED", "old_writer_retirement":"UNVERIFIED",
+                "authority":"NONE", "execution":"LOCKED", "migration":"NOT_PERFORMED"}
+    except PreflightBlocked:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        raise PreflightBlocked("BUNDLE_UNAVAILABLE_OR_INCOMPLETE") from None
+
+
 def stage_backup_pair(work_path, outputs_path, destination, *,
                       approved_artifacts=(), approved=False):
     """Prepare one inert local bundle, only with separately approved full scope.
@@ -560,16 +599,7 @@ def stage_backup_pair(work_path, outputs_path, destination, *,
                 stream.flush()
                 os.fsync(stream.fileno())
         with zipfile.ZipFile(destination) as staged:
-            _, current, staged_raw, catalog = _pair_metadata(staged)
-            _require(current == private and staged_raw == raw,"STAGE_CONTENT_CHANGED")
-            _require(_canonical_digest(_json(_read_member(staged,BUNDLE_MARKER,MAX_MEMBER))) ==
-                     _canonical_digest(BUNDLE_STATE),"STAGE_MARKER_INVALID")
-            _require(set(staged.namelist()) == {REGISTRY,CATALOG,GUARD,BUNDLE_MARKER} |
-                     {OUTPUT_ROOT+name for name in scope}
-                     and len(staged.infolist()) == 4+len(scope),"STAGE_CONTENT_CHANGED")
-            verified = _output_members(staged,catalog)
-            for name in sorted(scope):
-                _stream_output(staged,verified[name],catalog[name])
+            _verify_staged_bundle(staged, private, raw, scope)
         return {**report,"status":"INERT_BACKUP_BUNDLE_STAGED",
                 "size_matches":len(scope),"hash_matches":len(scope),"hash_pending":0,
                 "artifact_contents":"ALL_HASH_MATCH","stage_readback":"MATCH",
@@ -599,7 +629,9 @@ def local_import_main(argv=None):
 
     parser = Parser(description="Prepare and verify a locked legacy research backup.")
     parser.add_argument("--work", required=True)
-    parser.add_argument("--outputs", required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--outputs")
+    inputs.add_argument("--reopen", metavar="PRIVATE_CTL_BUNDLE")
     parser.add_argument("--verify-registered", action="store_true",
                         help="Approve opaque hashing of all reviewed registered outputs")
     parser.add_argument("--prepare", metavar="PRIVATE_CTL_BUNDLE")
@@ -608,7 +640,9 @@ def local_import_main(argv=None):
     try:
         _require(bool(args.prepare) == args.approve_staging,
                  "STAGING_APPROVAL_REQUIRED")
-        _require(not args.prepare or args.verify_registered,
+        _require(not args.reopen or (not args.prepare and not args.approve_staging),
+                 "INVALID_LOCAL_IMPORT_ARGUMENTS")
+        _require(not (args.prepare or args.reopen) or args.verify_registered,
                  "FULL_ARTIFACT_SCOPE_REQUIRED")
         scope = ()
         if args.verify_registered:
@@ -618,7 +652,9 @@ def local_import_main(argv=None):
                 # convention. No unregistered members, source market archive,
                 # or dependency code is selected.
                 scope = tuple(sorted(artifacts))
-        if args.prepare:
+        if args.reopen:
+            report = inspect_staged_bundle(args.work, args.reopen, approved_artifacts=scope)
+        elif args.prepare:
             report = stage_backup_pair(args.work,args.outputs,args.prepare,
                                        approved_artifacts=scope,approved=True)
         else:
