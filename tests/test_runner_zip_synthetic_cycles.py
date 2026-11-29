@@ -122,3 +122,42 @@ class SyntheticCycleTests(unittest.TestCase):
         (self.root/'synthetic_cycle_fixture.local.json').unlink()
         with self.assertRaisesRegex(ValueError,'CYCLE_COMPUTE_UNCERTAIN'):self.run_tick()
         self.assertEqual(self.computations,1)
+
+    def test_local_adapter_reuses_saved_session_and_preserves_terminal_progress(self):
+        from runner_local_cycle_adapter import controller_tick
+        cancel=threading.Event()
+        self.run_tick=lambda response=None:controller_tick(
+            self.root,self.s,now=lambda:self.now,authorized=lambda _:self.allow,
+            execution_lock=self.lock,cancel=cancel,response=response)
+        out,stages=self.drive()
+        self.assertEqual(out['completed_cycles'],2)
+        self.assertEqual(self.computations,1)
+        before={p:p.read_bytes() for p in self.root.rglob('*.json')}
+        cancel.set()
+        stopped=self.run_tick()
+        self.assertEqual(stopped['state'],'STOPPED')
+        self.assertEqual(stopped['completed_cycles'],2)
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
+        self.assertEqual(self.computations,1)
+        self.assertEqual(self.f.comments,[])
+
+    def test_local_adapter_missing_session_and_lost_authority_hide_context(self):
+        from runner_local_cycle_adapter import controller_tick
+        cancel=threading.Event()
+        empty=self.root/'no_session'
+        empty.mkdir()
+        def tick(root,auth):
+            return controller_tick(root,self.s,now=lambda:self.now,authorized=auth,
+                                   execution_lock=self.lock,cancel=cancel)
+        self.assertEqual(tick(empty,lambda _:True)['reason'],'SESSION_NOT_AUTHORIZED')
+        self.assertEqual(list(empty.iterdir()),[])
+        checks=iter((True,False))
+        stopped=tick(self.root,lambda _:next(checks,False))
+        self.assertEqual(stopped['state'],'STOPPED')
+        self.assertNotIn('request',stopped)
+        self.assertEqual(self.computations,0)
+        cancel.set()
+        stopped=tick(self.root,lambda _:True)
+        self.assertEqual(stopped['state'],'STOPPED')
+        self.assertNotIn('request',stopped)
+        self.assertEqual(self.f.comments,[])
