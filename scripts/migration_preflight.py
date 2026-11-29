@@ -67,9 +67,12 @@ def _inspect_database(raw):
         conn.deserialize(raw)
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("PRAGMA query_only=ON")
-        objects = conn.execute("SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
-        _require(set(objects) == {("table", "guard"), ("table", "completed")},
-                 "UNEXPECTED_DATABASE_OBJECTS")
+        objects = conn.execute("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        expected_schema = {
+            ("table", "guard", "CREATE TABLE guard (id INTEGER PRIMARY KEY CHECK(id=1),owner TEXT,status TEXT,deadline TEXT,checkpoint TEXT)"),
+            ("table", "completed", "CREATE TABLE completed (task TEXT,revision TEXT,owner TEXT,finished TEXT,PRIMARY KEY(task,revision))"),
+        }
+        _require(set(objects) == expected_schema, "UNEXPECTED_DATABASE_OBJECTS")
         for table, expected in (("guard", ["id","owner","status","deadline","checkpoint"]),
                                 ("completed", ["task","revision","owner","finished"])):
             columns = conn.execute("PRAGMA table_info(" + table + ")").fetchall()
