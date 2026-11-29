@@ -113,7 +113,7 @@ class PairVault:
 f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
 f.setUp()
 try:
-    for mode in ('update','close'):
+    for mode in ('update','close','revoke'):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp).resolve()
             session=base/'launcher';session.mkdir()
@@ -156,10 +156,32 @@ try:
                 assert app.exit_code==75 and app.update_exiting
                 data=json.loads((session/'resume.json').read_text())
                 assert data==dict(resident=False,post=False,interval='60',update=True)
-            else:
+            elif mode=='close':
                 assert app.closing and not app.busy
                 app.drain()
                 assert app.exit_code==0 and not (session/'resume.json').exists()
+            else:
+                # Use the actual GUI callback, not just the adapter helper.
+                original_vault=hlt.PairingVault
+                original_ask=module.messagebox.askyesno
+                calls=[]
+                try:
+                    hlt.PairingVault=PairVault
+                    module.messagebox.askyesno=lambda *a,**k: calls.append(a[0]) or False
+                    app.hlt_settings()
+                    assert not (base/'synthetic_cycle_revoked.local.json').exists()
+                    module.messagebox.askyesno=lambda *a,**k: calls.append(a[0]) or True
+                    app.hlt_settings()
+                    assert calls==['保存済みHub連携許可の取消']*2,calls
+                    assert hlt.previous_closed(base,PairVault)
+                    assert (base/'synthetic_cycle_session.local.json').read_bytes()==saved
+                    assert not (base/hlt.TRIALS).exists()
+                    app.hlt_poll()
+                    assert '取消済み' in app.hlt_status_label.cget('text')
+                finally:
+                    hlt.PairingVault=original_vault
+                    module.messagebox.askyesno=original_ask
+                    root.destroy()
     print('HLT_BOUNDARY_PASS')
 finally:
     f.doCleanups()
