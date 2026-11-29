@@ -1,4 +1,5 @@
 import json
+import hashlib
 import pathlib
 import sqlite3
 import sys
@@ -326,6 +327,79 @@ class PreflightTests(unittest.TestCase):
         RunGuard(guard).release(owner)
         with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
             p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def output_pair(self):
+        data = {"fixture.json":b"synthetic metadata", "fixture.sqlite":b"opaque fixture"}
+        self.catalog["artifacts"] = {
+            name:{"path":"C:/synthetic/outputs/"+name,"size":len(raw),
+                  "sha256":hashlib.sha256(raw).hexdigest()}
+            for name,raw in data.items()}
+        self.make()
+        outputs = self.root / "outputs.zip"
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,raw)
+            z.writestr("outputs/extra.txt",b"not registered")
+        return outputs, data
+
+    def test_output_pair_only_reads_explicit_scope(self):
+        outputs,data = self.output_pair()
+        original = p._stream_output
+        seen = []
+        def capture(z,item,expected,sink=None):
+            seen.append(item.filename)
+            return original(z,item,expected,sink)
+        with patch.object(p,"_stream_output",side_effect=capture):
+            result = p.inspect_output_backup(self.path,outputs,
+                                             approved_artifacts=["fixture.json"])
+        self.assertEqual(seen,["outputs/fixture.json"])
+        self.assertEqual((result["size_matches"],result["hash_matches"],
+                          result["hash_pending"],result["extra_members"]),(2,1,1,1))
+        self.assertEqual(result["execution"],"LOCKED")
+
+    def test_output_pair_rejects_duplicate_and_bad_digest(self):
+        outputs,data = self.output_pair()
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,raw)
+            z.writestr("outputs/FIXTURE.JSON",data["fixture.json"])
+        with self.assertRaisesRegex(p.PreflightBlocked,"OUTPUT_MISSING_OR_AMBIGUOUS"):
+            p.inspect_output_backup(self.path,outputs)
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,b"x"*len(raw))
+        with self.assertRaisesRegex(p.PreflightBlocked,"OUTPUT_DIGEST_MISMATCH"):
+            p.inspect_output_backup(self.path,outputs,approved_artifacts=["fixture.json"])
+
+    def test_bundle_requires_approval_and_all_content_scope(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        with self.assertRaisesRegex(p.PreflightBlocked,"STAGING_APPROVAL_REQUIRED"):
+            p.stage_backup_pair(self.path,outputs,dest,approved_artifacts=list(data))
+        with self.assertRaisesRegex(p.PreflightBlocked,"FULL_ARTIFACT_SCOPE_REQUIRED"):
+            p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                approved_artifacts=["fixture.json"])
+        self.assertFalse(dest.exists())
+
+    def test_bundle_preserves_registered_bytes_without_activation(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        before = (self.path.read_bytes(),outputs.read_bytes())
+        result = p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                     approved_artifacts=list(data))
+        self.assertEqual(result["status"],"INERT_BACKUP_BUNDLE_STAGED")
+        self.assertEqual(result["hash_matches"],2)
+        self.assertEqual(result["authority"],"NONE")
+        self.assertEqual(result["execution"],"LOCKED")
+        self.assertEqual((self.path.read_bytes(),outputs.read_bytes()),before)
+        with zipfile.ZipFile(dest) as z:
+            self.assertNotIn("outputs/extra.txt",z.namelist())
+            for name,raw in data.items():
+                self.assertEqual(z.read(p.OUTPUT_ROOT+name),raw)
+            self.assertEqual(z.read(p.GUARD),self.raw)
+        with self.assertRaisesRegex(p.PreflightBlocked,"STAGE_ALREADY_EXISTS"):
+            p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                approved_artifacts=list(data))
 
     def test_sidecar_rejected(self):
         self.make([(p.GUARD+"-wal", b"fixture")])
