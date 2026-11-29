@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
 import stat
@@ -370,3 +370,170 @@ def inspect_retirement_candidate(stage_path, *, guard_path, retirement_owner):
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
         raise PreflightBlocked("RETIREMENT_OBSERVATION_UNAVAILABLE") from None
+
+
+# Local archive-pair import preparation. No archive paths are used as OS paths.
+OUTPUT_ROOT = "outputs/"
+BUNDLE_MARKER = "migration-bundle.json"
+BUNDLE_STATE = {"schema":1,"kind":"INERT_REGISTERED_OUTPUTS_BUNDLE",
+                "execution":"LOCKED","authority":"NONE","migration":"NOT_PERFORMED"}
+MAX_OUTPUT_TOTAL = 512 * 1024 * 1024
+MAX_OUTPUT_MEMBERS = 10000
+
+
+def _pair_metadata(z):
+    _require(not any(GUARD + suffix in z.namelist() for suffix in
+                     ("-wal","-shm","-journal")), "DATABASE_SIDECAR_PRESENT")
+    raw = tuple(_read_member(z, name, limit) for name, limit in
+                ((REGISTRY,MAX_MEMBER),(CATALOG,MAX_MEMBER),(GUARD,MAX_DB)))
+    catalog = _json(raw[1])
+    report, private = _inspect_metadata(_json(raw[0]), catalog, raw[2])
+    artifacts = catalog["artifacts"]
+    names = set()
+    for name, entry in artifacts.items():
+        path = PureWindowsPath(entry["path"])
+        _require(type(name) is str and
+                 re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", name) is not None
+                 and not name.endswith(".") and path.is_absolute()
+                 and path.parent.name == "outputs" and path.name == name
+                 and name.casefold() not in names, "UNSUPPORTED_ARTIFACT_REFERENCE")
+        names.add(name.casefold())
+    _require(sum(entry["size"] for entry in artifacts.values()) <= MAX_OUTPUT_TOTAL,
+             "OUTPUT_SIZE_LIMIT")
+    return report, private, raw, artifacts
+
+
+def _output_members(z, artifacts):
+    _require(len(z.infolist()) <= MAX_OUTPUT_MEMBERS, "OUTPUT_MEMBER_LIMIT")
+    lookup = {}
+    for item in z.infolist():
+        lookup.setdefault(item.filename.casefold(), []).append(item)
+    selected = {}
+    for name, entry in artifacts.items():
+        expected = OUTPUT_ROOT + name
+        matches = lookup.get(expected.casefold(), [])
+        _require(len(matches) == 1 and matches[0].filename == expected,
+                 "OUTPUT_MISSING_OR_AMBIGUOUS")
+        item = matches[0]
+        mode = stat.S_IFMT(item.external_attr >> 16)
+        _require(not item.is_dir() and mode in (0, stat.S_IFREG)
+                 and not item.flag_bits & 1 and item.file_size == entry["size"],
+                 "OUTPUT_MEMBER_INVALID")
+        selected[name] = item
+    return selected
+
+
+def _stream_output(z, item, expected, sink=None):
+    digest = hashlib.sha256()
+    count = 0
+    with z.open(item) as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            count += len(chunk)
+            _require(count <= expected["size"], "OUTPUT_SIZE_CHANGED")
+            digest.update(chunk)
+            if sink is not None:
+                _require(sink.write(chunk) == len(chunk), "OUTPUT_WRITE_INCOMPLETE")
+    _require(count == expected["size"] and digest.hexdigest() == expected["sha256"],
+             "OUTPUT_DIGEST_MISMATCH")
+
+
+def _selected_scope(approved_artifacts, artifacts):
+    # Caller must supply the reviewed explicit scope; suffix alone is not consent.
+    _require(type(approved_artifacts) in (list, tuple, set, frozenset)
+             and all(type(x) is str for x in approved_artifacts),
+             "INVALID_ARTIFACT_SCOPE")
+    scope = set(approved_artifacts)
+    _require(len(scope) == len(approved_artifacts) and scope <= set(artifacts),
+             "INVALID_ARTIFACT_SCOPE")
+    return scope
+
+
+def inspect_output_backup(work_path, outputs_path, *, approved_artifacts=()):
+    """Check catalog entries and hash only explicitly approved artifact contents.
+
+    Opaque byte hashing, no parsing or market/holdout evaluation. The caller
+    must review rights and scope before choosing names; extras are never read.
+    No extraction, local path resolution, or authority effect.
+    """
+    try:
+        with zipfile.ZipFile(work_path) as work, zipfile.ZipFile(outputs_path) as outputs:
+            report, _, _, artifacts = _pair_metadata(work)
+            selected = _output_members(outputs, artifacts)
+            scope = _selected_scope(approved_artifacts, artifacts)
+            for name in sorted(scope):
+                _stream_output(outputs, selected[name], artifacts[name])
+            return {**report, "status":"REGISTERED_OUTPUTS_CHECKED",
+                    "size_matches":len(selected),"hash_matches":len(scope),
+                    "hash_pending":len(selected)-len(scope),
+                    "extra_members":sum(not i.is_dir() for i in outputs.infolist())-len(selected),
+                    "artifact_contents":"ALL_HASH_MATCH" if scope == set(artifacts)
+                    else "PARTIAL_OR_UNVERIFIED", "authority":"NONE"}
+    except PreflightBlocked:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        raise PreflightBlocked("OUTPUT_BACKUP_UNREADABLE_OR_INVALID") from None
+
+
+def stage_backup_pair(work_path, outputs_path, destination, *,
+                      approved_artifacts=(), approved=False):
+    """Prepare one inert local bundle, only with separately approved full scope.
+
+    No loose DB, original DB write, executable, dependency installation or
+    runtime registration. The source archives are opened read-only. A failed
+    creation remains inert and must be reconciled, never auto-overwritten.
+    """
+    _require(approved is True, "STAGING_APPROVAL_REQUIRED")
+    try:
+        destination = Path(destination)
+        _require(destination.is_absolute() and destination.suffix == ".ctl-bundle",
+                 "INVALID_STAGE_DESTINATION")
+        for parent in destination.parents:
+            st = parent.lstat()
+            _require(stat.S_ISDIR(st.st_mode)
+                     and not getattr(st, "st_file_attributes", 0) & 0x400,
+                     "INVALID_STAGE_DESTINATION")
+        _require(not os.path.lexists(destination), "STAGE_ALREADY_EXISTS")
+        with zipfile.ZipFile(work_path) as work, zipfile.ZipFile(outputs_path) as outputs:
+            report, private, raw, artifacts = _pair_metadata(work)
+            selected = _output_members(outputs, artifacts)
+            scope = _selected_scope(approved_artifacts, artifacts)
+            _require(scope == set(artifacts), "FULL_ARTIFACT_SCOPE_REQUIRED")
+            # No registration; metadata bytes and outputs are kept unchanged.
+            # No compression to avoid repeated expensive recompression.
+            with destination.open("xb") as stream:
+                with zipfile.ZipFile(stream,"w",compression=zipfile.ZIP_STORED) as out:
+                    for name, data in zip((REGISTRY,CATALOG,GUARD),raw):
+                        out.writestr(name,data)
+                    for name in sorted(scope):
+                        with out.open(OUTPUT_ROOT+name,"w") as sink:
+                            _stream_output(outputs,selected[name],artifacts[name],sink)
+                    out.writestr(BUNDLE_MARKER,json.dumps(BUNDLE_STATE,sort_keys=True))
+                stream.flush()
+                os.fsync(stream.fileno())
+        with zipfile.ZipFile(destination) as staged:
+            _, current, staged_raw, catalog = _pair_metadata(staged)
+            _require(current == private and staged_raw == raw,"STAGE_CONTENT_CHANGED")
+            _require(_canonical_digest(_json(_read_member(staged,BUNDLE_MARKER,MAX_MEMBER))) ==
+                     _canonical_digest(BUNDLE_STATE),"STAGE_MARKER_INVALID")
+            _require(set(staged.namelist()) == {REGISTRY,CATALOG,GUARD,BUNDLE_MARKER} |
+                     {OUTPUT_ROOT+name for name in scope}
+                     and len(staged.infolist()) == 4+len(scope),"STAGE_CONTENT_CHANGED")
+            verified = _output_members(staged,catalog)
+            for name in sorted(scope):
+                _stream_output(staged,verified[name],catalog[name])
+        return {**report,"status":"INERT_BACKUP_BUNDLE_STAGED",
+                "size_matches":len(scope),"hash_matches":len(scope),"hash_pending":0,
+                "artifact_contents":"ALL_HASH_MATCH","stage_readback":"MATCH",
+                "freshness":"UNVERIFIED","old_writer_retirement":"UNVERIFIED",
+                "authority":"NONE","execution":"LOCKED","migration":"NOT_PERFORMED"}
+    except PreflightBlocked:
+        raise
+    except FileExistsError:
+        raise PreflightBlocked("STAGE_ALREADY_EXISTS") from None
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
+            sqlite3.Error, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        raise PreflightBlocked("BUNDLE_UNAVAILABLE_OR_INCOMPLETE") from None
