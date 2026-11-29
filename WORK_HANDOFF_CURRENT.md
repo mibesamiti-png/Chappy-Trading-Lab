@@ -1,36 +1,51 @@
-# Work引き継ぎ・現在の実行境界 (2026-11-29 16:02 JST)
+# Work引き継ぎ・現在の実行境界 (2026-11-29 JST)
 
-**最初に読むこと:** [UX-01](USER_AUTOMATION_CONTRACT.md)、[開発ロードマップ](DEVELOPMENT_ROADMAP.md)、[開発仕様](DEVELOPMENT_SPEC.md)。この指示書は新たな研究・権限・実行枠・スケジュールの承認ではない。
+最初に [USER_AUTOMATION_CONTRACT.md](USER_AUTOMATION_CONTRACT.md)、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)、[DEVELOPMENT_SPEC.md](DEVELOPMENT_SPEC.md) を読む。**UX-01: 初回設定後の通常操作要求0件。** 本書は研究・追加実行枠・私有情報公開・外部AI送信・スケジュールの承認ではない。
 
-## 1. 取得・照合すべきGitHubの基準
-- リポジトリ: https://github.com/mibesamiti-png/Chappy-Trading-Lab
-- main: a2f16d770c0334a5165a62bf7695eee5adca3108（研究ガバナンス。勝手に書き換えない）。
-- 開発管理: Draft [PR #68](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/68)、branch chat/development-roadmap-20261129。このファイルを含む最新HEADを取得。mainの旧HANDOFFだけで再開しない。UX-01は[Issue #73](https://github.com/mibesamiti-png/Chappy-Trading-Lab/issues/73)にも記録。
-- 実行ソフト更新チャンネル: chat/runner-source-releases-20261128、HEAD 2adb96886bd01b1b2011dcd74ea621f11f18db4a、manifest正式版 v0.8.46（PR #75）。署名valid・オーナー一致・テスト済み候補のGit tree一致を確認。実機適用は未観測。
-- 統合済み候補: [PR #75](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/75)、HEAD f6691298254107fce303285dc828a406749891cc、base 5f57981a9f69add6a60a24c7068b99e96b9ee386、v0.8.46。push/PR CI両方成功、[PR CI 46234709603](https://github.com/mibesamiti-png/Chappy-Trading-Lab/actions/runs/46234709603) 278/278×2 OS=556/556。2026-11-29 Workで必要なCI・差分・署名・manifestを確認して正式更新チャンネルへ統合済み。候補の再試験・再統合は不要。実機適用は未確認。
-- Hub接続は [Hub Issue #10](https://github.com/mibesamiti-png/Chappy-Hub/issues/10)。Hub開発は別担当が進めているので勝手に競合編集しない。
+## 現在の基準
+- main: a2f16d770c0334a5165a62bf7695eee5adca3108。研究ガバナンス、TASK_QUEUE revision2、CTL-001 blocked、CTL-002〜005 completed（私有ローカル報告）、CTL-006 approval_required。研究キューを書き換えない。
+- 開発管理: [PR68](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/68)、chat/development-roadmap-20261129 の最新HEAD。本書を開始点にし、mainの旧HANDOFFだけで再開しない。
+- 正式更新チャンネル: chat/runner-source-releases-20261128。**v0.8.49 / 0fccaa1f6090c38dd54d911be6ff69f325c2d441**。署名valid・author mibesamiti-png・テスト済み候補とのGit tree一致を確認。署名付き6ファイル更新を維持。
+- [PR76](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/76): v0.8.47、候補75248300c36b206a8d47dcb22de1dbb5d091aa6b → 正式ff04f82708045054c39ec0ffbba1de0a4542ce76。push CI46237653488 / PR CI46237658320 success、289件×2OS=578件とmanifest/bundle検証。
+- [PR77](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/77): v0.8.48、候補d2950a06c827a2046c65e4487624adf131549527 → 正式7ed3f1d122ba200994e6aa3ea18fc1764bf80780。push CI46238135025 / PR CI46238138502 success、293件×2OS=586件とmanifest/bundle検証。
+- [PR78](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/78): v0.8.49、候補6a1a11ee464856e60abfe03c70fcb4d74cf3e334。期限切れで完了数が0に見える返り値を修正。停止は維持、保存済み終端件数を保持。push CI46238571516 / PR CI46238574190 success、293件×2OS=586件とmanifest/bundle検証。正式SHAは上記。
+- Hub: [Issue10](https://github.com/mibesamiti-png/Chappy-Hub/issues/10) に更新済み契約・残ゲートを直接記録。最新確認は recovered-update-channel 636476bd2093a4ccfe93a1955ada19db02b1b475、開発PR9 head92ff41432707108315724752dfe9bc39144d38fe。別担当のHubコードは編集していない。
 
-## 2. 確認済み成果（やり直さない）
-- 実機通信 [PR #47](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/47): 3バッチ、計12/12人工計算、全一意な結果。最終結果コメント 7251846177（15:25:28 JST）。命令SHA256・前結果SHA256の連鎖と独立期待値を照合済み。第2バッチ平均13.25秒、第3バッチ平均4.5秒（GitHub投稿から返信まで）。初回許可後の8件は追加操作要求0、ユーザーからの結果貼付なし。v0.8.45の固定起動報告2件も受信済み（7251711121/7251713685）。自動待受からの第3バッチ移行は実機観測済み。再起動・更新後の許可保持、ローカル最終取消/封印は独立実機未確認。
-- **現行許可は12/12消費済み。PR47へ新しい命令を投稿しない。** 旧許可を再作成・上限をリセット・既存結果を消去しない。次枠の追加は別途権限確認。普通のジョブのためにユーザーへ操作を求めない。
-- [PR #74](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/74) 統合済み、[CI 46234263291](https://github.com/mibesamiti-png/Chappy-Trading-Lab/actions/runs/46234263291) 548/548。既存12件＋最大24件追加の有限枠・制御側結合（同一の固定PR47、模擬通信、36人工計算）。旧履歴保持、重複許可拒否、期限・取消、容量制限。operations/runner_job_windows.py と runner_job_controller.py はリポジトリ側のみ。正式Runner/Hubへの組み込み、次世代通信先・私有成果経路、実機追加枠は未完成・未承認。
-- D5の計画/批評/1回改訂/再評価/人工試験/結果評価の個別部品は既存。全部作り直さない。2研究サイクルの受入は未完了。
-- mainのTASK_QUEUE revision 2: CTL-001 blocked、CTL-002〜005 completed（私有ローカル報告）、CTL-006 approval_required。2026封印。予測モデル分岐no-go。市場読取0・2026未評価は今回の固定返信報告。詳細科学成果の独立検証は未実施。
+## 完了・再利用する実装と証拠
+- D4: runner_job_windows/controller/plan を再利用。runner_continuation_runtime、runner_private_results を実際のDataDesktopへ接続。保存済み追加許可の復元、保存済み認証との結合、実行ロック＋busy/parquet/update排他、通信直前の権限確認、永続取消、旧履歴保持、重複許可拒否。初回の追加予算選択は既存12件の封印照合後のみ、24件/24時間の一度限り。起動や遠隔命令では許可を作らない。
+- 配布: scripts/bundle_runner_continuation.py がレビュー済みモジュールをSTART_GUI.pywへ同梱。既存6ファイルのallowlist・署名・manifest・固定SHA更新を再利用し、外部インストールや手動導入を要求しない。CIでソース同一性を検査。
+- 私有結果: private_runner_results.local に許可ID/セッション/連番/入力SHA256/結果SHA256を結合した不変オブジェクトと参照を保存し、ローカル読取時に照合。既知の固定結果パスのみ使用、任意パス探索なし。外部AIアクセスNOT_AUTHORIZED、GitHubへこの経路の私有結果・参照を送らない。科学研究の私有結果経路全体の受入ではない。
+- D5: runner_synthetic_cycles を同梱。有限ローカル許可1回に最大2サイクル/30分、計画→批評→必要なら1改訂/再評価→既存固定計算→保存→評価→次計画/終了。応答をcycle/stage/request digestへ結合。次計画は直前評価と予算に一致する場合だけ。固定計算は1回だけ行い2サイクルと復帰で再利用、曖昧な計算claimは再実行しない。終端と失効後の保存済み進捗を保持。
+- D5実測は**ローカル模擬2サイクル、判断はfixture、独立AIレビューUNVERIFIED、科学評価NOT_PERFORMED**。実Hub/PCのモデル制御接続やD5全体の合格ではない。新しい科学計算メニュー・AI API・タイマーなし。
+- D7最小改善: 既存の待受行に取消/期限外/未許可/研究ロックを表示。画面行を増やす刷新なし。既存Tkレイアウト試験は両OSで成功。
+- ローカル検証: v0.8.47は270件OK・既存skip1、v0.8.48は274件OK・既存skip1、修正後のD5対象4件OK。最終CIは上記を正とする。CIのLinux/Windowsで必要な人工Parquet・OHLCV・Tk・manifest・bundleを確認。成功済みの同一版検証を根拠なく繰り返さない。
 
-## 3. 次の作業順
-1. 最新main・開発PR68/76・更新チャンネル・共有lease・PR47の最新状態を照合。既存の開発claim・他担当の作業と競合しない。PR75は正式配信済み。PR76は下記のリポジトリ側接続候補で、実機導入済みではない。新機能を増やし続けない。
-2. D3 (CTL-001) 最優先。**Workのクラウド環境とユーザーPCのTrading Lab、元のWindows Work研究環境が同じファイルを参照すると仮定しない。** [PR #4](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/4)、[PR #5](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/5)、[PR #6](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/6)、[PR #43](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/43)を必要範囲で確認。実際の意図した新規主体で既存私有registry/入力/成果/チェックポイント/共通DB・通常権限を照合できるか限定的に検証。共有CAS+共通RunGuardの条件を維持。元環境の私有パスを推定・探索したり、代わりのDBを新設して成功扱いしない。元環境の接続がなければその部分はBLOCKED/UNVERIFIEDとして、独立可能な開発だけ続ける。
-3. v0.8.45実機報告: SQLite/NumPy/pandas、選択済みDB、人工チェックポイント、完了済みCTL ID 4件 PASS。起動PythonのPyArrow/exchange_calendars NOT_INSTALLED。既存の専用PyArrow 26.0.1と保存済み索引の検査証拠をv0.8.46で再利用する。ただしRECORDED_PASSは現在の新規実行ではない。索引証拠はexchange_calendarsの動作証明ではない。再インストールや市場データ再取得を先行しない。既存公開許可は使い切ったため、新しい報告を勝手に公開しない。
-4. D4: PR74の有限枠モジュールを再利用し、実行権・認証・停止・予算が結合した正式Runner接続の残りを実装/人工検証。次世代通信先の必要性を確認してから設計する。ユーザーに手動の枠更新を繰り返させない。新たな実行枠を実機で有効化する前に必要な承認を取得する。新規人工操作メニューは増やさない。
-5. D5: 既存部品で人工2サイクルを統合し、保存・評価・停止の受入を行う。D2 Hub接続は並行の最終受入条件で、D3/D4/D5人工開発を待たせない。D1の残り実機再起動/更新復元確認。D7のGUIは基盤を阻害しない限り後回し。D6はロック維持し、条件を満たすまで実市場研究を開始しない。
-6. 研究実行なし、2026封印開封なし、新規データ取得・完了研究の再実行・スケジュール作成なし。公開GitHubに私有情報を置かない。何を実測し何が未確認か区別する。新規研究・追加許可・外部公開・権限変更を「続けて」の一言で承認されたと解釈しない。
+## 実機・許可の境界
+- PR47: 既存3バッチ12/12人工往復完了、最終7251846177（15:25:28 JST）。最後の4件平均4.5秒、v0.8.45追加8件のユーザー追加操作要求0。**現行許可は消費済み。新しい実機COMMAND/PLANを投稿しない。** 旧許可・上限をリセットしない。前回の4件を含め再計算しない。
+- 最新再照合: PR47は33コメント、最後7251846177のまま。共有研究leaseはidle、研究lease取得や共通DBの代用作成は行っていない。
+- **新しい実機観察:** このWorkから既存Windows RunnerのネイティブUIへ接続。v0.8.47のタイトル・実画面、待受OFF、研究/2026未接続、保存済み認証のマスク表示と自動更新ONを観察。専用PyArrow/カレンダー索引/人工パイプラインRECORDED_PASS、元Work未確認という既存表示を確認。画面を前面表示しただけで実行・許可・更新ボタンを押していない。ユーザーの物理操作全体を監査した証拠ではない。
+- 16:33 JST時点の画面更新ログはHTTP200/現在0.8.47/配信応答0.8.47。GitHub APIでは0.8.48配信済みだった。原因は未確定（CDN等と断定しない）。既存自動確認を維持し、手動更新を要求していない。16:37 JSTに新しいウィンドウのv0.8.48へ切り替わったことと実画面を確認。更新/再起動/許可/実行の操作は当Workでは行っていない。ログ16:37:17はHTTP200/現在0.8.48/配信応答0.8.48。マスク済み認証・自動更新ON・常駐OFF・人工専用/市場/2026未接続・『追加枠取消済み/保存済み結果保持/研究ロック中』の表示を確認。取消記録の起源・過去のユーザー物理操作・有効枠の復元や科学DB同一性は未確認。v0.8.49の実機適用は未確認。
+- **D3:** 実ユーザーPCのUIに接続できたことと、元研究Workの私有registry/成果/チェックポイント/共通RunGuard DBの同一性は別。元registryへの認可済み直接経路は未確認。パス推測・全探索・代替DB新設・元市場データ再取得なし。ベースPythonのPyArrow/exchange_calendars不足と専用環境の保存済み証拠を区別し、不要な再インストールなし。
+- D4の追加枠、D5のローカルサイクル許可、科学研究許可、私有成果の外部AI利用許可は別。当Workではいずれの新規付与操作も行っていない。UIで取消済みの追加枠が表示されたが、過去の許可操作を推定しない。新規の実機追加枠・結果公開を「開発継続」の承認で代用しない。
+- 今回の通常操作要求0件、承認要求0件。市場研究・2026開封・売買接続・定期実行なし。
 
-## 4. UX-01の運用
-ユーザー操作ゼロを通常経路の合格条件にする。PCソフトの署名付き自動更新、既存認証・有限許可・チェックポイントの安全な再利用を優先。新しい担当になったからといってファイル添付、ログ貼付、PC操作、同じ設定の繰り返しを求めない。先にGitHub・許可済み環境の情報を確認。真にアクセス不能/失効/必要な承認の場合だけ最小限の理由と必要条件を伝える。今回の引き継ぎ自体は新しい許可を与えない。Workが実際にPCへ接続できるとは未確認。完了済み試験は必要な場合を除き繰り返さない。GitHubへ安全な結果と次のゲートを保存する。異常・予算上限・権限喪失・目的達成時は停止する。
+## 次の作業・停止理由
+1. 最新main/PR68/正式更新チャンネル/共有lease/Hub Issue10と開発claimを選択的に確認。上記実装や成功済み試験を作り直さない。実機の自動更新適用を読み取りで確認できるなら続ける。終了済みの旧12件を再試験に使わない。
+2. D3: 元Workが登録した既存私有registryと共通DBへの認可済み経路がある場合だけ、入力/成果/チェックポイント/正確な完了研究版/通常権限ライブラリを限定照合。取得不能はBLOCKED/UNVERIFIEDを維持。UI接続だけでCTL-001を閉じない。
+3. D2/D5: Hub担当とIssue10の具体的契約を共有済み。既存プロジェクトのローカル権限・同意・排他に実モデル制御を結合し、NEED_DECISIONと厳密な応答envelopeを扱う。私有contextの外部AI送信を推定許可しない。ユーザーへAI間の伝言・ログ貼付を戻さない。科学的独立レビューがない場合は未確認を明示。
+4. D4/D1の実機追加受入は、現在のPR47禁止と消費済み許可が境界。新規の有限枠を実機有効化する前に本当に必要な別承認を確認する。承認を求めるために今ある実装・検証をやり残さない。現Workでは新命令を送らない。
+5. D7全体は基盤と実受入を優先し最小変更。D6はD1/D3/D4/D5合格と別承認までロック。正式v1.0は未完成。Hub実接続、元研究環境同一性、実機の有効許可付き再起動/更新/停止、私有成果と2サイクルの実統合、総合GUI受入が残る。承認やアクセスを捏造してゲートを閉じない。
 
-## 5. 2026-11-29 Work実施結果・次の境界
-- 引き継ぎ元PR68 HEAD 8c63b0708f33fe55a2cf66c9e3d2bf504fb69211、main a2f16d770c0334a5165a62bf7695eee5adca3108を照合。共有研究leaseはidle。新しい研究実行権の取得や代替私有DB作成なし。新規の元Work私有registry/成果/共通DBへの認可済み接続はこのセッションでは確認できず、探索・推測・移設をせずD3 BLOCKED/UNVERIFIEDを維持。PR47は最終7251846177から追加結果なし、命令未投稿、12/12消費済みを維持。
-- PR75統合: 2adb96886bd01b1b2011dcd74ea621f11f18db4a、GitHub署名valid・author mibesamiti-png。tree 16677dcefc75f4c815b4f41e8bb6242cc410c5feは候補f6691298254107fce303285dc828a406749891ccと完全一致。push 46234704203 / PR 46234709603 success、Windows/Linuxのmanifest・人工Parquet・Tkを確認。v0.8.46利用可能、PC適用は未確認。追加公開許可は作成せず。
-- [Draft PR #76](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/76)、branch work/runner-continuation-adapter-20261129、HEAD ca21da7c8e5ab2ecd462936dd3cd0575bcef6265。既存有限枠と実V2関数を使うrunner_continuation_runtime.pyを追加。保存済み許可復元、ホスト排他、通信直前の認証/権限確認、固定通信先、RunnerからのCOMMAND投稿拒否。新しい許可・認証・タイマー・計算メニューなし。ローカル5件PASS、PR CI 46235938287 Windows/Linux各283件=566件PASS（264+6+11+2）、manifest検証成功。push CI 46235935994も同一HEADでsuccess、Windows/Linux両ジョブ成功。既存の成功済み検証をやり直さない。
-- **PR76は配布未組込み。** 現行の署名付き6ファイル更新にこの新モジュールは含まれない。実ホストの既存排他・保存済み認証/同意との結合、署名付き配布への組込みが次の独立可能なD4作業。手動インストール・個別ジョブ操作を要求せず、実機枠の追加有効化前には本当に必要な追加範囲の承認のみ確認する。PR76だけでD4を完了扱いしない。
-- UX-01: 今回のユーザーへの通常操作要求0件、許可設定要求0件。新コードの許可・通信・復帰は人工模擬検証で、実機やGUI/プロセス再起動の受入ではない。D1残条件/D2/D3/D4/D5/D7は未完、D6ロック。研究キュー・2026封印・スケジュール変更なし。
+## 参考推定パラメータ（正式受入率ではない）
+| 項目 | 推定 | 実際の受入状態 |
+|---|---:|---|
+| D0 | 100% | 限定通信・署名配信の基準は完了 |
+| D1 | 80% | 旧12件実機成功、新版実画面観察。残る有効許可付き復帰は未確認 |
+| D2 | 25% | 契約とIssue共有、Hub実接続未検証 |
+| D3 | 40% | 元Work私有registry/共通DB同一性未確認、blocked |
+| D4 | 80% | 実ホスト配布と私有ローカル結合済み、追加枠実機受入と科学経路は未完 |
+| D5 | 60% | ローカル模擬2サイクル統合済み、実モデル制御/独立レビュー未確認 |
+| D6 | 0% | ロック中・別承認、今回未実行 |
+| D7 | 25% | 状態表示と既存Tk検証、総合受入未完 |
+
+D6除外・D0/D1/D2/D3/D4/D5/D7を同じ重みで平均: **58.6%**（開始参考50.7%）。工数/完了条件の厳密比率ではない。正式ゲートはD0以外すべて残件があり、ソフト正式完成を宣言しない。
