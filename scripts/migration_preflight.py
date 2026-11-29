@@ -4,6 +4,7 @@ The report is deliberately status-only; a backup is not the authoritative DB.
 """
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -228,26 +229,95 @@ def compare_origin_files(backup_path, *, registry_path, catalog_path, guard_path
     them from untrusted metadata. Output is status-only.
     """
     try:
-        left, first = _snapshot(backup_path)
-        paths = ((registry_path, MAX_MEMBER), (catalog_path, MAX_MEMBER),
-                 (guard_path, MAX_DB))
-        _no_sidecars(guard_path)
-        initial = [_read_origin_file(path, limit) for path, limit in paths]
-        _no_sidecars(guard_path)
-        final = [_read_origin_file(path, limit) for path, limit in paths]
-        _no_sidecars(guard_path)
-        _require(initial == final, "ORIGIN_CHANGED")
-        # The raw bytes are deserialized only into the private in-memory DB.
-        right, second = _inspect_metadata(_json(final[0][1]),
-                                          _json(final[1][1]), final[2][1])
-        report = _compare(left, first, right, second)
-        report["status"] = ("ORIGIN_METADATA_MATCH" if report["status"] ==
-                            "SNAPSHOT_METADATA_MATCH" else "ORIGIN_METADATA_DIVERGENCE")
-        report["origin_observation"] = "TWO_READS_MATCH"
-        report["atomic_snapshot"] = "UNVERIFIED"
-        return report
+        return _compare_origin(backup_path, registry_path, catalog_path, guard_path)[0]
     except PreflightBlocked:
         raise
     except (OSError, ValueError, TypeError, KeyError, OverflowError,
             RecursionError, sqlite3.Error, RuntimeError, NotImplementedError):
         raise PreflightBlocked("ORIGIN_UNREADABLE_OR_INVALID") from None
+
+
+def _compare_origin(backup_path, registry_path, catalog_path, guard_path):
+    left, first = _snapshot(backup_path)
+    paths = ((registry_path, MAX_MEMBER), (catalog_path, MAX_MEMBER),
+             (guard_path, MAX_DB))
+    _no_sidecars(guard_path)
+    initial = [_read_origin_file(path, limit) for path, limit in paths]
+    _no_sidecars(guard_path)
+    final = [_read_origin_file(path, limit) for path, limit in paths]
+    _no_sidecars(guard_path)
+    _require(initial == final, "ORIGIN_CHANGED")
+    raw = tuple(item[1] for item in final)
+    right, second = _inspect_metadata(_json(raw[0]), _json(raw[1]), raw[2])
+    report = _compare(left, first, right, second)
+    report["status"] = ("ORIGIN_METADATA_MATCH" if report["status"] ==
+                        "SNAPSHOT_METADATA_MATCH" else "ORIGIN_METADATA_DIVERGENCE")
+    report["origin_observation"] = "TWO_READS_MATCH"
+    report["atomic_snapshot"] = "UNVERIFIED"
+    return report, raw, second
+
+
+STAGE_MARKER = "migration-stage.json"
+STAGE_STATE = {"schema":1, "kind":"INERT_METADATA_STAGE",
+               "execution":"LOCKED", "authority":"NONE",
+               "artifact_contents":"UNVERIFIED", "migration":"NOT_PERFORMED"}
+
+
+def stage_metadata(backup_path, destination, *, registry_path, catalog_path,
+                   guard_path, approved=False):
+    """Create a non-executable metadata package, never a second live database.
+
+    Explicit local staging permission is required independently of cutover.
+    Caller supplies the already-authorized source and private destination.
+    No dependency execution, artifact copies, live database writes, or lease.
+    Even success does not establish retirement, freshness or execution authority.
+    """
+    _require(approved is True, "STAGING_APPROVAL_REQUIRED")
+    try:
+        destination = Path(destination)
+        _require(destination.is_absolute() and destination.suffix == ".ctl-stage",
+                 "INVALID_STAGE_DESTINATION")
+        # Use an existing local directory, reject symlink/reparse ancestors.
+        for parent in destination.parents:
+            st = parent.lstat()
+            _require(stat.S_ISDIR(st.st_mode)
+                     and not getattr(st, "st_file_attributes", 0) & 0x400,
+                     "INVALID_STAGE_DESTINATION")
+        _require(not os.path.lexists(destination), "STAGE_ALREADY_EXISTS")
+        report, raw, private = _compare_origin(backup_path, registry_path,
+                                                catalog_path, guard_path)
+        _require(report["status"] == "ORIGIN_METADATA_MATCH", "ORIGIN_DIVERGENCE")
+        # A single inert archive rather than any RunGuard-openable SQLite path.
+        # Keep exact source bytes, including the original checkpoint text.
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as z:
+            for name, data in zip((REGISTRY, CATALOG, GUARD), raw):
+                z.writestr(name, data)
+            z.writestr(STAGE_MARKER, json.dumps(STAGE_STATE, sort_keys=True))
+        payload = buffer.getvalue()
+        _, staged = _snapshot(io.BytesIO(payload))
+        _require(staged == private, "STAGE_CONTENT_CHANGED")
+        # Never replace an existing file; an interrupted write remains inert.
+        # Failed readback is not success and never triggers automatic overwrite.
+        with destination.open("xb") as stream:
+            _require(stream.write(payload) == len(payload), "STAGE_WRITE_INCOMPLETE")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _, reread = _read_origin_file(destination, MAX_DB + 2 * MAX_MEMBER + 65536)
+        _require(reread == payload, "STAGE_READBACK_CHANGED")
+        with zipfile.ZipFile(io.BytesIO(reread), "r") as z:
+            _require(_json(_read_member(z, STAGE_MARKER, MAX_MEMBER)) == STAGE_STATE,
+                     "STAGE_MARKER_INVALID")
+        _, checked = _snapshot(io.BytesIO(reread))
+        _require(checked == private, "STAGE_CONTENT_CHANGED")
+        return {**report, "status":"INERT_METADATA_STAGED",
+                "stage_readback":"MATCH", "authority":"NONE",
+                "execution":"LOCKED", "migration":"NOT_PERFORMED"}
+    except PreflightBlocked:
+        raise
+    except FileExistsError:
+        raise PreflightBlocked("STAGE_ALREADY_EXISTS") from None
+    except (OSError, ValueError, TypeError, KeyError, OverflowError,
+            RecursionError, sqlite3.Error, zipfile.BadZipFile, RuntimeError,
+            NotImplementedError):
+        raise PreflightBlocked("STAGING_UNAVAILABLE_OR_INCOMPLETE") from None
