@@ -4986,12 +4986,16 @@ SEQ_COMMAND='CTL_REMOTE_SEQUENCE_COMMAND_V2\n'
 SEQ_RESULT='CTL_REMOTE_SEQUENCE_RESULT_V2\n'
 SEQ_FILE='remote_sequence_v2.local.json'
 SEQ_LIMIT=4
-SEQ_OPS=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+SEQ_OPS_LEGACY=(REMOTE_OPERATION,'session-boundary-v1','horizon-completeness-v1')
+SEQ_STATS='descriptive-pattern-v1'
+SEQ_OPS=SEQ_OPS_LEGACY+(SEQ_STATS,)
 
 
-def seq_record(live,nonce):
+def seq_record(live,nonce,operations=SEQ_OPS):
+    if tuple(operations) not in (SEQ_OPS_LEGACY,SEQ_OPS):
+        raise ValueError('SEQ_CAPABILITY_MISMATCH')
     return {**remote_ready_record(live,nonce),'schema':2,'max_commands':SEQ_LIMIT,
-            'operation':'SEQUENTIAL_SYNTHETIC','operations':list(SEQ_OPS)}
+            'operation':'SEQUENTIAL_SYNTHETIC','operations':list(operations)}
 
 
 def seq_template(record,number,previous):
@@ -5001,10 +5005,11 @@ def seq_template(record,number,previous):
 
 
 def seq_ready_body(record):
+    extension=('descriptive-pattern-v1: parametersにlength=2..60、horizon=1/5/15/30、pattern=flat/alternating/step、missing=昇順の異なる分位置（最大8件、0始まり）。' if SEQ_STATS in record['operations'] else '')
     return (SEQ_READY+json.dumps(record,sort_keys=True)+'\n'
             '最大4件、結果を確認してから次の指示を1件ずつ投稿。sequenceは1から連番、初回previous_result_sha256はnull、以後は直前の結果JSONのSHA256（ASCII・キー昇順・空白なし）。'
             'operationはadjacent-pair-missingness-v1（parametersに内部位置2個ずつ、A連続/B非連続）、session-boundary-v1（parameters={}）、horizon-completeness-v1（parametersにhorizon=1/5/15/30、missing=0..29の整数1個）。'
-            '人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
+            +extension+'人工データのみ。任意コード・パス・URL・市場・封印は禁止。停止は次の指示を送らない。PR #47へマーカーとJSONのみ。\n'
             +SEQ_COMMAND+json.dumps(seq_template(record,1,None),sort_keys=True))
 
 
@@ -5023,7 +5028,7 @@ def seq_parse(raw,record,number,previous):
     if type(obj) is not dict or set(obj)!=set(t) or any(type(obj[k]) is not type(t[k]) or obj[k]!=t[k] for k in ('schema','session_id','queue_sha256','sequence','previous_result_sha256')):
         raise ValueError('SEQ_IDENTITY')
     p=obj['parameters']
-    if type(p) is not dict or obj['operation'] not in SEQ_OPS:
+    if type(p) is not dict or obj['operation'] not in record['operations']:
         raise ValueError('SEQ_OPERATION')
     if obj['operation']==REMOTE_OPERATION:
         if set(p)!={'missing_a','missing_b'}:
@@ -5032,9 +5037,65 @@ def seq_parse(raw,record,number,previous):
     elif obj['operation']=='session-boundary-v1':
         if p!={}:
             raise ValueError('SEQ_PARAMETERS')
+    elif obj['operation']==SEQ_STATS:
+        seq_stats_validate(p)
     elif set(p)!={'horizon','missing'} or type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or type(p['missing']) is not int or not 0<=p['missing']<30:
         raise ValueError('SEQ_PARAMETERS')
     return obj
+
+
+def seq_stats_validate(p):
+    if (type(p) is not dict or set(p)!={'length','horizon','pattern','missing'} or
+            type(p['length']) is not int or not 2<=p['length']<=60 or
+            type(p['horizon']) is not int or p['horizon'] not in (1,5,15,30) or
+            type(p['pattern']) is not str or p['pattern'] not in ('flat','alternating','step') or
+            type(p['missing']) is not list or len(p['missing'])>8 or
+            any(type(x) is not int or not 0<=x<p['length'] for x in p['missing']) or
+            p['missing']!=sorted(set(p['missing']))):
+        raise ValueError('SEQ_STATS_PARAMETERS')
+
+
+def seq_stats_observations(p,compute=False):
+    seq_stats_validate(p)
+    length,h,pattern,missing=p['length'],p['horizon'],p['pattern'],set(p['missing'])
+    prices=[100 if pattern=='flat' or (pattern=='alternating' and i%2==0) or
+            (pattern=='step' and i<length//2) else 200 for i in range(length)]
+    # Independent oracle: enumerate complete windows using sets and compute
+    # returns exactly in units of 1/2 (prices are always 100 or 200).
+    windows=[None if missing.intersection(range(i,i+h)) else prices[i+h-1]
+             for i in range(0,length-length%h,h)]
+    units=[2*(b-a)//a for a,b in zip(windows,windows[1:]) if a is not None and b is not None]
+    n=len(units)
+    total=sum(units)
+    squares=sum(x*x for x in units)
+    absolute=sum(abs(x) for x in units)
+    complete=sum(x is not None for x in windows)
+    possible=max(0,len(windows)-1)
+    expected={'complete_bars':complete,'missing_windows':len(windows)-complete,
+              'tail_minutes':length%h,'possible_pairs':possible,'observed_pairs':n,
+              'unobserved_pairs':possible-n,'positive':sum(x>0 for x in units),
+              'negative':sum(x<0 for x in units),'zero':sum(x==0 for x in units),
+              'volume_sum':complete*h,
+              'mean_return_ratio':[total,2*n] if n else None,
+              'mean_absolute_return_ratio':[absolute,2*n] if n else None,
+              'sample_return_variance_ratio':[n*squares-total*total,4*n*(n-1)] if n>1 else None}
+    if compute:
+        rows=[(i,c,c,c,c,1) for i,c in enumerate(prices) if i not in missing]
+        result=describe_session_horizon([(length,rows)],h)
+        if any(result[k]!=v for k,v in expected.items() if not k.endswith('_ratio')):
+            raise ValueError('SEQ_STATS_COUNT_MISMATCH')
+        for key,ratio_key in (('mean_return','mean_return_ratio'),
+                              ('mean_absolute_return','mean_absolute_return_ratio'),
+                              ('sample_return_sd','sample_return_variance_ratio')):
+            ratio=expected[ratio_key]
+            v=result[key]
+            if ratio is None:
+                if v is not None:
+                    raise ValueError('SEQ_STATS_NULL_MISMATCH')
+            elif v is None or not math.isclose(v*v if key=='sample_return_sd' else v,
+                                                ratio[0]/ratio[1],rel_tol=1e-12,abs_tol=1e-15):
+                raise ValueError('SEQ_STATS_VALUE_MISMATCH')
+    return expected
 
 
 def seq_observations(cmd,compute=False):
@@ -5043,6 +5104,8 @@ def seq_observations(cmd,compute=False):
         return remote_compute(p) if compute else remote_expected(p)
     if cmd['operation']=='session-boundary-v1':
         return pilot_compare() if compute else pilot_expected()
+    if cmd['operation']==SEQ_STATS:
+        return seq_stats_observations(p,compute)
     h,missing=p['horizon'],p['missing']
     expected={'complete_windows':30//h-1,'missing_windows':1,'tail_minutes':0,'observed_volume':30-h}
     if not compute:
@@ -5128,7 +5191,7 @@ def seq_tick(parent,api,cancel,approved=False):
     path=parent/SEQ_FILE
     if path.exists():
         record=resume_read(path)
-        if record!=seq_record(live,record['session_id']):
+        if record!=seq_record(live,record['session_id'],record['operations']):
             raise ValueError('SEQ_STATE_CHANGED')
     else:
         seq_scan(api(MAIL_GET),None)
@@ -5206,6 +5269,144 @@ def seq_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_secon
     return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔人工実行 %d/%d / 待受停止・保存済み結果は維持'%(count,SEQ_LIMIT))
 
 
+
+# Bounded reusable batches; the wire protocol and existing V2 receipts are unchanged.
+SEQ_SERVICE_BATCHES=3
+SEQ_CLOSED='remote_sequence_v2_closed.local.json'
+
+
+def seq_batch_path(parent,batch):
+    if type(batch) is not int or not 1<=batch<=SEQ_SERVICE_BATCHES:
+        raise ValueError('SEQ_BATCH_NUMBER')
+    return parent if batch==1 else parent/('remote_sequence_batch_%02d'%batch)
+
+
+def seq_message_fingerprint(c):
+    if (type(c) is not dict or type(c.get('id')) is not int or c['id']<=0 or
+            type(c.get('body')) is not str or not c['body'].startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT)) or
+            c.get('author_association')!='OWNER' or type(c.get('user')) is not dict or
+            c['user'].get('id')!=REMOTE_OWNER_ID or len(c['body'])>8192):
+        raise ValueError('SEQ_BATCH_MESSAGE')
+    return {'id':c['id'],'body_sha256':hashlib.sha256(c['body'].encode('utf-8')).hexdigest()}
+
+
+def seq_batch_partition(comments,history):
+    # Every archived message must still be present, exact and trusted.
+    # All other messages remain visible to the existing strict V2 parser.
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('SEQ_MAIL_LIMIT')
+    seen=set(); prior=[]; current=[]
+    for c in comments:
+        if type(c) is not dict or type(c.get('id')) is not int or c['id']<=0 or c['id'] in seen or type(c.get('body')) is not str:
+            raise ValueError('SEQ_BATCH_MAIL')
+        seen.add(c['id'])
+        if c['id'] in history:
+            if seq_message_fingerprint(c)!=history[c['id']]:
+                raise ValueError('SEQ_BATCH_HISTORY_CHANGED')
+            prior.append(c)
+        else:
+            current.append(c)
+    if set(history)-seen:
+        raise ValueError('SEQ_BATCH_HISTORY_MISSING')
+    return prior,current
+
+
+def seq_batch_closed(path,comments):
+    rec=resume_read(path/SEQ_FILE)
+    ready,commands,replies=seq_scan(comments,rec)
+    if ready is None or len(commands)!=SEQ_LIMIT or len(replies)!=SEQ_LIMIT:
+        raise ValueError('SEQ_BATCH_INCOMPLETE')
+    messages=[seq_message_fingerprint(c) for c in comments if c['body'].startswith((SEQ_READY,SEQ_COMMAND,SEQ_RESULT))]
+    if len(messages)!=1+2*SEQ_LIMIT:
+        raise ValueError('SEQ_BATCH_COUNT')
+    # Reuse local claims/results; do not run any computation again.
+    for idx,(comment_id,cmd) in enumerate(commands,1):
+        prefix='remote_sequence_v2_%d_'%idx
+        claim={'schema':2,'comment_id':comment_id,'command_sha256':pilot_digest(cmd)}
+        if resume_read(path/(prefix+'claim.local.json'))!=claim or resume_read(path/(prefix+'result.local.json'))!=replies[idx-1][1]:
+            raise ValueError('SEQ_BATCH_RECEIPT')
+    return {'schema':1,'session_id':rec['session_id'],'messages':messages}
+
+
+def seq_service_tick(parent,api,cancel,approved=False):
+    if approved is not True:
+        raise ValueError('SEQ_APPROVAL')
+    if cancel.is_set():
+        return ('STOPPED',0,'遠隔実行：停止')
+    parent=local_folder(str(parent))
+    history={}
+    raw=api(MAIL_GET)
+    _,remaining=seq_batch_partition(raw,history)
+    for batch in range(1,SEQ_SERVICE_BATCHES+1):
+        path=seq_batch_path(parent,batch)
+        if path.exists():
+            local_folder(str(path))
+        closed=path/SEQ_CLOSED
+        if closed.exists():
+            saved=resume_read(closed)
+            if (set(saved)!={'schema','session_id','messages'} or type(saved['schema']) is not int or saved['schema']!=1 or
+                    type(saved['messages']) is not list or len(saved['messages'])!=1+2*SEQ_LIMIT):
+                raise ValueError('SEQ_BATCH_CLOSE_SCHEMA')
+            fingerprints={}
+            for f in saved['messages']:
+                if (type(f) is not dict or set(f)!={'id','body_sha256'} or type(f['id']) is not int or f['id']<=0 or
+                        type(f['body_sha256']) is not str or not re.fullmatch('[0-9a-f]{64}',f['body_sha256']) or
+                        f['id'] in fingerprints or f['id'] in history):
+                    raise ValueError('SEQ_BATCH_CLOSE_SCHEMA')
+                fingerprints[f['id']]=f
+            old,remaining=seq_batch_partition(remaining,fingerprints)
+            if seq_batch_closed(path,old)!=saved:
+                raise ValueError('SEQ_BATCH_CLOSE_MISMATCH')
+            history.update(fingerprints)
+            continue
+        if any(seq_batch_path(parent,i).exists() for i in range(batch+1,SEQ_SERVICE_BATCHES+1)):
+            raise ValueError('SEQ_BATCH_LOCAL_GAP')
+        if cancel.is_set():
+            return ('STOPPED',(batch-1)*SEQ_LIMIT,'遠隔実行：停止')
+        if not path.exists():
+            path.mkdir()
+            local_folder(str(path))
+        # Do not start another batch if its nine comments cannot fit in
+        # the existing fixed PR mailbox. No pagination/issue creation yet.
+        if not (path/SEQ_FILE).exists() and len(raw)+1+2*SEQ_LIMIT>=100:
+            raise ValueError('SEQ_BATCH_MAIL_CAPACITY')
+        def scoped(endpoint,method='GET',body=None):
+            result=api(endpoint,method,body)
+            if endpoint==MAIL_GET and method=='GET':
+                return seq_batch_partition(result,history)[1]
+            return result
+        state,n,report=seq_tick(path,scoped,cancel,approved=True)
+        total=(batch-1)*SEQ_LIMIT+n
+        if state!='SAVED':
+            return state,total,report
+        # Seal only a fully observed completed batch; retain all files.
+        now=scoped(MAIL_GET)
+        record=seq_batch_closed(path,now)
+        followup_write_once(closed,record)
+        if resume_read(closed)!=record:
+            raise ValueError('SEQ_BATCH_CLOSE_MISMATCH')
+        return ('SAVED' if batch==SEQ_SERVICE_BATCHES else 'WAITING',total,
+                '遠隔人工実行 %d/%d / バッチ保存完了'%(total,SEQ_LIMIT*SEQ_SERVICE_BATCHES))
+    return ('SAVED',SEQ_LIMIT*SEQ_SERVICE_BATCHES,'遠隔人工実行：全バッチ完了 / 再計算なし')
+
+
+def seq_service_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_seconds=10,max_polls=180):
+    if approved is not True or type(wait_seconds) is not int or not 1<=wait_seconds<=10 or type(max_polls) is not int or not 1<=max_polls<=180:
+        raise ValueError('SEQ_SERVICE_LIMIT')
+    deadline=time.monotonic()+1800
+    count=0
+    for attempt in range(max_polls):
+        if cancel.is_set() or time.monotonic()>=deadline:
+            break
+        state,count,report=seq_service_tick(parent,api,cancel,approved=True)
+        notify(count,SEQ_LIMIT*SEQ_SERVICE_BATCHES)
+        if state!='WAITING':
+            return state,report
+        if attempt+1<max_polls and cancel.wait(wait_seconds):
+            break
+    return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔人工実行 %d/%d / 待受停止・保存済み結果は維持'%(count,SEQ_LIMIT*SEQ_SERVICE_BATCHES))
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -5219,6 +5420,73 @@ def plan_display(saved):
     return (plan_summary(saved)+'\n'+
             '\n'.join(label+'：'+obj[field] for field,label in zip(PLAN_FIELDS,labels))+
             '\n予算：%d分・最大%d比較\nデータ範囲：%s\n参照：%s'%(obj['budget_minutes'],obj['max_tests'],obj['data_scope'],', '.join(obj['prior_tasks']) or 'なし'))
+
+
+AUTO_REMOTE_FILE='remote_auto_permission.local.json'
+AUTO_REMOTE_SECONDS=86400
+AUTO_REMOTE_OPS=('adjacent-pair-missingness-v1','session-boundary-v1','horizon-completeness-v1','descriptive-pattern-v1')
+
+
+def auto_remote_record(now,nonce):
+    if type(now) is not int or now<1 or type(nonce) is not str or not re.fullmatch('[0-9a-f]{32}',nonce):
+        raise ValueError('AUTO_REMOTE_GRANT')
+    return {'schema':1,'scope':'SYNTHETIC_ONLY','grant_id':nonce,
+            'issued_utc':now,'expires_utc':now+AUTO_REMOTE_SECONDS,
+            'max_total_commands':12,'operations':list(AUTO_REMOTE_OPS),
+            'market_access':'LOCKED','holdout':'LOCKED'}
+
+
+def auto_remote_read(parent,now):
+    path=parent/AUTO_REMOTE_FILE
+    try:
+        grant=resume_read(path)
+    except FileNotFoundError:
+        return None
+    if grant=={'schema':1,'disabled':True}:
+        return None
+    if grant!=auto_remote_record(grant.get('issued_utc'),grant.get('grant_id')):
+        raise ValueError('AUTO_REMOTE_GRANT')
+    if tuple(SEQ_OPS)!=AUTO_REMOTE_OPS or SEQ_LIMIT*SEQ_SERVICE_BATCHES!=12:
+        raise ValueError('AUTO_REMOTE_SCOPE_CHANGED')
+    if type(now) is not int or not grant['issued_utc']<=now<grant['expires_utc']:
+        return None
+    return grant
+
+
+def auto_remote_save(parent,grant):
+    parent=local_folder(str(parent))
+    atomic(parent/AUTO_REMOTE_FILE,json.dumps(grant,sort_keys=True).encode('utf-8'))
+    if resume_read(parent/AUTO_REMOTE_FILE)!=grant:
+        raise ValueError('AUTO_REMOTE_SAVE')
+
+
+def auto_remote_enable(parent,now,approved=False):
+    if approved is not True:
+        raise ValueError('AUTO_REMOTE_APPROVAL')
+    if tuple(SEQ_OPS)!=AUTO_REMOTE_OPS or SEQ_LIMIT*SEQ_SERVICE_BATCHES!=12:
+        raise ValueError('AUTO_REMOTE_SCOPE_CHANGED')
+    grant=auto_remote_record(now,os.urandom(16).hex())
+    auto_remote_save(parent,grant)
+    return grant
+
+
+def auto_remote_disable(parent):
+    auto_remote_save(parent,{'schema':1,'disabled':True})
+
+
+def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
+    parent=local_folder(str(parent))
+    class Gate:
+        def is_set(self):
+            return cancel.is_set() or auto_remote_read(parent,now())!=grant
+    gate=Gate()
+    if grant is None or gate.is_set():
+        return ('STOPPED',0,'自動待受：許可なし・期限切れ・停止')
+    def guarded(endpoint,method='GET',body=None):
+        if gate.is_set():
+            raise ValueError('AUTO_REMOTE_STOP')
+        return api(endpoint,method,body)
+    return seq_service_tick(parent,guarded,gate,approved=True)
 
 
 def install_runner_controls(owner):
@@ -5254,6 +5522,9 @@ def install_runner_controls(owner):
         setattr(owner,attr,btn)
     for column in range(4):
         controls.columnconfigure(column,weight=1,uniform='research')
+    # Keep the auto-listener status/stop visible without crowding the report row.
+    owner.auto_remote_btn=ttk.Button(controls,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
+    owner.auto_remote_btn.grid(row=2,column=0,columnspan=4,sticky='ew',padx=2,pady=2)
     # A separate full-width row guarantees the report is right-aligned and
     # does not compete with any of the research or update controls.
     report_row=ttk.Frame(footer)
@@ -5281,7 +5552,113 @@ class DataDesktop(UpdateDesktop):
         super().__init__(*args, **kwargs)
         self.diag_results=queue.Queue()
         install_runner_controls(self)
+        self.remote_auto_blocked=False
+        self.remote_auto_cancel=None
         self.root.after(800,self.auto_diagnostics)
+        self.root.after(2000,self.auto_remote_poll)
+
+    def toggle_remote_auto(self):
+        if self.closing:
+            return
+        parent=Path(self.path).parent
+        try:
+            active=auto_remote_read(parent,int(time.time()))
+        except Exception:
+            active=True
+        if active:
+            self.remote_auto_blocked=True
+            if self.remote_auto_cancel is not None:
+                self.remote_auto_cancel.set()
+            try:
+                auto_remote_disable(parent)
+                self.auto_remote_btn.configure(text='自動待受 OFF')
+                self.log('自動待受：許可取消。再起動後も停止します。')
+            except Exception:
+                self.log('自動待受：許可の保存に失敗。今の起動中は停止。設定ファイルを確認してください。')
+            return
+        if self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        if not self.saved_token or self.token.get().strip()!=self.saved_token:
+            self.log('自動待受：既存の暗号化トークン保存を先に有効にしてください。')
+            return
+        if not messagebox.askyesno('自動待受の許可','起動・更新後も24時間以内、全履歴合計12件までの人工計算をPR #47から自動受信・返信します。市場・封印データは対象外。停止で取消できます。許可しますか？',parent=self.root):
+            return
+        try:
+            auto_remote_enable(parent,int(time.time()),approved=True)
+            self.remote_auto_blocked=False
+            self.auto_remote_btn.configure(text='自動待受 ON')
+            self.log('自動待受：許可保存。次回起動・更新でも期限内なら自動再開。')
+        except Exception:
+            self.log('自動待受：許可保存失敗。開始しません。')
+
+    def auto_remote_poll(self):
+        if self.closing:
+            return
+        def later():
+            if not self.closing:
+                self.root.after(10000,self.auto_remote_poll)
+        parent=Path(self.path).parent
+        try:
+            grant=auto_remote_read(parent,int(time.time()))
+        except Exception:
+            self.remote_auto_blocked=True
+            self.auto_remote_btn.configure(text='自動待受 異常停止')
+            later()
+            return
+        if grant is None or self.remote_auto_blocked:
+            self.auto_remote_btn.configure(text='自動待受 OFF')
+            later()
+            return
+        self.auto_remote_btn.configure(text='自動待受 ON')
+        if self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            later()
+            return
+        if not self.saved_token or self.token.get().strip()!=self.saved_token:
+            self.auto_remote_btn.configure(text='自動待受 認証待ち')
+            later()
+            return
+        token=self.saved_token
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        self.cancel=threading.Event()
+        cancel=self.cancel
+        self.remote_auto_cancel=cancel
+        results=queue.Queue()
+        def run():
+            try:
+                api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                results.put(auto_remote_tick(parent,api,cancel,grant))
+            except Exception:
+                results.put(('ERROR',0,'自動待受：異常停止。再送・再実行なし。'))
+        def poll():
+            try:
+                state,count,report=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.remote_auto_cancel=None
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            self.job_manager_btn.configure(state='normal')
+            if self.closing:
+                return
+            if state=='WAITING':
+                self.auto_remote_btn.configure(text='自動待受 %d/12'%count)
+            else:
+                self.remote_auto_blocked=True
+                try:
+                    auto_remote_disable(parent)
+                    self.auto_remote_btn.configure(text='自動待受 OFF')
+                except Exception:
+                    self.auto_remote_btn.configure(text='自動待受 異常停止')
+                    self.log('自動待受：許可取消の保存に失敗。今の起動中は停止。')
+                self.log(report)
+            later()
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
 
     def run_footer_probe(self):
         if self.closing or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
@@ -5869,12 +6246,19 @@ class DataDesktop(UpdateDesktop):
         self.root.after(150,poll)
 
     def start_remote_synthetic(self):
+        try:
+            if auto_remote_read(Path(self.path).parent,int(time.time())) is not None:
+                self.log('自動待受を有効にしています。手動待受は不要です。')
+                return
+        except Exception:
+            self.log('自動待受の許可状態を確認してください。')
+            return
         if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
             return
         token=self.get_token()
         if not token:
             return
-        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大10分・人工計算4件まで自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
+        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大30分・4件×3バッチの人工計算を自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
             return
         self.parquet_busy=True
         self.busy=True
@@ -5900,7 +6284,7 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                answer=seq_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
+                answer=seq_service_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
                 results.put(('done',answer))
             except Exception:
                 results.put(('done',('ERROR','遠隔実行停止：指示・権限・保存状態・PR #47を確認。自動再送なし。')))
