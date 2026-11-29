@@ -8,6 +8,8 @@ Research reproducible statistical properties of markets under explicit data lice
 
 ## Start here
 
+**Owner-mandated design and handoff contract:** [USER_AUTOMATION_CONTRACT.md (UX-01)](USER_AUTOMATION_CONTRACT.md). Zero required routine user interventions after approved setup; necessary scope/consent boundaries remain.
+
 - [ROADMAP.md](ROADMAP.md) — research gates and acceptance criteria.
 - [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) — software completion gates and priorities (separate from research).
 - [DEVELOPMENT_SPEC.md](DEVELOPMENT_SPEC.md) — software responsibilities, control, data boundary, and acceptance specification.

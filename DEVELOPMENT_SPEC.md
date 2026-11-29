@@ -1,5 +1,5 @@
 # Chappy Trading Lab ソフトウェア仕様
-Revision 2 | 2026-11-29 JST | [開発ロードマップ](DEVELOPMENT_ROADMAP.md) の受入契約案
+Revision 3 | 2026-11-29 JST | [開発ロードマップ](DEVELOPMENT_ROADMAP.md) の受入契約案
 本書は既存研究の権限を拡大しない。既存 [AUTONOMY_RULES.md](AUTONOMY_RULES.md)、[RESEARCH_CHARTER.md](RESEARCH_CHARTER.md)、[共有実行権](operations/LEASE_PROTOCOL.md)、[公開制限](operations/PUBLICATION.md) を優先する。
 
 ## 1. 役割と責務
@@ -55,3 +55,6 @@ Dゲートごとに条件・試験・実測証拠を記録。実機と模擬を�
 
 ## 10. 制御主体の互換性（Revision 2）
 研究ジョブの計画・実行状態は特定AI APIやHubの内部形式に依存させない。ChatGPTが既存の公開安全な通信を介して指示する場合と、Hubから指示する場合で同じ入力検証・永続受領証・停止条件を使う。ChatGPTのターン終了後もPCが許可範囲内の既受信指示を処理できることと、新しいAI判断が無人で続くことは区別する。D4/D5の人工開発はD2待ちにしない。
+
+## 11. UX-01 必須受入契約（オーナー指定）
+[USER_AUTOMATION_CONTRACT.md](USER_AUTOMATION_CONTRACT.md) を全変更・全担当・全引き継ぎに適用する。初回の許可範囲内では通常経路の必須ユーザー操作は0件。必要な新規承認と通常操作は分離する。同一範囲の更新/再起動/引き継ぎで許可・認証・保存済み結果を安全に復元し、追加ボタン・ログ貼付・個別仲介を要求しない。実機の証拠で操作件数を記録する。v0.8.45の初回設定は今回限りの例外で、未観測の許可を付与済みと扱わない。仕様や引き継ぎを変えてもUX-01を消さない。

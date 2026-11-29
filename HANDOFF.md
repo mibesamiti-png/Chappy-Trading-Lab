@@ -1,6 +1,9 @@
 # Handoff
 Revision 2 proposed in [draft PR #1](https://github.com/mibesamiti-png/Chappy-Trading-Lab/pull/1) | 2026-11-27 JST
 
+## Mandatory design contract (2026-11-29 owner direction)
+Read [USER_AUTOMATION_CONTRACT.md (UX-01)](USER_AUTOMATION_CONTRACT.md) before choosing the next action. Carry it into every new conversation, Work/Hub handoff and release review. v0.8.45 initial setup is the current one-time exception; valid consent is reused within its original bounds. No routine user button presses, log copying, repeated setup or AI mediation. Verify actual state through authorized tools first; when genuinely blocked, report the minimum necessary action and why. This does not override permission, research locks, publication, or the shared guard.
+
 ## What this invocation completed
 
 The initial main management documents and open claims were checked before computation. A later main addition of RESEARCH_CHARTER.md was read and reconciled; its intraday requirement received a separate frozen retrospective supplement before new comparisons. This run used a dedicated branch/draft PR and the shared coordination lease. Existing local research artifacts were reused. CTL-002 through CTL-005 have saved private audit, versioned protocols, daily-summary/intraday robustness results and decision checkpoints. Their detailed contents are not public or independently reviewed by Chat. No predictive-model escalation is authorized by those checkpoints.
