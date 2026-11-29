@@ -4114,6 +4114,178 @@ def critique_display(result):
             '\n改善案：'+obj['improvement'])
 
 
+
+REVISION_REQUEST_FILE='ctl_plan_revision_request_v1.json'
+REVISION_RESULT_FILE='ctl_plan_revision_result_v1.json'
+REVISION_REQUEST='CTL_PLAN_REVISION_REQUEST_V1\n'
+REVISION_RESULT='CTL_PLAN_REVISION_RESULT_V1\n'
+
+
+def revision_record(proposal_record,saved,crit):
+    cr=critique_record(proposal_record,saved)
+    if crit!=critique_evaluate(json.dumps(crit['response'],ensure_ascii=False),cr,saved):
+        raise ValueError('REVISION_CRITIQUE_MISMATCH')
+    if crit['state'] not in ('REVISION_REQUIRED','EVIDENCE_REQUIRED'):
+        raise ValueError('REVISION_NOT_REQUIRED')
+    digest=hashlib.sha256(json.dumps(crit['response'],sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+    return {'schema':1,'revision':1,'proposal_sha256':cr['proposal_sha256'],
+            'critique_sha256':digest,'proposal_request_id':cr['proposal_request_id'],
+            'critique_request_id':crit['response']['request_id'],'queue_sha256':cr['queue_sha256'],
+            'scope':'ONE_REVISION_ONLY'}
+
+
+def revision_template(record,proposal_record,crit):
+    axes=crit['response']['assessments']
+    return {'schema':1,'request_id':handoff_request_id(record),'revision':1,
+            'proposal_sha256':record['proposal_sha256'],'critique_sha256':record['critique_sha256'],
+            'proposal':plan_template(proposal_record),
+            'responses':{axis:'' for axis in PLAN_REVIEW_AXES if axes[axis]['status']!='supported'}}
+
+
+def revision_body(record,proposal_record,crit):
+    return (REVISION_REQUEST+'CTL 研究計画の改訂依頼（1回限定・実行禁止）\n'
+            'PR #47の元提案CTL_PLAN_PROPOSAL_V1と批判評価CTL_PLAN_CRITIQUE_RESULT_V1を照合。'
+            '元提案ID='+record['proposal_request_id']+' / 批判評価ID='+record['critique_request_id']+'\n'
+            '未確認・不合格の各項目に対応した改訂計画を最大1件提示。未解決なら未解決と記述し、解決できない場合はno_proposalで停止。'
+            '改訂は元提案と同じkind・data_scope、予算と比較回数は増やさない。研究の問い、方法、必要な証拠などに実質的な変更を加えること。'
+            'responsesの各値は対応策または未解決の理由を1行300文字以内で記載。独立した再評価を要する。'
+            '私有データ、研究数値、認証情報、実行コードの公開禁止。実行・承認・キュー変更・定期実行・封印アクセスは禁止。\n'
+            '次のマーカーとJSONのみ返信：\n'+REVISION_RESULT
+            +json.dumps(revision_template(record,proposal_record,crit),ensure_ascii=False,indent=2))
+
+
+def revision_evaluate(raw,record,proposal_record,saved,crit):
+    if type(raw) is not str or not 1<=len(raw)<=8192:
+        raise ValueError('REVISION_SIZE')
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out:
+                raise ValueError('REVISION_DUPLICATE_KEY')
+            out[key]=value
+        return out
+    obj=json.loads(raw,object_pairs_hook=unique)
+    template=revision_template(record,proposal_record,crit)
+    if (type(obj) is not dict or set(obj)!=set(template) or
+            any(type(obj[k]) is not type(template[k]) or obj[k]!=template[k] for k in ('schema','request_id','revision','proposal_sha256','critique_sha256'))):
+        raise ValueError('REVISION_IDENTITY')
+    responses=obj['responses']
+    if type(responses) is not dict or set(responses)!=set(template['responses']):
+        raise ValueError('REVISION_RESPONSES')
+    if any(type(v) is not str or not 1<=len(v)<=300 or v!=v.strip() or any(not c.isprintable() for c in v) for v in responses.values()):
+        raise ValueError('REVISION_RESPONSE_TEXT')
+    revised=plan_validate(json.dumps(obj['proposal'],ensure_ascii=False),proposal_record)
+    original=saved['proposal']
+    stopped=revised['kind']=='no_proposal'
+    if not stopped:
+        if (revised['kind']!=original['kind'] or revised['data_scope']!=original['data_scope'] or
+                revised['budget_minutes']>original['budget_minutes'] or revised['max_tests']>original['max_tests']):
+            raise ValueError('REVISION_SCOPE_OR_BUDGET')
+        if all(revised[k]==original[k] for k in PLAN_FIELDS):
+            raise ValueError('REVISION_UNCHANGED')
+    return {'schema':1,'response':obj,'state':'REVISION_STOP' if stopped else 'REASSESSMENT_REQUIRED',
+            'provenance':'UNVERIFIED_AI_REVISION_NOT_REASSESSED',
+            'research_access':'LOCKED','holdout':'LOCKED','dispatch':'NOT_AUTHORIZED'}
+
+
+def revision_saved(parent,record,proposal_record,saved,crit):
+    path=parent/REVISION_RESULT_FILE
+    if not path.exists():
+        return None
+    result=resume_read(path)
+    if result!=revision_evaluate(json.dumps(result['response'],ensure_ascii=False),record,proposal_record,saved,crit):
+        raise ValueError('REVISION_SAVED_MISMATCH')
+    return result
+
+
+def revision_scan(comments,record,proposal_record,saved,crit):
+    cr=critique_record(proposal_record,saved)
+    req,remote=critique_scan(comments,cr,saved,proposal_record)
+    if req is None or remote!=crit:
+        raise ValueError('REVISION_REMOTE_CRITIQUE_MISMATCH')
+    ids=[c['id'] for c in comments if c['body'].startswith(CRITIQUE_RESULT)]
+    requests=[]
+    results=[]
+    for c in comments:
+        body=c['body']
+        if not body.startswith((REVISION_REQUEST,REVISION_RESULT)):
+            continue
+        if (c.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>9000):
+            raise ValueError('REVISION_MAIL_AUTHOR')
+        if body.startswith(REVISION_REQUEST):
+            if body!=revision_body(record,proposal_record,crit) or len(ids)!=1 or c['id']<=ids[0]:
+                raise ValueError('REVISION_REQUEST_MISMATCH')
+            requests.append(c['id'])
+        else:
+            results.append((c['id'],revision_evaluate(body[len(REVISION_RESULT):],record,proposal_record,saved,crit)))
+    if len(requests)>1 or len(results)>1 or (results and (not requests or results[0][0]<=requests[0])):
+        raise ValueError('REVISION_MAIL_AMBIGUOUS')
+    return requests[0] if requests else None,results[0][1] if results else None
+
+
+def revision_context(parent,proposal_record):
+    if resume_read(parent/PLAN_REQUEST_FILE)!=proposal_record:
+        raise ValueError('REVISION_STALE_PROPOSAL')
+    saved=plan_saved(parent,proposal_record)
+    if saved is None:
+        raise ValueError('REVISION_NO_PROPOSAL')
+    cr=critique_record(proposal_record,saved)
+    if resume_read(parent/CRITIQUE_REQUEST_FILE)!=cr:
+        raise ValueError('REVISION_STALE_CRITIQUE')
+    crit=critique_saved(parent,cr,saved)
+    if crit is None:
+        raise ValueError('REVISION_NO_CRITIQUE')
+    return saved,crit,revision_record(proposal_record,saved,crit)
+
+
+def revision_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('REVISION_APPROVAL')
+    parent=local_folder(str(parent))
+    proposal_record=plan_record(job_fetch(api))
+    saved,crit,record=revision_context(parent,proposal_record)
+    path=parent/REVISION_REQUEST_FILE
+    issued=path.exists()
+    if issued and resume_read(path)!=record:
+        raise ValueError('REVISION_STALE_REQUEST')
+    if not issued and ((parent/REVISION_RESULT_FILE).exists() or action!='send'):
+        raise ValueError('REVISION_NO_REQUEST')
+    prior=revision_saved(parent,record,proposal_record,saved,crit)
+    if prior is not None:
+        return ('SAVED','改訂計画：'+prior['state']+' / 実行不可')
+    request_id,result=revision_scan(api(MAIL_GET),record,proposal_record,saved,crit)
+    if not issued and request_id is not None:
+        raise ValueError('REVISION_REMOTE_ORPHAN')
+    if plan_record(job_fetch(api))!=proposal_record or revision_context(parent,proposal_record)!=(saved,crit,record):
+        raise ValueError('REVISION_STATE_CHANGED')
+    if action=='receive':
+        if result is None:
+            return ('WAITING','改訂計画の回答待ち')
+        followup_write_once(parent/REVISION_RESULT_FILE,result)
+        if revision_saved(parent,record,proposal_record,saved,crit)!=result:
+            raise ValueError('REVISION_SAVED_MISMATCH')
+        return ('SAVED','改訂計画：'+result['state']+' / 実行不可')
+    if request_id is not None:
+        return ('SENT','改訂依頼は送信済み / 1回限定')
+    if not issued:
+        followup_write_once(path,record)
+    response=api(MAIL_POST,'POST',{'body':revision_body(record,proposal_record,crit)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('REVISION_POST_UNCERTAIN')
+    seen,_=revision_scan(api(MAIL_GET),record,proposal_record,saved,crit)
+    if seen!=response['id']:
+        raise ValueError('REVISION_POST_UNCERTAIN')
+    return ('SENT','改訂依頼を送信 / 1回限定 / 研究未実行')
+
+
+def revision_display(result):
+    obj=result['response']
+    return ('改訂計画：'+result['state']+' / 未検証・実行不可\n'+
+            plan_display(plan_evaluate(obj['proposal']))+'\n'+
+            '\n'.join(axis+'：'+value for axis,value in obj['responses'].items()))
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4429,6 +4601,27 @@ class DataDesktop(UpdateDesktop):
                         if not ci:
                             raise ValueError('CRITIQUE_NO_REQUEST')
                         ttk.Button(critique_bar,text='AI批判評価・改善案（未検証）',command=lambda:messagebox.showinfo('AI批判評価',critique_display(cs),parent=win)).pack(side='left')
+                        if cs['state'] in ('REVISION_REQUIRED','EVIDENCE_REQUIRED'):
+                            rv=revision_record(pr,ps,cs)
+                            rp=parent/REVISION_REQUEST_FILE
+                            ri=rp.exists()
+                            if ri and resume_read(rp)!=rv:
+                                raise ValueError('REVISION_STALE_REQUEST')
+                            rs=revision_saved(parent,rv,pr,ps,cs)
+                            revision_bar=ttk.Frame(pane)
+                            revision_bar.pack(fill='x',pady=4)
+                            if rs is not None:
+                                if not ri:
+                                    raise ValueError('REVISION_NO_REQUEST')
+                                ttk.Button(revision_bar,text='改訂計画・対応内容（未検証）',command=lambda:messagebox.showinfo('改訂計画',revision_display(rs),parent=win)).pack(side='left')
+                            else:
+                                def revise(action):
+                                    detail=('公開PR #47へ元提案と批判評価のIDのみを含む固定依頼を送信します。' if action=='send' else '改訂計画を受信・保存します。')
+                                    if messagebox.askyesno('計画改訂（1回限定）',detail+' 研究実行は行いません。',parent=win):
+                                        close()
+                                        self.exchange_job_mail('revision_'+action)
+                                ttk.Button(revision_bar,text='AIに計画改訂を依頼（1回）',command=lambda:revise('send')).pack(side='left',padx=4)
+                                ttk.Button(revision_bar,text='改訂計画を受信',command=lambda:revise('receive'),state='normal' if ri else 'disabled').pack(side='left',padx=4)
                     else:
                         def critique_action(action):
                             detail=('公開PR #47に提案IDと固定評価依頼を送信します。ローカル評価や研究データは送信しません。' if action=='send' else '公開PR #47から未検証のAI評価・改善案を受信します。')
@@ -4593,7 +4786,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action.startswith('critique_'):
+                if action.startswith('revision_'):
+                    results.put(revision_exchange(parent,api,action[len('revision_'):],approved=True))
+                elif action.startswith('critique_'):
                     results.put(critique_exchange(parent,api,action[len('critique_'):],approved=True))
                 elif action.startswith('plan_'):
                     results.put(plan_exchange(parent,api,action[len('plan_'):],approved=True))
