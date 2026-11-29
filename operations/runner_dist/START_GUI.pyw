@@ -3043,6 +3043,92 @@ def ctl001_startup_text(report):
             ' / 元Workとの同一性・研究ライブラリ・独立AI未確認 / 研究ロック中')
 
 
+CTL001_DEP_FILE='ctl001_runtime_dependencies.local.json'
+CTL001_DEP_KEYS=('sqlite','numpy','pandas','pyarrow','exchange_calendars')
+CTL001_DEP_WORKER=r'''
+import contextlib
+import importlib
+import json
+import os
+import sqlite3
+
+def probe(name):
+    try:
+        if name=='sqlite':
+            with contextlib.closing(sqlite3.connect(':memory:')) as db:
+                ok=db.execute('SELECT 2+3').fetchone()==(5,)
+        else:
+            mod=importlib.import_module(name)
+            if name=='numpy':
+                ok=int(mod.array([2,3]).sum())==5
+            elif name=='pandas':
+                ok=int(mod.Series([2,3]).sum())==5
+            elif name=='pyarrow':
+                ok=mod.array([2,3]).to_pylist()==[2,3]
+            elif name=='exchange_calendars':
+                cal=mod.get_calendar('XNYS',start='2025-01-02',end='2025-01-10')
+                ok=bool(cal.is_session('2025-01-06')) and not bool(cal.is_session('2025-01-05'))
+            else:
+                ok=False
+        return 'PASS' if ok else 'FAIL_OPERATION'
+    except ModuleNotFoundError as exc:
+        return 'NOT_INSTALLED' if exc.name==name else 'FAIL_IMPORT'
+    except PermissionError:
+        return 'FAIL_PERMISSION'
+    except (ImportError,OSError):
+        return 'FAIL_IMPORT'
+    except Exception:
+        return 'FAIL_OPERATION'
+
+# Suppress dependency output; never export exception strings, paths or versions.
+with open(os.devnull,'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+    result={name:probe(name) for name in ('sqlite','numpy','pandas','pyarrow','exchange_calendars')}
+print(json.dumps(result,sort_keys=True))
+'''
+CTL001_DEP_CODES=('PASS','NOT_INSTALLED','FAIL_IMPORT','FAIL_PERMISSION','FAIL_OPERATION',
+                  'FAIL_TIMEOUT','FAIL_IO','FAIL_RECEIPT')
+
+
+def ctl001_dependency_snapshot(parent):
+    parent=local_folder(str(parent))
+    checks=dict.fromkeys(CTL001_DEP_KEYS,'FAIL_IO')
+    base=Path(sys.executable)
+    if base.name.lower()=='pythonw.exe':
+        base=base.with_name('python.exe')
+    try:
+        if not base.is_file():
+            raise FileNotFoundError()
+        raw=parquet_command(base,['-B','-c',CTL001_DEP_WORKER],parent,45,capture=True)
+        try:
+            if len(raw)>4096:
+                raise ValueError('CTL001_DEP_SIZE')
+            obj=json.loads(raw)
+            if (type(obj) is not dict or set(obj)!=set(CTL001_DEP_KEYS) or
+                    any(type(v) is not str or v not in CTL001_DEP_CODES[:5] for v in obj.values())):
+                raise ValueError('CTL001_DEP_FORMAT')
+            checks=obj
+        except (ValueError,TypeError,UnicodeError,RecursionError):
+            checks=dict.fromkeys(CTL001_DEP_KEYS,'FAIL_RECEIPT')
+    except subprocess.TimeoutExpired:
+        checks=dict.fromkeys(CTL001_DEP_KEYS,'FAIL_TIMEOUT')
+    except (OSError,subprocess.CalledProcessError):
+        pass
+    report={'schema':1,'scope':'RUNNER_BASE_ISOLATED_INTERPRETER_ONLY',
+            'checks':checks,'work_environment':'UNVERIFIED','research_access':'LOCKED',
+            'holdout':'LOCKED','market_member_reads':0}
+    dest=parent/CTL001_DEP_FILE
+    atomic(dest,json.dumps(report,sort_keys=True).encode('utf-8'))
+    if resume_read(dest)!=report:
+        raise ValueError('CTL001_DEP_SAVE')
+    return report
+
+
+def ctl001_dependency_text(report):
+    return ('CTL-001 起動Pythonの人工ライブラリ検査：'+
+            ' / '.join(k+' '+report['checks'][k] for k in CTL001_DEP_KEYS)+
+            ' / 元Work環境は未確認・研究ロック中')
+
+
 def ctl001_startup_save(parent):
     parent=local_folder(str(parent))
     report=ctl001_local_snapshot(parent)
@@ -6535,7 +6621,9 @@ class DataDesktop(UpdateDesktop):
         results=queue.Queue()
         def run():
             try:
-                results.put(ctl001_startup_text(ctl001_startup_save(parent)))
+                local=ctl001_startup_text(ctl001_startup_save(parent))
+                deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
+                results.put(local+'\n'+deps)
             except Exception:
                 results.put('CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中')
         def poll():
