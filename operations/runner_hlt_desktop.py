@@ -1,0 +1,183 @@
+"""Thin DataDesktop binding for the existing HLT host and finite synthetic kernel."""
+import hashlib
+import os
+import threading
+from pathlib import Path
+from runner_job_controller import _directory, _read, _once
+import runner_synthetic_cycles as cycles
+import runner_hlt_journal as journal
+import runner_hlt_pairing as pairing
+from runner_hlt_wire import digest
+from runner_hlt_lifecycle import ListenerLifecycle
+
+CONSENT = 'hlt_desktop_consent.local.json'
+SETUP = 'hlt_setup_claim.local.json'
+PORT = 47831
+
+class PairingVault:
+    """Reuse installed vault.dpapi/atomic; its token-only Vault rejects JSON."""
+    def __init__(self, path):
+        self.path = Path(path)
+    def save(self, raw):
+        from vault import dpapi, atomic
+        pairing._record(__import__('json').loads(raw))
+        atomic(self.path, dpapi(raw.encode('utf-8'), True))
+    def load(self):
+        from vault import dpapi
+        with self.path.open('rb') as f:
+            data = f.read(16385)
+        if not 1 <= len(data) <= 16384:
+            raise ValueError('HLT_PAIRING_SIZE')
+        raw = dpapi(data, False).decode('utf-8')
+        pairing._record(__import__('json').loads(raw))
+        return raw
+
+def auth_digest(token):
+    if type(token) is not str or not token:
+        raise ValueError('HLT_SAVED_AUTH')
+    return hashlib.sha256(('hlt-desktop-auth-v1\0' + token).encode()).hexdigest()
+
+def provision(root, runtime, queue_record, token, *, now, approved=False, port=PORT,
+              vault_factory=PairingVault):
+    if approved is not True:
+        raise ValueError('HLT_SETUP_APPROVAL')
+    root = _directory(root)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('HLT_PORT')
+    auth = auth_digest(token)
+    names = (SETUP, CONSENT, cycles.SESSION, cycles.REVOKED, journal.NAME, pairing.NAME)
+    if any(os.path.lexists(root / n) for n in names):
+        raise FileExistsError('HLT_SETUP_ALREADY_BOUND')
+    # A partial setup is review-only; startup never fills or resets it.
+    _once(root / SETUP, {'schema':1, 'scope':pairing.SCOPE})
+    sid, pid = os.urandom(16).hex(), os.urandom(16).hex()
+    session = cycles.create_session(root, sid, now, 1800, queue_record, approved=True)
+    journal.provision(root, pid, sid, 40)
+    record = dict(schema=1, app='Chappy-Trading-Lab', scope=pairing.SCOPE,
+                  port=port, pairing_id=pid, session_id=sid, key_hex=os.urandom(32).hex())
+    pairing.provision(root, vault_factory, record, approved=True)
+    _once(root / CONSENT, dict(schema=1, scope=pairing.SCOPE,
+          session_sha256=digest(session), auth_sha256=auth))
+    return root / pairing.NAME
+
+def consent_valid(root, session, token):
+    expected = dict(schema=1, scope=pairing.SCOPE,
+                    session_sha256=digest(session), auth_sha256=auth_digest(token))
+    return _read(Path(root) / CONSENT) == expected
+
+class DesktopLink:
+    """GUI thread owns flags; HTTP workers use immutable consent and live booleans."""
+    def __init__(self, owner, runtime, *, vault_factory=PairingVault, now=None):
+        import time
+        self.owner, self.runtime = owner, runtime
+        self.root = _directory(Path(owner.path).parent)
+        self.vault_factory = vault_factory
+        self.now = now or (lambda:int(time.time()))
+        self.lifecycle = None
+        self.attempted = False
+        self.blocked = False
+        self.auth_valid = False
+        self.expected_token = None
+        self.status = '未設定 / 研究ロック中'
+        self.reserved = False
+        self.cancel = threading.Event()
+
+    def idle(self):
+        o = self.owner
+        return not (o.busy or o.resident or o.parquet_busy or o.catalog_busy or
+                    o.folder_dialog is not None or o.closing)
+
+    def live(self, session):
+        o = self.owner
+        return (self.auth_valid and not self.blocked and not o.closing and
+                o.saved_token == self.expected_token and
+                consent_valid(self.root, session, o.saved_token))
+
+    def poll(self):
+        o = self.owner
+        # Read Tk state on its owning thread, never in an HTTP callback.
+        self.auth_valid = bool(o.saved_token) and o.token.get().strip() == o.saved_token
+        if self.lifecycle is not None:
+            if self.lifecycle.drained():
+                self.lifecycle = None
+                if self.reserved:
+                    o.busy = o.parquet_busy = False
+                    self.reserved = False
+                    o.buttons()
+                return
+            try:
+                host = self.lifecycle.host
+                snapshot = host._snapshot()
+                if not host._authorized() or snapshot['state'] in ('COMPLETE','STOPPED'):
+                    self.status = snapshot['reason'] or '権限終了 / 保存済み結果保持'
+                    self.shutdown()
+                else:
+                    counters = journal.status(self.root, host.pairing_id, host.session_id)
+                    self.status = '接続待受 / 通信 %d/40 / 人工サイクル %s/2' % (
+                        counters['next_seq']-1,
+                        snapshot['completed_cycles'] if snapshot['completed_cycles'] is not None else '—')
+            except Exception:
+                self.blocked = True
+                self.status = '記録要確認 / 自動再実行なし'
+                self.shutdown()
+            return
+        if self.attempted or self.blocked or not self.idle():
+            return
+        self.attempted = True
+        try:
+            record = pairing.load(self.root, self.vault_factory)
+            if record is None:
+                if os.path.lexists(self.root / SETUP):
+                    raise ValueError('HLT_SETUP_INCOMPLETE')
+                return
+            session = _read(self.root / cycles.SESSION)
+            self.expected_token = o.saved_token
+            if not self.live(session):
+                raise ValueError('HLT_DESKTOP_AUTHORITY')
+            if (os.path.lexists(self.root / cycles.REVOKED) or
+                    not session['issued'] <= self.now() < session['expires']):
+                self.status = '取消・期限外 / 結果と上限保持'
+                return
+            restored = pairing.restore_host(self.root, self.vault_factory, self.runtime,
+                now=self.now, execution_allowed=self.live, context_allowed=self.live,
+                execution_lock=o.runner_execution_lock, cancel=self.cancel,
+                app_version=self.runtime['VERSION'])
+            host, port = restored
+            if host._snapshot()['state'] in ('COMPLETE','STOPPED'):
+                self.status = '終了済み / 保存済み結果保持'
+                return
+            lifecycle = ListenerLifecycle(host, port)
+            # Exclude the existing desktop jobs and updater for the entire listener lifetime.
+            o.busy = o.parquet_busy = True
+            self.reserved = True
+            o.buttons()
+            self.lifecycle = lifecycle
+            lifecycle.start()
+            self.status = 'Hub接続待受 / 人工専用 / 研究ロック中'
+        except Exception:
+            self.blocked = True
+            self.status = '接続設定・認証・保存記録を要確認'
+            if self.lifecycle is not None:
+                self.shutdown()
+            elif self.reserved:
+                o.busy = o.parquet_busy = False
+                self.reserved = False
+                o.buttons()
+
+    def blocks_update(self):
+        return self.reserved or (self.lifecycle is not None and self.lifecycle.blocks_update())
+
+    def shutdown(self):
+        # Exit/update preserves the grant. The next process must restore exact records.
+        self.cancel.set()
+        if self.lifecycle is not None:
+            self.lifecycle.begin_drain()
+
+    def stop(self):
+        # Owner stop is persistent and distinct from a normal application close.
+        self.blocked = True
+        self.cancel.set()
+        if os.path.lexists(self.root / cycles.SESSION):
+            cycles.revoke(self.root)
+        self.status = '取消済み / 保存済み結果保持'
+        self.shutdown()

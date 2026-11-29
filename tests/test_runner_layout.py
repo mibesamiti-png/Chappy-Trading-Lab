@@ -32,11 +32,11 @@ class LayoutTests(unittest.TestCase):
         owner.root=root
         calls=[]
         methods=('configure_folders','run_research_probe','run_ohlcv_probe','configure_parquet',
-                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics')
+                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings')
         for name in methods:
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
-        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn')
+        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn')
         for geometry in ('640x480','1000x600','640x480'):
             root.geometry(geometry)
             root.update()
@@ -66,5 +66,28 @@ class LayoutTests(unittest.TestCase):
         self.check_layout('pack')
     def test_gridded_desktop(self):
         self.check_layout('grid')
+    def test_packaged_desktop_initializes_without_missing_imports(self):
+        import subprocess,sys
+        code='''import sys,tempfile,tkinter as tk
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+module=SourceFileLoader("packaged_fixture",sys.argv[1]).load_module()
+with tempfile.TemporaryDirectory() as tmp:
+    root=tk.Tk()
+    root.withdraw()
+    app=module.DataDesktop(root,Path(tmp)/"existing.sqlite")
+    root.update_idletasks()
+    assert app.hlt_link is not None
+    assert app.hlt_modules["runner_hlt_desktop"]
+    assert not app.hlt_link.blocks_update()
+    root.destroy()
+print("HLT_DESKTOP_START_PASS")
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('HLT_DESKTOP_START_PASS',result.stdout)
+
 if __name__=='__main__':
     unittest.main()
