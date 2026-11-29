@@ -16,7 +16,7 @@ NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runn
          'runner_continuation_runtime', 'runner_local_cycle_adapter',
          'runner_hlt_wire', 'runner_hlt_journal', 'runner_hlt_rpc', 'runner_hlt_http',
          'runner_hlt_host', 'runner_hlt_lifecycle', 'runner_hlt_pairing',
-         'runner_hlt_desktop')
+         'runner_hlt_desktop', 'runner_migration_preflight')
 
 
 def block():
