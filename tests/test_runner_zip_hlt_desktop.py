@@ -257,7 +257,7 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse((self.root/cycles.REVOKED).exists())
         # Exact same port and pairing; no new setup, no clock or budget reset.
         restored=self.link();restored.poll();self.addCleanup(lambda:self.drain(restored))
-        self.assertTrue(restored.blocks_update(),restored.status)
+        self.assertTrue(restored.blocks_update() and not restored.blocked,restored.status)
         status=http(request('status'))
         self.assertTrue(status['authorized'])
         self.assertEqual(status['next_seq'],2)
