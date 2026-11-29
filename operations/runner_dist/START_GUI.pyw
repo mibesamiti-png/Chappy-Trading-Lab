@@ -5821,6 +5821,77 @@ def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
     return seq_service_tick(parent,guarded,gate,approved=True)
 
 
+def continuation_modules():
+    """Load only the reviewed sources embedded in this signed release.
+
+    Imports between bundled modules stay local, without sys.path installation
+    or sys.modules replacement. No code is received from the mailbox.
+    """
+    import builtins
+    import types
+    modules={}
+    def bundled_import(name,globals=None,locals=None,fromlist=(),level=0):
+        if level==0 and name in modules:
+            return modules[name]
+        return builtins.__import__(name,globals,locals,fromlist,level)
+    for name,source in CONTINUATION_SOURCES.items():
+        module=types.ModuleType(name)
+        module.__dict__['__builtins__']=dict(vars(builtins),__import__=bundled_import)
+        exec(compile(source,'<signed-runner/'+name+'>','exec'),module.__dict__)
+        modules[name]=module
+    return modules
+
+
+def continuation_read(parent,now):
+    modules=continuation_modules()
+    windows=modules['runner_job_windows']
+    files=modules['runner_job_controller']
+    parent=files._directory(parent)
+    if not os.path.lexists(parent/windows.GRANT) or os.path.lexists(parent/windows.REVOKED):
+        return None
+    grant=files._read(parent/windows.GRANT)
+    if type(grant) is not dict or type(grant.get('issued')) is not int or type(grant.get('expires')) is not int:
+        raise ValueError('CONTINUATION_GRANT')
+    expected=windows._record(grant.get('grant_id'),grant['issued'],grant['expires']-grant['issued'],
+                             grant.get('windows'),grant.get('previous_sha256'))
+    if grant!=expected or type(now) is not int:
+        raise ValueError('CONTINUATION_GRANT')
+    return grant if grant['issued']<=now<grant['expires'] else None
+
+
+def continuation_stop(parent):
+    modules=continuation_modules()
+    windows=modules['runner_job_windows']
+    files=modules['runner_job_controller']
+    parent=files._directory(parent)
+    if os.path.lexists(parent/windows.GRANT):
+        windows.revoke(parent,files._read(parent/windows.GRANT))
+
+
+def continuation_enable(parent,api,now,approved=False):
+    # A single explicit new-scope consent, never an implicit legacy reset.
+    if approved is not True:
+        raise ValueError('CONTINUATION_APPROVAL')
+    modules=continuation_modules()
+    windows=modules['runner_job_windows']
+    # Reuse the real queue/lease policy validation before saving a grant.
+    seq_record(job_fetch(api),'a'*32,list(SEQ_OPS))
+    return windows.create_grant(parent,api(MAIL_GET),os.urandom(16).hex(),now,86400,2,
+        approved=True,closed=seq_batch_closed,partition=seq_batch_partition,batch_path=seq_batch_path)
+
+
+def continuation_host_tick(parent,api,cancel,lock,authorized,now=lambda:int(time.time())):
+    modules=continuation_modules()
+    state,count=modules['runner_continuation_runtime'].runner_tick(parent,globals(),
+        api=api,cancel=cancel,now=now,authorized=authorized,execution_lock=lock)
+    return state,count,'追加人工許可枠：'+state+' / 完了 '+str(count if count is not None else 0)+' / 研究ロック中'
+
+
+# BEGIN REVIEWED CONTINUATION BUNDLE
+CONTINUATION_SOURCES = {'runner_job_plan': '"""Finite, controller-neutral planning over an existing validated V2 session.\nNo network, execution, credentials, private data or authority grants.\n"""\nimport json\nimport re\n\n\nOPS = (\'adjacent-pair-missingness-v1\', \'session-boundary-v1\',\n       \'horizon-completeness-v1\', \'descriptive-pattern-v1\')\n\n\ndef _int(value, low, high):\n    return type(value) is int and low <= value <= high\n\n\ndef build_plan(record, steps, issued, seconds, *, parse, digest):\n    if (type(record) is not dict or not _int(record.get(\'schema\'), 2, 2) or\n            record.get(\'operation\') != \'SEQUENTIAL_SYNTHETIC\' or\n            record.get(\'scope\') != \'SYNTHETIC_ONLY\' or\n            record.get(\'market_access\') != \'LOCKED\' or record.get(\'holdout\') != \'LOCKED\' or\n            type(record.get(\'session_id\')) is not str or not re.fullmatch(r\'[0-9a-f]{32}\', record[\'session_id\']) or\n            type(record.get(\'queue_sha256\')) is not str or not re.fullmatch(r\'[0-9a-f]{64}\', record[\'queue_sha256\']) or\n            type(record.get(\'operations\')) is not list or tuple(record[\'operations\']) not in (OPS[:3], OPS) or\n            not _int(record.get(\'max_commands\'), 4, 4)):\n        raise ValueError(\'PLAN_SESSION\')\n    if not _int(issued, 1, 2**53-1) or not _int(seconds, 1, 600):\n        raise ValueError(\'PLAN_BUDGET\')\n    if type(steps) is not list or not 1 <= len(steps) <= 4:\n        raise ValueError(\'PLAN_LENGTH\')\n    clean = []\n    for n, step in enumerate(steps, 1):\n        if type(step) is not dict or set(step) != {\'operation\', \'parameters\'}:\n            raise ValueError(\'PLAN_STEP\')\n        cmd = dict(schema=2, session_id=record[\'session_id\'], queue_sha256=record[\'queue_sha256\'],\n                   sequence=n, previous_result_sha256=None if n == 1 else \'0\'*64, **step)\n        parsed = parse(json.dumps(cmd, allow_nan=False), record, n, cmd[\'previous_result_sha256\'])\n        clean.append({k: parsed[k] for k in (\'operation\', \'parameters\')})\n    if len({digest(step) for step in clean}) != len(clean):\n        raise ValueError(\'PLAN_DUPLICATE_STEP\')\n    plan = dict(schema=1, scope=\'SYNTHETIC_ONLY\', session_id=record[\'session_id\'],\n                queue_sha256=record[\'queue_sha256\'], issued=issued, expires=issued+seconds,\n                steps=clean, ready_sha256=digest(record))\n    return dict(plan, plan_sha256=digest(plan))\n\n\ndef next_action(plan, record, comments, now, *, parse, scan, digest):\n    if type(plan) is not dict or not _int(plan.get(\'issued\'), 1, 2**53-1) or not _int(plan.get(\'expires\'), 2, 2**53+600):\n        raise ValueError(\'PLAN_FORMAT\')\n    expected = build_plan(record, plan.get(\'steps\'), plan[\'issued\'], plan[\'expires\']-plan[\'issued\'], parse=parse, digest=digest)\n    if digest(plan) != digest(expected):\n        raise ValueError(\'PLAN_CHANGED\')\n    if not _int(now, plan[\'issued\'], plan[\'expires\']-1):\n        return {\'state\': \'STOPPED\', \'reason\': \'PLAN_EXPIRED_OR_CLOCK\', \'command\': None}\n    ready, commands, replies = scan(comments, record)\n    if ready is None:\n        return {\'state\': \'WAIT_READY\', \'command\': None}\n    if len(commands) > len(plan[\'steps\']) or len(replies) > len(commands) or len(commands)-len(replies) > 1:\n        raise ValueError(\'PLAN_HISTORY\')\n    for index, (_, command) in enumerate(commands):\n        if {k: command[k] for k in (\'operation\', \'parameters\')} != plan[\'steps\'][index]:\n            raise ValueError(\'PLAN_HISTORY_CHANGED\')\n    if len(commands) != len(replies):\n        return {\'state\': \'WAIT_RESULT\', \'command\': None}\n    if len(replies) == len(plan[\'steps\']):\n        return {\'state\': \'COMPLETE\', \'command\': None}\n    previous = digest(replies[-1][1]) if replies else None\n    cmd = dict(schema=2, session_id=record[\'session_id\'], queue_sha256=record[\'queue_sha256\'],\n               sequence=len(replies)+1, previous_result_sha256=previous, **plan[\'steps\'][len(replies)])\n    cmd = parse(json.dumps(cmd, allow_nan=False), record, len(replies)+1, previous)\n    return {\'state\': \'PROPOSE_COMMAND\', \'command\': cmd}\n', 'runner_job_controller': '"""One bounded controller tick over V2. Transport/approval are injected.\nNever import an AI SDK, open market files, or acquire research rights.\n"""\nimport json\nimport os\nfrom pathlib import Path\nimport stat\n\nfrom runner_job_plan import next_action\n\nREADY=\'CTL_REMOTE_SEQUENCE_READY_V2\\n\'\nCOMMAND=\'CTL_REMOTE_SEQUENCE_COMMAND_V2\\n\'\nRESULT=\'CTL_REMOTE_SEQUENCE_RESULT_V2\\n\'\n\n\ndef session_comments(comments, record, *, scan, max_sessions=3):\n    """Validate every visible earlier complete session; never skip unknown history."""\n    if type(max_sessions) is not int or max_sessions not in (3,6,9):\n        raise ValueError(\'CONTROLLER_SESSION_LIMIT\')\n    if type(comments) is not list or len(comments)>=100:\n        raise ValueError(\'CONTROLLER_MAIL_LIMIT\')\n    batches=[]\n    last=0\n    seen=set()\n    for item in comments:\n        if (type(item) is not dict or type(item.get(\'id\')) is not int or\n                item[\'id\']<=last or type(item.get(\'body\')) is not str):\n            raise ValueError(\'CONTROLLER_MAIL_ORDER\')\n        last=item[\'id\']\n        body=item[\'body\']\n        if body.startswith(READY):\n            try:\n                rec=json.loads(body.split(\'\\n\',2)[1])\n                nonce=rec[\'session_id\']\n            except (ValueError,KeyError,TypeError,IndexError):\n                raise ValueError(\'CONTROLLER_READY\')\n            if type(nonce) is not str or nonce in seen or len(batches)>=max_sessions:\n                raise ValueError(\'CONTROLLER_SESSIONS\')\n            seen.add(nonce)\n            batches.append((rec,[item]))\n        elif body.startswith((COMMAND,RESULT)):\n            if not batches:\n                raise ValueError(\'CONTROLLER_ORPHAN\')\n            batches[-1][1].append(item)\n    if not batches:\n        return []\n    for rec,items in batches[:-1]:\n        ready,cmds,replies=scan(items,rec)\n        if ready is None or len(cmds)!=4 or len(replies)!=4:\n            raise ValueError(\'CONTROLLER_PRIOR_INCOMPLETE\')\n    rec,items=batches[-1]\n    if rec!=record:\n        raise ValueError(\'CONTROLLER_STALE_SESSION\')\n    scan(items,record)\n    return items\n\n\ndef _read(path):\n    info=path.lstat()\n    if not stat.S_ISREG(info.st_mode) or path.is_symlink() or getattr(info,\'st_file_attributes\',0)&0x400:\n        raise ValueError(\'CONTROLLER_FILE\')\n    with path.open(\'rb\') as f:\n        raw=f.read(8193)\n    if len(raw)>8192:\n        raise ValueError(\'CONTROLLER_SIZE\')\n    return json.loads(raw)\n\n\ndef _once(path,value):\n    raw=json.dumps(value,sort_keys=True,ensure_ascii=True,allow_nan=False).encode()\n    if len(raw)>8192:\n        raise ValueError(\'CONTROLLER_SIZE\')\n    with path.open(\'xb\') as f:\n        f.write(raw)\n        f.flush()\n        os.fsync(f.fileno())\n\n\ndef _directory(path):\n    path=Path(path)\n    if not path.is_absolute() or \'..\' in path.parts:\n        raise ValueError(\'CONTROLLER_LOCAL_ROOT\')\n    for p in reversed((path,*path.parents)):\n        info=p.lstat()\n        if not stat.S_ISDIR(info.st_mode) or p.is_symlink() or getattr(info,\'st_file_attributes\',0)&0x400:\n            raise ValueError(\'CONTROLLER_LOCAL_ROOT\')\n    return path\n\n\ndef controller_tick(root,plan,record,*,read,post,live_record,allowed,now,parse,scan,digest,max_sessions=3):\n    """Return one state; at most one POST. The caller owns trusted auth and transport.\n\n    root must be a persistent private shared directory for cooperating controllers.\n    allowed(plan,record) must check the actual owner\'s current grant.\n    live_record(record) must independently re-fetch and validate queue and lease.\n    read/post are bound to the fixed authorized PR #47, never model-provided URLs.\n    max_sessions is a trusted caller-supplied bound (3 legacy; 6 or 9 only\n    for an explicitly authorized continuation). It is not permission.\n    """\n    def guard():\n        if allowed(plan,record) is not True:\n            raise ValueError(\'CONTROLLER_APPROVAL\')\n        if digest(live_record(record))!=digest(record):\n            raise ValueError(\'CONTROLLER_LIVE_CHANGED\')\n    guard()\n    items=session_comments(read(),record,scan=scan,max_sessions=max_sessions)\n    action=next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)\n    if action[\'state\'] in (\'STOPPED\',\'WAIT_READY\'):\n        return action\n    root=_directory(root)\n    folder=root/record[\'session_id\']\n    folder.mkdir(exist_ok=True)\n    folder=_directory(folder)\n    binding=folder/\'plan.json\'\n    try:\n        _once(binding,plan)\n    except FileExistsError:\n        pass\n    if digest(_read(binding))!=digest(plan):\n        raise ValueError(\'CONTROLLER_PLAN_BOUND\')\n    _,commands,replies=scan(items,record)\n    # A local intent precedes each post. Existing remote commands without\n    # a matching local intent cannot be adopted by an active controller.\n    for i,(_,cmd) in enumerate(commands,1):\n        marker=folder/(\'send_%d.json\'%i)\n        if _read(marker)!={\'plan_sha256\':plan[\'plan_sha256\'],\'command_sha256\':digest(cmd)}:\n            raise ValueError(\'CONTROLLER_INTENT_MISMATCH\')\n    if action[\'state\']!=\'PROPOSE_COMMAND\':\n        return action\n    command=action[\'command\']\n    marker=folder/(\'send_%d.json\'%command[\'sequence\'])\n    intent={\'plan_sha256\':plan[\'plan_sha256\'],\'command_sha256\':digest(command)}\n    # Revalidate immediately before claiming; if an earlier attempt has\n    # an uncertain post, never send another command automatically.\n    guard()\n    current=session_comments(read(),record,scan=scan,max_sessions=max_sessions)\n    fresh=next_action(plan,record,current,now(),parse=parse,scan=scan,digest=digest)\n    if current!=items or fresh!=action:\n        raise ValueError(\'CONTROLLER_TRANSCRIPT_CHANGED\')\n    try:\n        _once(marker,intent)\n    except FileExistsError:\n        if _read(marker)!=intent:\n            raise ValueError(\'CONTROLLER_INTENT_MISMATCH\')\n        return {\'state\':\'POST_UNCERTAIN\',\'command\':None}\n    # If interruption or revoke occurs after claim, the claim stays.\n    guard()\n    if session_comments(read(),record,scan=scan,max_sessions=max_sessions)!=items:\n        raise ValueError(\'CONTROLLER_TRANSCRIPT_CHANGED\')\n    if next_action(plan,record,items,now(),parse=parse,scan=scan,digest=digest)!=action:\n        return {\'state\':\'STOPPED\',\'command\':None}\n    body=COMMAND+json.dumps(command,sort_keys=True,ensure_ascii=True,separators=(\',\',\':\'))\n    try:\n        response=post(body)\n    except Exception:\n        return {\'state\':\'POST_UNCERTAIN\',\'command\':None}\n    after=session_comments(read(),record,scan=scan,max_sessions=max_sessions)\n    _,seen,results=scan(after,record)\n    n=command[\'sequence\']\n    if (type(response) is not dict or type(response.get(\'id\')) is not int or\n            len(seen)!=n or seen[-1]!=(response[\'id\'],command)):\n        return {\'state\':\'POST_UNCERTAIN\',\'command\':None}\n    return {\'state\':\'POSTED\',\'command\':None,\'comment_id\':response[\'id\']}\n', 'runner_job_windows': '"""D4 bounded continuation candidate. No new authority, network or GUI.\n\nUses the existing V2 service in distinct private folders. The original twelve\njobs must be fully sealed and reconciled. A separately approved finite grant\ncan authorize one or two additional twelve-job windows on the same mailbox.\nNo automatic grant creation, quota reset or new mailbox discovery.\n"""\nimport hashlib\nimport json\nimport os\nimport re\nfrom pathlib import Path\n\nfrom runner_job_controller import _directory, _read, _once\n\nGRANT=\'continuation_grant.json\'\nREVOKED=\'continuation_revoked.json\'\nWINDOWS=2\nJOBS=12\nMARKERS=(\'CTL_REMOTE_SEQUENCE_READY_V2\\n\',\'CTL_REMOTE_SEQUENCE_COMMAND_V2\\n\',\'CTL_REMOTE_SEQUENCE_RESULT_V2\\n\')\n\n\ndef _digest(value):\n    return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True,\n                           separators=(\',\',\':\')).encode()).hexdigest()\n\n\ndef _history(root,comments,prior,*,closed,partition,batch_path):\n    """Recheck all three local seals against the current remote transcript."""\n    history=dict(prior)\n    _,rest=partition(comments,history)\n    sessions=set()\n    # Detect cross-window session reuse as well as within-window duplicates.\n    for c in comments:\n        if c[\'id\'] in history and c[\'body\'].startswith(MARKERS[0]):\n            nonce=json.loads(c[\'body\'].split(\'\\n\',2)[1])[\'session_id\']\n            if nonce in sessions:\n                raise ValueError(\'WINDOW_SESSION_REUSED\')\n            sessions.add(nonce)\n    for n in range(1,4):\n        path=_directory(batch_path(root,n))\n        saved=_read(path/\'remote_sequence_v2_closed.local.json\')\n        items=saved.get(\'messages\')\n        if (type(items) is not list or len(items)!=9 or\n                type(saved.get(\'session_id\')) is not str or saved[\'session_id\'] in sessions):\n            raise ValueError(\'WINDOW_SEAL\')\n        fingerprints={}\n        for f in items:\n            if (type(f) is not dict or set(f)!={\'id\',\'body_sha256\'} or\n                    type(f[\'id\']) is not int or f[\'id\']<=0 or\n                    type(f[\'body_sha256\']) is not str or not re.fullmatch(\'[0-9a-f]{64}\',f[\'body_sha256\']) or\n                    f[\'id\'] in history or f[\'id\'] in fingerprints):\n                raise ValueError(\'WINDOW_SEAL\')\n            fingerprints[f[\'id\']]=f\n        current,rest=partition(rest,fingerprints)\n        if closed(path,current)!=saved:\n            raise ValueError(\'WINDOW_SEAL_CHANGED\')\n        sessions.add(saved[\'session_id\'])\n        history.update(fingerprints)\n    return history\n\n\ndef _record(grant_id,issued,seconds,windows,previous):\n    if (type(grant_id) is not str or not re.fullmatch(\'[0-9a-f]{32}\',grant_id) or\n            type(issued) is not int or not 1<=issued<=2**53-1 or\n            type(seconds) is not int or not 1<=seconds<=86400 or\n            type(windows) is not int or not 1<=windows<=WINDOWS or\n            type(previous) is not str or not re.fullmatch(\'[0-9a-f]{64}\',previous)):\n        raise ValueError(\'WINDOW_GRANT\')\n    return dict(schema=1,scope=\'SYNTHETIC_ONLY\',mailbox=47,\n                grant_id=grant_id,issued=issued,expires=issued+seconds,\n                windows=windows,max_commands=windows*JOBS,previous_sha256=previous,\n                research_access=\'LOCKED\',holdout=\'LOCKED\')\n\n\ndef create_grant(root,comments,grant_id,issued,seconds,windows,*,approved,closed,partition,batch_path):\n    """Must be called by a trusted local consent surface, not a remote command."""\n    if approved is not True:\n        raise ValueError(\'WINDOW_APPROVAL\')\n    root=_directory(root)\n    # Refuse a second grant before inspecting a later or partial transcript.\n    if os.path.lexists(root/GRANT) or os.path.lexists(root/REVOKED):\n        raise FileExistsError(\'WINDOW_GRANT_ALREADY_BOUND\')\n    history=_history(root,comments,{},closed=closed,partition=partition,batch_path=batch_path)\n    _,rest=partition(comments,history)\n    if any(c[\'body\'].startswith(MARKERS) for c in rest):\n        raise ValueError(\'WINDOW_UNBOUND_HISTORY\')\n    grant=_record(grant_id,issued,seconds,windows,_digest(history))\n    if len(comments)+27*windows>=100:\n        raise ValueError(\'WINDOW_MAIL_CAPACITY\')\n    # One continuation grant for this legacy mailbox. Never overwrite to\n    # refresh the budget. Any later mailbox requires separate reviewed design.\n    _once(root/GRANT,grant)\n    return grant\n\n\ndef revoke(root,grant):\n    root=_directory(root)\n    if _read(root/GRANT)!=grant:\n        raise ValueError(\'WINDOW_GRANT_CHANGED\')\n    try:\n        _once(root/REVOKED,{\'grant_sha256\':_digest(grant)})\n    except FileExistsError:\n        if _read(root/REVOKED)!={\'grant_sha256\':_digest(grant)}:\n            raise ValueError(\'WINDOW_REVOKE_CHANGED\')\n\n\ndef tick(root,grant,*,read,api,cancel,now,allowed,service,closed,partition,batch_path,mail_get):\n    """One existing V2 tick, in one bounded window; never posts by itself.\n\n    Trusted caller must bind API to PR47, check current owner authorization\n    and hold the cooperating runner\'s single execution lock.\n    """\n    root=_directory(root)\n    if type(grant) is not dict:\n        raise ValueError(\'WINDOW_GRANT\')\n    expected=_record(grant.get(\'grant_id\'),grant.get(\'issued\'),\n                     grant[\'expires\']-grant[\'issued\'],grant.get(\'windows\'),grant.get(\'previous_sha256\'))\n    if grant!=expected or _read(root/GRANT)!=grant:\n        raise ValueError(\'WINDOW_GRANT_CHANGED\')\n    def live():\n        t=now()\n        return (not cancel.is_set() and not (root/REVOKED).exists() and\n                type(t) is int and grant[\'issued\']<=t<grant[\'expires\'] and\n                _read(root/GRANT)==grant and allowed(grant) is True)\n    if not live():\n        return \'STOPPED\',None\n    raw=read()\n    history=_history(root,raw,{},closed=closed,partition=partition,batch_path=batch_path)\n    if _digest(history)!=grant[\'previous_sha256\']:\n        raise ValueError(\'WINDOW_PREVIOUS_CHANGED\')\n    class Gate:\n        def is_set(self):\n            return not live()\n    gate=Gate()\n    for index in range(1,grant[\'windows\']+1):\n        folder=root/(\'continuation_window_%02d\'%index)\n        seal=folder/\'window_seal.json\'\n        if seal.exists():\n            before=_digest(history)\n            history=_history(folder,raw,history,closed=closed,partition=partition,batch_path=batch_path)\n            if _read(seal)!=dict(schema=1,grant_sha256=_digest(grant),index=index,\n                                 previous_sha256=before,history_sha256=_digest(history)):\n                raise ValueError(\'WINDOW_SEAL_CHANGED\')\n            continue\n        if any((root/(\'continuation_window_%02d\'%n)).exists() for n in range(index+1,WINDOWS+1)):\n            raise ValueError(\'WINDOW_GAP\')\n        if not live():\n            return \'STOPPED\',None\n        _,remaining=partition(raw,history)\n        if not folder.exists():\n            if any(c[\'body\'].startswith(MARKERS) for c in remaining):\n                raise ValueError(\'WINDOW_ORPHAN\')\n            if len(raw)+27*(grant[\'windows\']-index+1)>=100:\n                raise ValueError(\'WINDOW_MAIL_CAPACITY\')\n            folder.mkdir()\n        folder=_directory(folder)\n        def scoped(endpoint,method=\'GET\',body=None):\n            if not live():\n                raise ValueError(\'WINDOW_STOP\')\n            response=api(endpoint,method,body)\n            if endpoint==mail_get and method==\'GET\':\n                return partition(response,history)[1]\n            return response\n        state,n,_=service(folder,scoped,gate,approved=True)\n        if type(n) is not int or not 0<=n<=JOBS:\n            raise ValueError(\'WINDOW_COUNT\')\n        if state==\'SAVED\':\n            if n!=JOBS:\n                raise ValueError(\'WINDOW_COUNT\')\n            if not live():\n                return \'STOPPED\',None\n            after=_history(folder,read(),history,closed=closed,partition=partition,batch_path=batch_path)\n            _once(seal,dict(schema=1,grant_sha256=_digest(grant),index=index,\n                            previous_sha256=_digest(history),history_sha256=_digest(after)))\n            state=\'COMPLETE\' if index==grant[\'windows\'] else \'WAITING\'\n        return state,(index-1)*JOBS+n\n    _,rest=partition(raw,history)\n    if any(c[\'body\'].startswith(MARKERS) for c in rest):\n        raise ValueError(\'WINDOW_TRAILING\')\n    return \'COMPLETE\',grant[\'max_commands\']\n', 'runner_private_results': '"""Immutable local result bindings. No network, public payload or path input.\n\nThe trusted host chooses its existing private project directory. External AI\naccess and scientific execution still require their own permissions.\n"""\nimport hashlib\nimport json\nimport re\n\nfrom runner_job_controller import _directory, _read, _once\n\n\ndef _digest(value):\n    return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=True,\n                                    allow_nan=False,separators=(\',\',\':\')).encode()).hexdigest()\n\n\ndef _folder(root,name):\n    path=_directory(root)/name\n    path.mkdir(exist_ok=True)\n    return _directory(path)\n\n\ndef _id(value,pattern):\n    if type(value) is not str or re.fullmatch(pattern,value) is None:\n        raise ValueError(\'PRIVATE_RESULT_ID\')\n    return value\n\n\ndef save_result(root,run_id,job_id,input_sha256,result):\n    """Bind one existing input/plan digest to its private JSON result.\n\n    Never rebind a completed job. An interrupted object write fails closed;\n    an object saved before the binding can be adopted only by exact equality.\n    """\n    _id(run_id,r\'[0-9a-f]{32}\')\n    _id(job_id,r\'[0-9a-f]{32}-[1-4]\')\n    _id(input_sha256,r\'[0-9a-f]{64}\')\n    if type(result) is not dict:\n        raise ValueError(\'PRIVATE_RESULT_SCHEMA\')\n    digest=_digest(result)\n    folder=_folder(root,\'private_runner_results.local\')\n    objects=_folder(folder,\'objects\')\n    bindings=_folder(folder,\'bindings\')\n    object_path=objects/(digest+\'.local.json\')\n    binding_path=bindings/(run_id+\'_\'+job_id+\'.local.json\')\n    binding=dict(schema=1,scope=\'PRIVATE_LOCAL_ONLY\',run_id=run_id,job_id=job_id,\n                 input_sha256=input_sha256,result_sha256=digest,\n                 external_ai_access=\'NOT_AUTHORIZED\')\n    # Check an existing binding before creating any unrelated object.\n    if binding_path.exists() and _read(binding_path)!=binding:\n        raise ValueError(\'PRIVATE_RESULT_REBIND\')\n    for path,value in ((object_path,result),(binding_path,binding)):\n        try:\n            _once(path,value)\n        except FileExistsError:\n            if _read(path)!=value:\n                raise ValueError(\'PRIVATE_RESULT_CHANGED\')\n        if _read(path)!=value:\n            raise ValueError(\'PRIVATE_RESULT_SAVE\')\n    return binding\n\n\ndef read_result(root,run_id,job_id,input_sha256):\n    """Local host read only, requiring exact input binding and object hash."""\n    _id(run_id,r\'[0-9a-f]{32}\')\n    _id(job_id,r\'[0-9a-f]{32}-[1-4]\')\n    _id(input_sha256,r\'[0-9a-f]{64}\')\n    folder=_directory(root)/\'private_runner_results.local\'\n    bindings=_directory(folder/\'bindings\')\n    binding=_read(bindings/(run_id+\'_\'+job_id+\'.local.json\'))\n    if (type(binding) is not dict or binding.get(\'run_id\')!=run_id or\n            binding.get(\'job_id\')!=job_id or binding.get(\'input_sha256\')!=input_sha256 or\n            binding.get(\'scope\')!=\'PRIVATE_LOCAL_ONLY\' or\n            binding.get(\'external_ai_access\')!=\'NOT_AUTHORIZED\'):\n        raise ValueError(\'PRIVATE_RESULT_BINDING\')\n    digest=_id(binding.get(\'result_sha256\'),r\'[0-9a-f]{64}\')\n    result=_read(_directory(folder/\'objects\')/(digest+\'.local.json\'))\n    if _digest(result)!=digest:\n        raise ValueError(\'PRIVATE_RESULT_HASH\')\n    return result\n\n\ndef save_continuation_results(root,grant,runtime):\n    """Register only fixed existing continuation receipts; never scan data paths."""\n    root=_directory(root)\n    count=0\n    for window in range(1,grant[\'windows\']+1):\n        folder=root/(\'continuation_window_%02d\'%window)\n        if not folder.exists():\n            continue\n        _directory(folder)\n        for batch in range(1,4):\n            path=runtime[\'seq_batch_path\'](folder,batch)\n            if not path.exists():\n                continue\n            _directory(path)\n            for number in range(1,5):\n                result_file=path/(\'remote_sequence_v2_%d_result.local.json\'%number)\n                if not result_file.exists():\n                    continue\n                result=_read(result_file)\n                if (type(result) is not dict or result.get(\'sequence\')!=number or\n                        result.get(\'scope\')!=\'SYNTHETIC_ONLY\' or\n                        result.get(\'scientific_research_authorized\') is not False or\n                        result.get(\'market_member_reads\')!=0 or\n                        result.get(\'holdout_evaluation\')!=\'NOT_PERFORMED\'):\n                    raise ValueError(\'PRIVATE_RESULT_SCOPE\')\n                session=_id(result.get(\'session_id\'),r\'[0-9a-f]{32}\')\n                save_result(root,grant[\'grant_id\'],session+\'-\'+str(number),\n                            result.get(\'command_sha256\'),result)\n                count+=1\n    return count\n', 'runner_continuation_runtime': '"""Trusted Runner adapter for the existing finite continuation service.\n\nThis module never grants permission, opens a dialog, stores credentials,\nstarts a timer or creates a replacement state DB. The desktop host supplies\nits existing runtime, saved authentication and exclusive execution lock.\nThe reviewed sources are bundled into the existing signed six-file release.\n"""\nimport os\n\nfrom runner_job_controller import _directory, _read\nfrom runner_job_windows import GRANT, REVOKED, _record, tick\nfrom runner_private_results import save_continuation_results\n\nBASE = \'/repos/mibesamiti-png/Chappy-Trading-Lab\'\nMAIL_POST = BASE + \'/issues/47/comments\'\nMAIL_GET = MAIL_POST + \'?per_page=100&page=1\'\nQUEUE_GET = BASE + \'/contents/TASK_QUEUE.json?ref=main\'\nLEASE_GET = BASE + \'/contents/coordination/lease.json?ref=coordination%2Flease\'\n\n\ndef runner_tick(root, runtime, *, api, cancel, now, authorized, execution_lock):\n    """Restore one saved finite grant and execute at most one service tick.\n\n    authorized(grant) must check the host\'s current scoped consent and saved\n    authentication; True is required before each network operation. The host\'s\n    common execution_lock must exclude its other computation/update paths.\n    Neither callback may be supplied by a remote command. Exceptions propagate\n    to the host\'s existing latched error/stop handler, with no retry here.\n    """\n    with execution_lock:\n        root = _directory(root)\n        if (cancel.is_set() or not os.path.lexists(root / GRANT) or\n                os.path.lexists(root / REVOKED)):\n            return \'STOPPED\', None\n        grant = _read(root / GRANT)\n        if type(grant) is not dict:\n            raise ValueError(\'RUNTIME_GRANT\')\n        issued, expires = grant.get(\'issued\'), grant.get(\'expires\')\n        if type(issued) is not int or type(expires) is not int:\n            raise ValueError(\'RUNTIME_GRANT\')\n        expected = _record(grant.get(\'grant_id\'), issued, expires - issued,\n                           grant.get(\'windows\'), grant.get(\'previous_sha256\'))\n        if grant != expected:\n            raise ValueError(\'RUNTIME_GRANT\')\n\n        def live():\n            moment = now()\n            return (not cancel.is_set() and not os.path.lexists(root / REVOKED) and\n                    type(moment) is int and issued <= moment < expires and\n                    _read(root / GRANT) == grant and authorized(grant) is True)\n\n        if not live():\n            return \'STOPPED\', None\n        # Reject incompatible host wiring before any transport access.\n        if runtime[\'MAIL_GET\'] != MAIL_GET or runtime[\'MAIL_POST\'] != MAIL_POST:\n            raise ValueError(\'RUNTIME_MAILBOX\')\n\n        def transport(endpoint, method=\'GET\', body=None):\n            if not live():\n                raise ValueError(\'RUNTIME_STOP\')\n            if method == \'GET\' and endpoint in (MAIL_GET, QUEUE_GET, LEASE_GET) and body is None:\n                return api(endpoint, method, body)\n            if (method == \'POST\' and endpoint == MAIL_POST and type(body) is dict and\n                    set(body) == {\'body\'} and type(body[\'body\']) is str and\n                    body[\'body\'].startswith((\'CTL_REMOTE_SEQUENCE_READY_V2\\n\',\n                                              \'CTL_REMOTE_SEQUENCE_RESULT_V2\\n\'))):\n                return api(endpoint, method, body)\n            raise ValueError(\'RUNTIME_ENDPOINT\')\n\n        state,count = tick(root, grant, read=lambda: transport(MAIL_GET), api=transport,\n                    cancel=cancel, now=now, allowed=lambda _: live(),\n                    service=runtime[\'seq_service_tick\'],\n                    closed=runtime[\'seq_batch_closed\'],\n                    partition=runtime[\'seq_batch_partition\'],\n                    batch_path=runtime[\'seq_batch_path\'], mail_get=MAIL_GET)\n        if live():\n            save_continuation_results(root,grant,runtime)\n        return state,count\n'}
+# END REVIEWED CONTINUATION BUNDLE
+
+
 def install_runner_controls(owner):
     # Reserve the bottom strip before the expanding log/body receives space.
     # Keep the base desktop's geometry manager, and never put research buttons
@@ -5889,6 +5960,7 @@ class DataDesktop(UpdateDesktop):
         install_runner_controls(self)
         self.remote_auto_blocked=False
         self.remote_auto_cancel=None
+        self.runner_execution_lock=threading.Lock()
         self.root.after(800,self.auto_diagnostics)
         self.root.after(2000,self.auto_remote_poll)
 
@@ -5900,12 +5972,19 @@ class DataDesktop(UpdateDesktop):
             active=auto_remote_read(parent,int(time.time()))
         except Exception:
             active=True
+        if not active:
+            try:
+                active=continuation_read(parent,int(time.time()))
+            except Exception:
+                active=True
         if active:
             self.remote_auto_blocked=True
             if self.remote_auto_cancel is not None:
                 self.remote_auto_cancel.set()
             try:
                 auto_remote_disable(parent)
+                if (parent/'continuation_grant.json').exists():
+                    continuation_stop(parent)
                 self.auto_remote_btn.configure(text='自動待受 OFF')
                 self.log('自動待受：許可取消。再起動後も停止します。')
             except Exception:
@@ -5915,6 +5994,15 @@ class DataDesktop(UpdateDesktop):
             return
         if not self.saved_token or self.token.get().strip()!=self.saved_token:
             self.log('自動待受：既存の暗号化トークン保存を先に有効にしてください。')
+            return
+        if any((parent/name).exists() for name in ('continuation_grant.json','continuation_revoked.json')):
+            self.log('追加許可枠は設定済み・終了・失効・取消のいずれかです。枠の再作成は行いません。')
+            return
+        if all((seq_batch_path(parent,n)/SEQ_CLOSED).is_file() for n in range(1,4)):
+            if messagebox.askyesno('追加の有限実行枠',
+                    '完了済み12件の記録を保持し、同じPR #47で追加の人工計算を最大24件・24時間だけ許可します。'
+                    '市場・封印データや私有成果の公開は許可しません。以後の個別操作は不要です。追加枠を許可しますか？',parent=self.root):
+                self.enable_continuation()
             return
         if not messagebox.askyesno('自動待受の許可','起動・更新後も24時間以内、全履歴合計12件までの人工計算をPR #47から自動受信・返信します。市場・封印データは対象外。停止で取消できます。許可しますか？',parent=self.root):
             return
@@ -5933,6 +6021,41 @@ class DataDesktop(UpdateDesktop):
         except Exception:
             self.log('自動待受：許可保存失敗。開始しません。')
 
+    def enable_continuation(self):
+        # Called only after the explicit combined finite-scope consent above.
+        parent=Path(self.path).parent
+        token=self.saved_token
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        results=queue.Queue()
+        def run():
+            try:
+                with self.runner_execution_lock:
+                    if self.closing or not token or self.saved_token!=token:
+                        raise ValueError('CONTINUATION_AUTH')
+                    api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                    continuation_enable(parent,api,int(time.time()),approved=True)
+                results.put(True)
+            except Exception:
+                results.put(False)
+        def poll():
+            try:
+                ok=results.get_nowait()
+            except queue.Empty:
+                self.root.after(150,poll)
+                return
+            self.parquet_busy=False
+            self.busy=False
+            self.buttons()
+            if self.closing:
+                return
+            self.remote_auto_blocked=not ok
+            self.log('追加許可枠を保存しました。自動待受で復帰します。' if ok else
+                     '追加許可枠の設定を停止しました。既存履歴は保持します。')
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
     def auto_remote_poll(self):
         if self.closing:
             return
@@ -5941,7 +6064,8 @@ class DataDesktop(UpdateDesktop):
                 self.root.after(10000,self.auto_remote_poll)
         parent=Path(self.path).parent
         try:
-            grant=auto_remote_read(parent,int(time.time()))
+            extra=continuation_read(parent,int(time.time()))
+            grant=extra if extra is not None else auto_remote_read(parent,int(time.time()))
         except Exception:
             self.remote_auto_blocked=True
             self.auto_remote_btn.configure(text='自動待受 異常停止')
@@ -5968,7 +6092,7 @@ class DataDesktop(UpdateDesktop):
         cancel=self.cancel
         self.remote_auto_cancel=cancel
         results=queue.Queue()
-        send_status=self.ctl001_status_ready and not self.ctl001_status_attempted
+        send_status=extra is None and self.ctl001_status_ready and not self.ctl001_status_attempted
         if send_status:
             self.ctl001_status_attempted=True
         def run():
@@ -5981,7 +6105,11 @@ class DataDesktop(UpdateDesktop):
                         status='ERROR'
                 else:
                     status=None
-                state,count,report=auto_remote_tick(parent,api,cancel,grant)
+                if extra is not None:
+                    state,count,report=continuation_host_tick(parent,api,cancel,self.runner_execution_lock,
+                        lambda g:not self.closing and self.saved_token==token and not self.remote_auto_blocked)
+                else:
+                    state,count,report=auto_remote_tick(parent,api,cancel,grant)
                 results.put((state,count,report,status))
             except Exception:
                 results.put(('ERROR',0,'自動待受：異常停止。再送・再実行なし。',None))
@@ -6001,11 +6129,15 @@ class DataDesktop(UpdateDesktop):
             if status not in (None,'NOT_AUTHORIZED'):
                 self.log('起動検査の公開返信：'+status)
             if state=='WAITING':
-                self.auto_remote_btn.configure(text='自動待受 %d/12'%count)
+                self.auto_remote_btn.configure(text=('追加人工 %d/%d'%(count,extra['max_commands']) if extra is not None else '自動待受 %d/12'%count))
             else:
                 self.remote_auto_blocked=True
                 try:
-                    auto_remote_disable(parent)
+                    if extra is not None:
+                        if state!='COMPLETE':
+                            continuation_stop(parent)
+                    else:
+                        auto_remote_disable(parent)
                     self.auto_remote_btn.configure(text='自動待受 OFF')
                 except Exception:
                     self.auto_remote_btn.configure(text='自動待受 異常停止')

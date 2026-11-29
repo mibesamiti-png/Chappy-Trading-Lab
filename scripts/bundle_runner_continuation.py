@@ -1,0 +1,52 @@
+"""Bundle trusted local modules into the existing signed desktop file.
+
+No launcher/manifest allowlist expansion, external download or runtime install.
+Run --check in CI to prove the embedded source matches reviewed module files.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+START = '# BEGIN REVIEWED CONTINUATION BUNDLE\n'
+END = '# END REVIEWED CONTINUATION BUNDLE\n'
+NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runner_private_results',
+         'runner_continuation_runtime')
+
+
+def block():
+    sources = {name: (ROOT / 'operations' / (name + '.py')).read_text(encoding='utf-8')
+               for name in NAMES}
+    return START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--check', action='store_true')
+    args = parser.parse_args()
+    source = ROOT / 'operations/runner_dist/START_GUI.pyw'
+    raw = source.read_text(encoding='utf-8')
+    expected = block()
+    if START in raw:
+        before, tail = raw.split(START, 1)
+        _, after = tail.split(END, 1)
+        updated = before + expected + after
+    else:
+        updated = raw.replace('def install_runner_controls(owner):',
+                              expected + '\n\ndef install_runner_controls(owner):', 1)
+    if args.check:
+        if raw != updated:
+            raise SystemExit('Runner continuation bundle differs from reviewed source')
+        print('Reviewed continuation modules match the signed desktop bundle')
+        return
+    source.write_bytes(updated.encode('utf-8'))
+    manifest_path = ROOT / 'operations/runner_release.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    for name in ('START_GUI.pyw', 'app_version.py'):
+        manifest['files'][name] = hashlib.sha256((source.parent / name).read_bytes()).hexdigest()
+    manifest_path.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode())
+
+
+if __name__ == '__main__':
+    main()
