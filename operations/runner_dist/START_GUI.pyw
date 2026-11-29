@@ -4762,6 +4762,223 @@ def pilot_analysis_display(result):
     return '\n'.join(lines)
 
 
+
+# Explicit opt-in remote calculation, separate from scientific task approval.
+# One bounded command in this protocol; no executable text or file arguments.
+REMOTE_READY='CTL_REMOTE_SYNTH_READY_V1\n'
+REMOTE_COMMAND='CTL_REMOTE_SYNTH_COMMAND_V1\n'
+REMOTE_RESULT='CTL_REMOTE_SYNTH_RESULT_V1\n'
+REMOTE_READY_FILE='remote_synth_ready_v1.local.json'
+REMOTE_CLAIM_FILE='remote_synth_claim_v1.local.json'
+REMOTE_RESULT_FILE='remote_synth_result_v1.local.json'
+REMOTE_POST_FILE='remote_synth_post_v1.local.json'
+REMOTE_READY_POST_FILE='remote_synth_ready_post_v1.local.json'
+REMOTE_OWNER_ID=290672948
+REMOTE_OPERATION='adjacent-pair-missingness-v1'
+
+
+def remote_ready_record(snapshot,nonce):
+    plan=plan_record(snapshot)
+    if type(nonce) is not str or not re.fullmatch('[0-9a-f]{32}',nonce):
+        raise ValueError('REMOTE_NONCE')
+    return {'schema':1,'session_id':nonce,'queue_sha256':plan['queue_sha256'],
+            'operation':REMOTE_OPERATION,'scope':'SYNTHETIC_ONLY','max_commands':1,
+            'market_access':'LOCKED','holdout':'LOCKED'}
+
+
+def remote_command_template(record):
+    return {'schema':1,'session_id':record['session_id'],'queue_sha256':record['queue_sha256'],
+            'operation':REMOTE_OPERATION,'missing_a':[2,3],'missing_b':[2,5]}
+
+
+def remote_ready_body(record):
+    return (REMOTE_READY+json.dumps(record,sort_keys=True)+'\n'
+            'PCは許可済み固定人工計算を待受中。1件のみ。8分間の人工価格列・1分足・完全観測対照と欠損2条件。'
+            'missing_a/bは0始まりの異なる内部位置2個ずつ、昇順。Aは連続、Bは非連続。'
+            '任意コード、ファイル、URL、実市場、封印、研究権限拡張は禁止。'
+            'PR #47に次のマーカーとJSONのみ投稿してください。\n'
+            +REMOTE_COMMAND+json.dumps(remote_command_template(record),sort_keys=True))
+
+
+def remote_parse_command(raw,record):
+    def unique(pairs):
+        out={}
+        for k,v in pairs:
+            if k in out:
+                raise ValueError('REMOTE_DUPLICATE_KEY')
+            out[k]=v
+        return out
+    if type(raw) is not str or not 1<=len(raw)<=2048:
+        raise ValueError('REMOTE_COMMAND_SIZE')
+    obj=json.loads(raw,object_pairs_hook=unique)
+    expected=remote_command_template(record)
+    if type(obj) is not dict or set(obj)!=set(expected) or any(type(obj[k]) is not type(expected[k]) or obj[k]!=expected[k] for k in ('schema','session_id','queue_sha256','operation')):
+        raise ValueError('REMOTE_COMMAND_IDENTITY')
+    a,b=obj['missing_a'],obj['missing_b']
+    for mask in (a,b):
+        if type(mask) is not list or len(mask)!=2 or any(type(x) is not int or not 1<=x<=6 for x in mask) or not mask[0]<mask[1]:
+            raise ValueError('REMOTE_MASK')
+    if a[1]-a[0]!=1 or b[1]-b[0]<=1:
+        raise ValueError('REMOTE_COMPARISON')
+    return obj
+
+
+def remote_expected(cmd):
+    result={}
+    for label,mask in (('complete',[]),('contiguous',cmd['missing_a']),('dispersed',cmd['missing_b'])):
+        result[label]={'observed_minutes':8-len(mask),'adjacent_pairs':sum(i not in mask and i+1 not in mask for i in range(7))}
+    return result
+
+
+def remote_compute(cmd):
+    result={}
+    for label,mask in (('complete',[]),('contiguous',cmd['missing_a']),('dispersed',cmd['missing_b'])):
+        rows=[(i,100+i,100+i,100+i,100+i,1) for i in range(8) if i not in mask]
+        bars=aggregate_session_rows(rows,8,1)['bars']
+        result[label]={'observed_minutes':len(bars),'adjacent_pairs':sum(b[0]-a[0]==1 for a,b in zip(bars,bars[1:]))}
+    if result!=remote_expected(cmd):
+        raise ValueError('REMOTE_COMPUTE_MISMATCH')
+    return result
+
+
+def remote_result(cmd,result):
+    if result!=remote_expected(cmd):
+        raise ValueError('REMOTE_RESULT_MISMATCH')
+    return {'schema':1,'session_id':cmd['session_id'],'command_sha256':pilot_digest(cmd),
+            'operation':REMOTE_OPERATION,'scope':'SYNTHETIC_ONLY','status':'PASS','comparisons':2,
+            'observations':result,'market_member_reads':0,'holdout_evaluation':'NOT_PERFORMED',
+            'scientific_research_authorized':False}
+
+
+def remote_scan(comments,record):
+    if type(comments) is not list or len(comments)>=100:
+        raise ValueError('REMOTE_MAIL_LIMIT')
+    ready=[]; commands=[]; replies=[]
+    for c in comments:
+        if type(c) is not dict or type(c.get('body')) is not str:
+            raise ValueError('REMOTE_MAIL_FORMAT')
+        body=c['body']
+        if not body.startswith((REMOTE_READY,REMOTE_COMMAND,REMOTE_RESULT)):
+            continue
+        if (c.get('author_association')!='OWNER' or type(c.get('user')) is not dict or c['user'].get('id')!=REMOTE_OWNER_ID or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>8192):
+            raise ValueError('REMOTE_AUTHOR')
+        if record is None:
+            raise ValueError('REMOTE_ORPHAN')
+        if body.startswith(REMOTE_READY):
+            if body!=remote_ready_body(record):
+                raise ValueError('REMOTE_READY_MISMATCH')
+            ready.append(c['id'])
+        elif body.startswith(REMOTE_COMMAND):
+            commands.append((c['id'],remote_parse_command(body[len(REMOTE_COMMAND):],record)))
+        else:
+            replies.append((c['id'],body))
+    if len(ready)>1 or len(commands)>1 or len(replies)>1:
+        raise ValueError('REMOTE_DUPLICATE')
+    if commands and (not ready or commands[0][0]<=ready[0]):
+        raise ValueError('REMOTE_COMMAND_ORDER')
+    if replies and (not commands or replies[0][0]<=commands[0][0]):
+        raise ValueError('REMOTE_RESULT_ORDER')
+    return ready[0] if ready else None,commands[0] if commands else None,replies[0] if replies else None
+
+
+def remote_post_once(parent,path,api,body,record,position):
+    # If the POST outcome is uncertain, reconcile existing comment, never resend.
+    marker=parent/path
+    if marker.exists():
+        raise ValueError('REMOTE_POST_UNCERTAIN')
+    with marker.open('xb') as f:
+        f.write(json.dumps({'body_sha256':hashlib.sha256(body.encode()).hexdigest()}).encode())
+        f.flush(); os.fsync(f.fileno())
+    response=api(MAIL_POST,'POST',{'body':body})
+    seen=remote_scan(api(MAIL_GET),record)[position]
+    seen_id=seen if position==0 else seen[0] if seen else None
+    if type(response) is not dict or type(response.get('id')) is not int or seen_id!=response['id']:
+        raise ValueError('REMOTE_POST_UNCERTAIN')
+
+
+def remote_tick(parent,api,cancel,approved=False):
+    if approved is not True:
+        raise ValueError('REMOTE_APPROVAL')
+    if cancel.is_set():
+        return ('STOPPED','遠隔実行：停止')
+    parent=local_folder(str(parent))
+    live=job_fetch(api)
+    path=parent/REMOTE_READY_FILE
+    if path.exists():
+        record=resume_read(path)
+        if record!=remote_ready_record(live,record['session_id']):
+            raise ValueError('REMOTE_STATE_CHANGED')
+    else:
+        remote_scan(api(MAIL_GET),None)
+        if any((parent/p).exists() for p in (REMOTE_CLAIM_FILE,REMOTE_RESULT_FILE,REMOTE_POST_FILE,REMOTE_READY_POST_FILE)):
+            raise ValueError('REMOTE_LOCAL_ORPHAN')
+        record=remote_ready_record(live,os.urandom(16).hex())
+        if cancel.is_set():
+            return ('STOPPED','遠隔実行：停止')
+        followup_write_once(path,record)
+    ready,command,reply=remote_scan(api(MAIL_GET),record)
+    if job_fetch(api)!=live:
+        raise ValueError('REMOTE_STATE_CHANGED')
+    if cancel.is_set():
+        return ('STOPPED','遠隔実行：停止')
+    if ready is None:
+        remote_post_once(parent,REMOTE_READY_POST_FILE,api,remote_ready_body(record),record,0)
+        return ('WAITING','遠隔実行：待受通知を送信 / PR #47 / 指示待ち')
+    if command is None:
+        return ('WAITING','遠隔実行：AI指示待ち')
+    cmd_id,cmd=command
+    claim={'schema':1,'comment_id':cmd_id,'command_sha256':pilot_digest(cmd)}
+    marker=parent/REMOTE_CLAIM_FILE
+    result_path=parent/REMOTE_RESULT_FILE
+    if result_path.exists():
+        if resume_read(marker)!=claim:
+            raise ValueError('REMOTE_CLAIM_MISMATCH')
+        result=resume_read(result_path)
+        if result!=remote_result(cmd,result['observations']):
+            raise ValueError('REMOTE_SAVED_RESULT')
+    else:
+        if reply is not None:
+            raise ValueError('REMOTE_RESULT_ORPHAN')
+        if cancel.is_set():
+            return ('STOPPED','遠隔実行：停止')
+        try:
+            with marker.open('xb') as f:
+                f.write(json.dumps(claim,sort_keys=True).encode())
+                f.flush(); os.fsync(f.fileno())
+        except FileExistsError:
+            raise ValueError('REMOTE_INTERRUPTED_RECONCILE')
+        result=remote_result(cmd,remote_compute(cmd))
+        followup_write_once(result_path,result)
+    body=REMOTE_RESULT+json.dumps(result,sort_keys=True)
+    if reply is not None:
+        if reply[1]!=body:
+            raise ValueError('REMOTE_REPLY_MISMATCH')
+        return ('SAVED','遠隔実行：既存結果送信済み / 再計算なし / 市場未読')
+    if job_fetch(api)!=live or remote_scan(api(MAIL_GET),record)!=(ready,command,None):
+        raise ValueError('REMOTE_STATE_CHANGED')
+    if cancel.is_set():
+        return ('STOPPED','遠隔実行：結果保存済み・返信前停止')
+    remote_post_once(parent,REMOTE_POST_FILE,api,body,record,2)
+    return ('SAVED','遠隔実行：人工計算完了・GitHub返信済み / 市場未読')
+
+
+def remote_listen(parent,api,cancel,notify=lambda *_:None,approved=False,wait_seconds=10,max_polls=60):
+    if approved is not True or type(wait_seconds) is not int or not 1<=wait_seconds<=10 or type(max_polls) is not int or not 1<=max_polls<=60:
+        raise ValueError('REMOTE_LISTEN_LIMIT')
+    deadline=time.monotonic()+600
+    for attempt in range(max_polls):
+        if cancel.is_set() or time.monotonic()>=deadline:
+            break
+        state,report=remote_tick(parent,api,cancel,approved=True)
+        if state!='WAITING':
+            return state,report
+        notify(attempt+1,max_polls)
+        if attempt+1<max_polls and cancel.wait(wait_seconds):
+            break
+    return ('STOPPED' if cancel.is_set() else 'TIMEOUT','遠隔実行：停止または待受期限 / 新規計算なし')
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -5209,6 +5426,10 @@ class DataDesktop(UpdateDesktop):
                 self.root.clipboard_clear()
                 self.root.clipboard_append(handoff_result_text(saved))
             ttk.Button(bar,text='保存結果をコピー',command=copy_saved).pack(side='left',padx=6)
+        def start_remote():
+            close()
+            self.start_remote_synthetic()
+        ttk.Button(bar,text='遠隔人工実行の待受',command=start_remote).pack(side='left',padx=4)
         ttk.Button(bar,text='閉じる',command=close).pack(side='right')
         win.protocol('WM_DELETE_WINDOW',close)
         refresh()
@@ -5402,6 +5623,72 @@ class DataDesktop(UpdateDesktop):
                 if kind=='progress':
                     if not cancelled.is_set():
                         label.set('回答待ち：%d/%d回確認済み'%value)
+                    continue
+                self.folder_dialog=None
+                win.destroy()
+                self.parquet_busy=False
+                self.busy=False
+                self.buttons()
+                self.job_manager_btn.configure(state='normal')
+                self.log(value[1])
+                if value[0]=='SAVED' and not self.closing:
+                    try:
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(value[1])
+                    except tk.TclError:
+                        pass
+                return
+        threading.Thread(target=run,daemon=False).start()
+        self.root.after(150,poll)
+
+    def start_remote_synthetic(self):
+        if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        token=self.get_token()
+        if not token:
+            return
+        if not messagebox.askyesno('遠隔人工計算の許可','PR #47に待受通知を送り、最大10分・固定人工計算1件のみ自動取得・実行・返信します。市場・封印データは開きません。開始しますか？',parent=self.root):
+            return
+        self.parquet_busy=True
+        self.busy=True
+        self.buttons()
+        self.job_manager_btn.configure(state='disabled')
+        parent=Path(self.path).parent
+        results=queue.Queue()
+        cancelled=threading.Event()
+        win=tk.Toplevel(self.root)
+        self.folder_dialog=win
+        win.title('遠隔人工計算・自動実行')
+        win.transient(self.root)
+        pane=ttk.Frame(win,padding=16)
+        pane.pack(fill='both',expand=True)
+        label=tk.StringVar(value='AI指示待受中…')
+        ttk.Label(pane,textvariable=label,wraplength=420).pack(pady=8)
+        def stop():
+            cancelled.set()
+            label.set('停止要求済み。進行中の通信の終了待ち。')
+        ttk.Button(pane,text='停止',command=stop).pack(pady=8)
+        win.protocol('WM_DELETE_WINDOW',stop)
+        win.grab_set()
+        def run():
+            try:
+                api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                answer=remote_listen(parent,api,cancelled,lambda n,total:results.put(('progress',(n,total))),approved=True)
+                results.put(('done',answer))
+            except Exception:
+                results.put(('done',('ERROR','遠隔実行停止：指示・権限・保存状態・PR #47を確認。自動再送なし。')))
+        def poll():
+            if self.closing:
+                cancelled.set()
+            while True:
+                try:
+                    kind,value=results.get_nowait()
+                except queue.Empty:
+                    self.root.after(150,poll)
+                    return
+                if kind=='progress':
+                    if not cancelled.is_set():
+                        label.set('AI指示待受：%d/%d回確認済み'%value)
                     continue
                 self.folder_dialog=None
                 win.destroy()
