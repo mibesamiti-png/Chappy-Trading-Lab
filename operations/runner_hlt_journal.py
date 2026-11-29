@@ -150,7 +150,7 @@ def status(root, pairing_id, session_id):
         ceiling, _, ledger = _inspect(db, pairing_id, session_id)
         pending = bool(ledger and ledger[-1][3] is None)
         saved = ledger[:-1] if pending else ledger
-        return dict(max_ticks=ceiling, next_seq=len(ledger)+1,
+        return dict(max_ticks=ceiling, next_seq=len(ledger)+(0 if pending else 1),
                     pending_claim=pending,
                     last_receipt=None if not saved else
                     dict(seq=saved[-1][0], request_sha256=saved[-1][2]))
@@ -163,13 +163,14 @@ def receipt(root, pairing_id, session_id, seq, request_sha256, *, can_read):
     with _connection(root) as db:
         _, _, ledger = _inspect(db, pairing_id, session_id)
         if seq > len(ledger):
-            return dict(state='NOT_FOUND')
+            return dict(state='NOT_FOUND', seq=seq, request_sha256=request_sha256)
         row = ledger[seq-1]
         if row[2] != request_sha256:
             raise ValueError('HLT_SEQUENCE_CONFLICT')
         if row[3] is None:
-            return dict(state='NEEDS_REVIEW')
-        out = dict(state='SAVED', seq=seq, request_sha256=request_sha256)
+            return dict(state='NEEDS_REVIEW', seq=seq, request_sha256=request_sha256)
+        out = dict(state='METADATA_ONLY', seq=seq, request_sha256=request_sha256)
         if can_read() is True:
+            out['state'] = 'FOUND'
             out['result'] = decode(row[3])
         return out
