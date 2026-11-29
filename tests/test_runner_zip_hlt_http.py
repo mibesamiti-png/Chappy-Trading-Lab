@@ -27,7 +27,6 @@ class HltHttpTests(unittest.TestCase):
         self.session='b'*32
         self.cancel=threading.Event()
         self.lock=threading.Lock()
-        self.seen=set()
         self.calls=[]
         self.entered=threading.Event()
         self.release=threading.Event()
@@ -56,13 +55,7 @@ class HltHttpTests(unittest.TestCase):
         self.thread.join(5)
 
     def fresh(self,req):
-        rid=req['request_id']
-        with self.lock_for_fresh:
-            if rid in self.seen:return False
-            self.seen.add(rid)
-            return True
-
-    lock_for_fresh=threading.Lock()
+        return journal.accept_fresh(self.root,req,now=1700000000)
 
     def transition(self,response):
         self.calls.append(response)
@@ -118,6 +111,8 @@ class HltHttpTests(unittest.TestCase):
         found=self.call(self.req('receipt',None,'e'*32,
                          dict(seq=1,request_sha256=wire.digest(req))))
         self.assertEqual(found['result'],answer)
+        self.assertEqual(self.calls,[None])
+        self.assertEqual(self.post(self.sign(req))[0],400)
         self.assertEqual(self.calls,[None])
 
     def test_reject_wrong_route_headers_method_and_auth(self):
