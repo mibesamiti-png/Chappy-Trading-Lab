@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'operations'))
-import runner_hlt_http as http
+import runner_hlt_http as listener
 import runner_hlt_rpc as rpc
 import runner_hlt_journal as journal
 import runner_hlt_wire as wire
@@ -38,7 +38,7 @@ class HltHttpTests(unittest.TestCase):
                 probe.bind(('127.0.0.1',0))
                 port=probe.getsockname()[1]
             try:
-                self.server=http.LoopbackServer(port,self.dispatch)
+                self.server=listener.LoopbackServer(port,self.dispatch)
                 break
             except OSError:
                 continue
