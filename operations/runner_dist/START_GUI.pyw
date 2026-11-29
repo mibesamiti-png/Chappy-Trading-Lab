@@ -3887,6 +3887,83 @@ def plan_exchange(parent,api,action,approved=False):
     return ('SENT','研究計画の提案依頼を送信 / PR #47 / 研究未実行')
 
 
+
+PLAN_REVIEW_FILE='ctl_plan_review_v1.json'
+PLAN_REVIEW_AXES=('novelty','usefulness','feasibility','scientific_validity','efficiency','stop_conditions')
+
+
+def plan_review(saved,assessments):
+    if saved!=plan_evaluate(saved['proposal']) or saved['proposal']['kind']=='no_proposal':
+        raise ValueError('PLAN_REVIEW_NOT_AVAILABLE')
+    if type(assessments) is not dict or set(assessments)!=set(PLAN_REVIEW_AXES):
+        raise ValueError('PLAN_REVIEW_AXES')
+    for axis in PLAN_REVIEW_AXES:
+        item=assessments[axis]
+        if type(item) is not dict or set(item)!={'status','evidence'} or item['status'] not in ('supported','uncertain','failed'):
+            raise ValueError('PLAN_REVIEW_STATUS')
+        evidence=item['evidence']
+        if type(evidence) is not str or not 1<=len(evidence)<=300 or evidence!=evidence.strip() or any(not c.isprintable() for c in evidence):
+            raise ValueError('PLAN_REVIEW_EVIDENCE')
+    statuses={item['status'] for item in assessments.values()}
+    state=('REVISION_REQUIRED' if 'failed' in statuses else 'EVIDENCE_REQUIRED' if 'uncertain' in statuses else 'READY_FOR_OWNER_CONSIDERATION')
+    digest=hashlib.sha256(json.dumps(saved['proposal'],sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+    return {'schema':1,'proposal_sha256':digest,'assessments':assessments,'state':state,
+            'provenance':'LOCAL_REVIEWER_DECLARATION_NOT_INDEPENDENTLY_VERIFIED',
+            'research_access':'LOCKED','holdout':'LOCKED','dispatch':'NOT_AUTHORIZED'}
+
+
+def plan_review_saved(parent,saved):
+    path=parent/PLAN_REVIEW_FILE
+    if not path.exists():
+        return None
+    obj=resume_read(path)
+    if obj!=plan_review(saved,obj['assessments']):
+        raise ValueError('PLAN_REVIEW_SAVED_MISMATCH')
+    return obj
+
+
+def plan_review_store(parent,saved,assessments):
+    expected=plan_review(saved,assessments)
+    followup_write_once(parent/PLAN_REVIEW_FILE,expected)
+    if plan_review_saved(parent,saved)!=expected:
+        raise ValueError('PLAN_REVIEW_SAVED_MISMATCH')
+    return expected
+
+
+def plan_review_dialog(parent,saved,win):
+    labels=('新規性','有用性','実現可能性','科学的妥当性','効率','停止条件')
+    prompts=('既存研究・既知結果との差を示す','どの判断や知識を改善するか','必要なデータ・権限・手法が揃うか','対照・バイアス・再現性・評価方法','予算内で十分な証拠を得られるか','中止・終了基準が明確か')
+    old=plan_review_saved(parent,saved)
+    if old is not None:
+        messagebox.showinfo('保存済み評価（実行不可）',old['state']+'\n'+'\n'.join(label+'：'+old['assessments'][axis]['status']+' / '+old['assessments'][axis]['evidence'] for axis,label in zip(PLAN_REVIEW_AXES,labels)),parent=win)
+        return
+    dlg=tk.Toplevel(win)
+    dlg.title('研究計画評価（実行承認ではありません）')
+    dlg.transient(win)
+    dlg.grab_set()
+    ttk.Label(dlg,text='根拠が未確認なら uncertain。全項目支持でも実行はできません。').pack(anchor='w',padx=10,pady=8)
+    fields={}
+    for axis,label,prompt in zip(PLAN_REVIEW_AXES,labels,prompts):
+        row=ttk.Frame(dlg)
+        row.pack(fill='x',padx=10,pady=3)
+        ttk.Label(row,text=label+'：'+prompt).pack(anchor='w')
+        status=ttk.Combobox(row,values=('uncertain','supported','failed'),state='readonly',width=12)
+        status.set('uncertain')
+        status.pack(side='left')
+        evidence=ttk.Entry(row,width=60)
+        evidence.pack(side='left',fill='x',expand=True,padx=5)
+        fields[axis]=(status,evidence)
+    def submit():
+        try:
+            result=plan_review_store(parent,saved,{axis:{'status':status.get(),'evidence':entry.get().strip()} for axis,(status,entry) in fields.items()})
+        except Exception:
+            messagebox.showerror('保存停止','全6項目の根拠が必要です。既存評価との不整合がある場合も停止します。',parent=dlg)
+            return
+        messagebox.showinfo('評価保存',result['state']+' / 研究実行ロック中',parent=dlg)
+        dlg.destroy()
+    ttk.Button(dlg,text='評価を保存（実行しない）',command=submit).pack(pady=10)
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4185,6 +4262,11 @@ class DataDesktop(UpdateDesktop):
                 def view_plan():
                     messagebox.showinfo('AI研究計画（未検証・実行不可）',plan_display(ps),parent=win)
                 ttk.Button(planbar,text='保存された研究計画',command=view_plan).pack(side='left')
+                if ps['proposal']['kind']!='no_proposal':
+                    review=plan_review_saved(parent,ps)
+                    if review is not None:
+                        ttk.Label(planbar,text='評価：'+review['state']).pack(anchor='w')
+                    ttk.Button(planbar,text='研究計画を評価・確認',command=lambda:plan_review_dialog(parent,ps,win)).pack(side='left',padx=4)
             else:
                 def plan_action(action):
                     detail=('公開PR #47へ固定の提案依頼を送信します。' if action=='send' else '公開PR #47から提案を取得し未検証の計画としてPC内に保存します。')

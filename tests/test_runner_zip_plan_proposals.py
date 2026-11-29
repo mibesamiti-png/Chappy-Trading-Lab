@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
@@ -109,3 +109,48 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.exchange('send')
         self.assertEqual(self.posts,0)
+
+    def assessments(self,status='supported'):
+        return {axis:dict(status=status,evidence='Reviewer checked a bounded fixture') for axis in scope['PLAN_REVIEW_AXES']}
+
+    def test_review_all_supported_not_authorization(self):
+        result=scope['plan_review'](scope['plan_evaluate'](self.proposal()),self.assessments())
+        self.assertEqual(result['state'],'READY_FOR_OWNER_CONSIDERATION')
+        self.assertEqual(result['dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['research_access'],'LOCKED')
+        self.assertEqual(result['holdout'],'LOCKED')
+
+    def test_review_uncertain_and_failed_veto(self):
+        saved=scope['plan_evaluate'](self.proposal())
+        assessments=self.assessments()
+        assessments['novelty']['status']='uncertain'
+        self.assertEqual(scope['plan_review'](saved,assessments)['state'],'EVIDENCE_REQUIRED')
+        assessments['stop_conditions']['status']='failed'
+        self.assertEqual(scope['plan_review'](saved,assessments)['state'],'REVISION_REQUIRED')
+
+    def test_review_missing_and_blank_rejected(self):
+        saved=scope['plan_evaluate'](self.proposal())
+        assessments=self.assessments()
+        del assessments['novelty']
+        with self.assertRaises(ValueError):
+            scope['plan_review'](saved,assessments)
+        assessments=self.assessments()
+        assessments['novelty']['evidence']=''
+        with self.assertRaises(ValueError):
+            scope['plan_review'](saved,assessments)
+
+    def test_review_no_proposal_rejected(self):
+        with self.assertRaises(ValueError):
+            scope['plan_review'](scope['plan_evaluate'](scope['plan_template'](self.record)),self.assessments())
+
+    def test_review_immutable_and_bound_to_proposal(self):
+        saved=scope['plan_evaluate'](self.proposal())
+        self.assertIsNone(scope['plan_review_saved'](self.parent,saved))
+        expected=scope['plan_review_store'](self.parent,saved,self.assessments())
+        self.assertEqual(scope['plan_review_store'](self.parent,saved,self.assessments()),expected)
+        with self.assertRaises(ValueError):
+            scope['plan_review_store'](self.parent,saved,self.assessments('failed'))
+        other=self.proposal()
+        other['question']='A changed question'
+        with self.assertRaises(ValueError):
+            scope['plan_review_saved'](self.parent,scope['plan_evaluate'](other))

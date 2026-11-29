@@ -1,0 +1,3 @@
+# Runner plan review v0.8.32 candidate
+
+Six local reviewer-declared axes: novelty, usefulness, feasibility, scientific validity, efficiency, stop conditions. Each requires explicit evidence and supported/uncertain/failed status. A failure vetoes readiness; uncertainty requires evidence; all supported is only ready for owner consideration, not execution authorization. No automatic scientific scoring or independent verification is claimed. Review is local, immutable and SHA-256 bound to the existing proposal; v0.8.31 proposal format is unchanged. No proposal means no review. No network publication of reviewer notes, queue changes, lease acquisition, real-market access, holdout access, dispatch or scheduling. Candidate CI and PC acceptance required before distribution.
