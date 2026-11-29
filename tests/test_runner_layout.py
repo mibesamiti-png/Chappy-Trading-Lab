@@ -32,12 +32,12 @@ class LayoutTests(unittest.TestCase):
         owner.root=root
         calls=[]
         methods=('configure_folders','run_research_probe','run_ohlcv_probe','configure_parquet',
-                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings')
+                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings','prepare_migration_backup')
         for name in methods:
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
-        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn')
-        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn')
+        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn','migration_btn')
+        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn','migration_btn')
         check_names=('probe_btn','ohlcv_btn','parquet_btn','synthetic_run_btn','footer_probe_btn','batch_adapter_btn','dual_guard_btn','diag_btn')
         common=('auto_remote_btn','hlt_btn','hlt_status_label','research_lock_label')
         self.assertEqual(owner.runner_tabs.select(),str(owner.runner_main_tab))
@@ -93,6 +93,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root.update_idletasks()
     assert app.hlt_link is not None
     assert app.hlt_modules["runner_hlt_desktop"]
+    assert app.hlt_modules["runner_migration_preflight"].stage_backup_pair
     assert not app.hlt_link.blocks_update()
     root.destroy()
 print("HLT_DESKTOP_START_PASS")
