@@ -1,3 +1,25 @@
+## 2026-11-29 20:50 JST — 並行開発再開・現行基準（以下の過去記録より優先）
+- Lab正式チャンネル HEAD 62bf2de3ebb7b08ce9295fa9063b73d2d6f06402 v0.8.51、PR80 candidate c163104f0482bf49038877f485551fb3570630a3、CI46251062020 Windows/Linux SUCCESS。main a2f16d770c0334a5165a62bf7695eee5adca3108。Hub統合チャンネル HEAD 602a28cf273c8e0e21dac9ec03ccaa6b10dcc8d2、Rev29 delivery 47206a04c0bc618b6ae41c1d34b93c330130ad2d、publication CI46256721655 SUCCESS。
+- [HLT-04受入報告](https://github.com/mibesamiti-png/Chappy-Hub/blob/602a28cf273c8e0e21dac9ec03ccaa6b10dcc8d2/HLT_INSTALLED_REAL_ACCEPTANCE_20261129.md): owner保存済みexportをオフライン照合し、固定人工2/2サイクル、8 AI判断、18/40状態変更receipt、固定計算1回の再利用、報告11055 tokens、24/24 digest一致、STOPPED/EVALUATOR_STOP。過去3取消記録保持。独立PC実測、全HTTP件数、正確な経過・操作数・実請求、科学評価/レビュー独立性は未確認。数値誤認はHub判断品質課題。再試験不要。成功終端を取消済みと推定しない。
+- D3/CTL-001 最優先、BLOCKED/UNVERIFIED。元Work registry、私有成果、チェックポイント、共有科学RunGuard DB、実CAS、正確な研究版と独立継続の同一性へ至る認可済み直接経路が現セッションに確認できない。以前の選択DB/完了ID4件、基礎依存PASS、専用PyArrow/calendar RECORDED_PASSを保持するが現在の実証に代用しない。旧PR47 33コメント・最後7251846177、12/12消費済み、新COMMAND/PLAN禁止。私有経路探索・代替DB・再取得・研究再実行なし。D6/2026ロック。
+- HubはAIモデル・議論・汎用メモリ/失敗学習・プロンプト・判断制御、Labは計算・データ・私有成果・チェックポイント・排他・安全復帰・研究GUI・認可済み受信/返信。相手repoのコード変更なし。独立内部実装は先行可。HLT v1固定スキーマ/HMAC/ID/digest/永続claim/receipt/有限権限/停止/取消を維持。変更必要時のみIssue10へ目的、差分、互換性、移行、試験を提案し双方合意後配信。自然言語のAI主張は測定証拠ではない。実測値/単位/条件/期待値/結果ID/検証状態/再現条件/利用制限は既存ローカル証拠を基準とし、未許可の私有項目やwire追加は行わない。
+- UX-01: 通常必須操作0。新規承認は別扱い。期限/消費/取消済み許可復活なし、無断再試行・予算拡大・実AI呼出・市場・封印・売買・scheduleなし。ソフト完成条件と研究開始条件は別。
+
+| Gate | 現在の根拠と残る正式条件 |
+|---|---|
+| D0 | PASS 限定通信/署名配信基準維持 |
+| D1 | 旧人工12件・自動更新観測済み。有効な保存済み権限での独立再起動/更新復帰、失効/取消維持、正常操作0の実機証拠が残る |
+| D2 | HLT04限定実機主要動作PASS。HLT05復帰・UX01実測・全体受入はOPEN |
+| D3 | BLOCKED 元環境同一性・共有科学DB/CAS・依存・完了認識・中断復帰の独立証拠 |
+| D4 | 有限枠・過去履歴保持・私有ローカル結果結合実装済み。復帰、実科学私有経路の同一性/認可は未確認 |
+| D5 | 人工実AI2サイクルPASS、独立レビューUNVERIFIED、科学評価NOT_PERFORMED。再起動境界と総合受入はOPEN |
+| D6 | LOCKED 別承認と研究前提成立まで実行禁止 |
+| D7 | 統合GUI配信済み、保存結果/停止/復帰の見える化、最小画面・総合受入/UX01が残る |
+
+参考推定の旧64.3%はHLT04以前の歴史値。未検証ゲートを閉じず、今回の定量受入(2/2,8,18,1)を優先する。D0のみ正式全条件閉鎖。次: D3の認可済み元経路がなければ独立D1/D4の中途checkpoint復元・receipt照合・再送拒否を既存DesktopLink/LocalCycleHost/SQLiteで人工試験。既存成功試験を単に繰り返さず、中途再起動境界を追加。正式配信は別ゲート。
+
+---
+
 ## Installed update observation (2026-11-29 JST)
 After publication, the existing user-PC Runner window changed to v0.8.50 without this Work invoking an update action. The Hub window was replaced, its installation marker changed 22 -> 23, and installed app/integrated_ui.py SHA256 is 6fb14e3946718355ad21a9537132c6d35773560fb77e3c7c1c6ca3cfd2b11e08, exactly the published payload. Existing installed Hub updater text matches the reviewed updater after line-ending normalization. These observations establish update/application launch evidence only: new HLT consent, saved active-grant restoration, live pairing, provider judgment and installed two-cycle UX acceptance remain OPEN. No setup/approval or paid API action was performed.
 Hub publication CI46246579435 succeeded including existing integrated validation, package construction and Linux Docker regression. Lab signed release remains 175fee5d6e79379161147549e573a7634eccbabe; Hub manifest publication 348a6c152d0e61c22338f7b807a1164d36c0a40b pins d90922177b4e71e23bf1c95cef3ba75f6832f52e. Routine required owner operations during observed updates: 0. D3/CTL-001 remains blocked; 2026/D6 locked.
