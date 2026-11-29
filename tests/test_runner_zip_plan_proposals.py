@@ -5,6 +5,8 @@ import json
 import os
 import re
 import tempfile
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
@@ -675,3 +677,136 @@ class PlanTests(unittest.TestCase):
         self.analysis_exchange('receive')
         self.assertEqual(scope['pilot_analysis_saved'](self.parent,rec)['state'],'NEXT_HYPOTHESIS_DRAFT_ONLY')
         self.assertEqual(self.posts,5)
+
+
+    def fresh_cycle_step(self,operation,action='receive',deny_compute=False):
+        # Every operation imports the same production function definitions in
+        # a NEW Python process. Only the mock mailbox and actual local JSON
+        # receipts persist; no actual PC, GUI restart or live AI is claimed.
+        worker=r"""
+import json,runpy,sys
+from pathlib import Path
+module=runpy.run_path(sys.argv[1])
+s=module['scope']
+parent=Path(sys.argv[2])
+payload=json.load(sys.stdin)
+comments=payload['comments']
+s['job_fetch']=lambda api:payload['live']
+def api(endpoint,method='GET',body=None):
+    if endpoint==s['MAIL_GET'] and method=='GET':
+        return comments[:]
+    if endpoint==s['MAIL_POST'] and method=='POST':
+        comments.append(dict(id=len(comments)+1,body=body['body'],author_association='OWNER'))
+        return comments[-1]
+    raise AssertionError('unexpected endpoint')
+def refuse_compute():
+    raise AssertionError('completed or stopped pilot must not run')
+if payload['deny_compute']:
+    s['pilot_compare']=refuse_compute
+try:
+    fn=s[payload['operation']]
+    if payload['operation']=='pilot_execute':
+        result=fn(parent,api,approved=True)
+    else:
+        result=fn(parent,api,payload['action'],approved=True)
+    out=dict(result=result,comments=comments,error=None)
+except (ValueError,FileNotFoundError) as exc:
+    out=dict(result=None,comments=comments,error=type(exc).__name__+':'+str(exc))
+print(json.dumps(out,ensure_ascii=True))
+"""
+        before=sum(c['body'].startswith(('CTL_PLAN_REQUEST_V1\n','CTL_PLAN_CRITIQUE_REQUEST_V1\n','CTL_PLAN_REVISION_REQUEST_V1\n','CTL_PLAN_REASSESS_REQUEST_V1\n','CTL_PILOT_ANALYSIS_REQUEST_V1\n')) for c in self.comments)
+        p=subprocess.run([sys.executable,'-I','-c',worker,str(Path(__file__).resolve()),str(self.parent)],
+                         input=json.dumps(dict(comments=self.comments,live=self.live,operation=operation,action=action,deny_compute=deny_compute)),
+                         text=True,encoding='utf-8',capture_output=True,timeout=20)
+        self.assertEqual(p.returncode,0,p.stderr)
+        out=json.loads(p.stdout)
+        self.comments=out['comments']
+        after=sum(c['body'].startswith(('CTL_PLAN_REQUEST_V1\n','CTL_PLAN_CRITIQUE_REQUEST_V1\n','CTL_PLAN_REVISION_REQUEST_V1\n','CTL_PLAN_REASSESS_REQUEST_V1\n','CTL_PILOT_ANALYSIS_REQUEST_V1\n')) for c in self.comments)
+        self.posts+=after-before
+        return out
+
+    def fresh_success(self,operation,action='receive',deny_compute=False):
+        out=self.fresh_cycle_step(operation,action,deny_compute)
+        self.assertIsNone(out['error'])
+        return out['result']
+
+    def fresh_revised_cycle(self,status='supported'):
+        self.assertEqual(self.fresh_success('plan_exchange','send')[0],'SENT')
+        self.assertEqual(self.fresh_success('plan_exchange')[0],'WAITING')
+        self.reply(self.proposal())
+        self.assertEqual(self.fresh_success('plan_exchange')[0],'SAVED')
+        saved=scope['plan_saved'](self.parent,self.record)
+        self.assertEqual(self.fresh_success('critique_exchange','send')[0],'SENT')
+        cr=scope['critique_record'](self.record,saved)
+        self.critique_reply(self.critique_response(cr))
+        self.assertEqual(self.fresh_success('critique_exchange')[0],'SAVED')
+        crit=scope['critique_saved'](self.parent,cr,saved)
+        rv=scope['revision_record'](self.record,saved,crit)
+        self.assertEqual(self.fresh_success('revision_exchange','send')[0],'SENT')
+        self.revision_reply(self.revision_response(saved,crit,rv))
+        self.assertEqual(self.fresh_success('revision_exchange')[0],'SAVED')
+        rs=scope['revision_saved'](self.parent,rv,self.record,saved,crit)
+        rr=scope['reassess_record'](self.record,saved,crit,rv,rs)
+        self.assertEqual(self.fresh_success('reassess_exchange','send')[0],'SENT')
+        self.reassess_reply(self.reassess_response(rr,status))
+        self.assertEqual(self.fresh_success('reassess_exchange')[0],'SAVED')
+        return scope['reassess_saved'](self.parent,rr,rs)
+
+    def test_cycle_fresh_processes_revised_full_path_and_reuse(self):
+        final=self.fresh_revised_cycle()
+        self.assertEqual(final['state'],'READY_FOR_OWNER_CONSIDERATION')
+        receipt=self.fresh_success('pilot_execute')
+        self.assertEqual(receipt['state'],'FIXED_FIXTURE_PASS')
+        self.assertEqual(self.fresh_success('pilot_execute',deny_compute=True),receipt)
+        _,_,rec=scope['pilot_analysis_context'](self.parent,self.record)
+        self.assertEqual(self.fresh_success('pilot_analysis_exchange','send')[0],'SENT')
+        self.assertEqual(self.fresh_success('pilot_analysis_exchange')[0],'WAITING')
+        self.analysis_reply(self.analysis_response(rec,True))
+        self.assertEqual(self.fresh_success('pilot_analysis_exchange')[0],'SAVED')
+        result=scope['pilot_analysis_saved'](self.parent,rec)
+        self.assertEqual(result['state'],'NEXT_HYPOTHESIS_DRAFT_ONLY')
+        self.assertEqual(result['next_dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['research_access'],'LOCKED')
+        self.assertEqual(result['holdout'],'LOCKED')
+        self.assertEqual(receipt['market_member_reads'],0)
+        before={p.name:p.read_bytes() for p in self.parent.iterdir()}
+        self.assertEqual(self.fresh_success('pilot_analysis_exchange','send')[0],'SAVED')
+        self.assertEqual(self.fresh_success('pilot_execute',deny_compute=True),receipt)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.parent.iterdir()})
+        self.assertEqual(self.posts,5)
+
+    def test_cycle_fresh_processes_final_stop(self):
+        final=self.fresh_revised_cycle('uncertain')
+        self.assertEqual(final['state'],'FINAL_STOP_UNCERTAIN')
+        before={p.name:p.read_bytes() for p in self.parent.iterdir()}
+        for operation in ('pilot_execute','pilot_analysis_exchange'):
+            out=self.fresh_cycle_step(operation,'send',deny_compute=True)
+            self.assertIsNotNone(out['error'])
+        self.assertEqual(self.fresh_success('revision_exchange','send')[0],'SAVED')
+        self.assertEqual(self.fresh_success('reassess_exchange','send')[0],'SAVED')
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.parent.iterdir()})
+        self.assertEqual(self.posts,4)
+
+    def test_cycle_fresh_processes_interrupted_claim(self):
+        self.fresh_revised_cycle()
+        record=scope['pilot_context'](self.parent,self.record)[0]
+        scope['followup_write_once'](self.parent/scope['PLAN_PILOT_START'],record)
+        before={p.name:p.read_bytes() for p in self.parent.iterdir()}
+        out=self.fresh_cycle_step('pilot_execute',deny_compute=True)
+        self.assertEqual(out['error'],'ValueError:PILOT_ALREADY_STARTED_RECONCILE')
+        self.assertFalse((self.parent/scope['PLAN_PILOT_RESULT']).exists())
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.parent.iterdir()})
+        self.assertEqual(self.posts,4)
+
+    def test_cycle_fresh_processes_remote_or_queue_drift(self):
+        self.fresh_revised_cycle()
+        before={p.name:p.read_bytes() for p in self.parent.iterdir()}
+        self.live=dict(self.live,remote='OBSERVED_ACTIVE_STOP')
+        self.assertIsNotNone(self.fresh_cycle_step('pilot_execute',deny_compute=True)['error'])
+        self.live=dict(self.live,remote='OBSERVED_IDLE_NOT_ACQUIRED')
+        obj=json.loads(self.comments[-1]['body'][len(scope['REASSESS_RESULT']):])
+        obj['conclusion']='Changed after local receipt'
+        self.comments[-1]['body']=scope['REASSESS_RESULT']+json.dumps(obj)
+        self.assertIsNotNone(self.fresh_cycle_step('pilot_execute',deny_compute=True)['error'])
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.parent.iterdir()})
+        self.assertEqual(self.posts,4)
