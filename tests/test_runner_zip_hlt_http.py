@@ -162,3 +162,13 @@ class HltHttpTests(unittest.TestCase):
         self.assertEqual(result[0]['state'],'STOPPED')
         self.assertNotIn('request',result[0])
         self.assertEqual(len(self.calls),1)
+
+
+    def test_active_listener_cannot_be_replaced(self):
+        # Address reuse on POSIX only permits recovery after the old listener
+        # closes; never allow a competing listener on the active endpoint.
+        with self.assertRaises(OSError):
+            competing=listener.LoopbackServer(self.server.server_port,self.dispatch)
+            competing.server_close()
+        self.assertEqual(self.call(self.req('status',None))['next_seq'],1)
+        self.assertEqual(self.calls,[])
