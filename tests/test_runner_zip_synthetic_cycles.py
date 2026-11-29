@@ -161,3 +161,81 @@ class SyntheticCycleTests(unittest.TestCase):
         self.assertEqual(stopped['state'],'STOPPED')
         self.assertNotIn('request',stopped)
         self.assertEqual(self.f.comments,[])
+
+
+    def test_hlt_host_drives_existing_two_cycles_and_reopens(self):
+        import hmac
+        import hashlib
+        from runner_hlt_host import LocalCycleHost
+        import runner_hlt_journal as journal
+        import runner_hlt_wire as wire
+        pair='a'*32; sid=self.session['session_id']; key=b'x'*32
+        journal.provision(self.root,pair,sid,40)
+        cancel=threading.Event()
+        def make_host():
+            return LocalCycleHost(self.root,self.s,key=key,pairing_id=pair,
+                session_id=sid,now=lambda:self.now,pairing_valid=lambda:True,
+                execution_allowed=lambda _:self.allow,context_allowed=lambda _:True,
+                execution_lock=self.lock,cancel=cancel,app_version='0.8.49')
+        host=make_host()
+        counter=0
+        seq=1
+        def call(op,body,number=None):
+            nonlocal counter
+            counter+=1
+            req=dict(v=1,kind='request',pairing_id=pair,session_id=sid,
+                     request_id=('%032x'%counter),issued=self.now,
+                     op=op,seq=number,body=body)
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            out=wire.decode(host.rpc(raw))
+            mac=out.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(out),hashlib.sha256).hexdigest())
+            self.assertEqual(out['request_sha256'],wire.digest(req))
+            return out['body']
+        def run_tick(response=None):
+            nonlocal seq
+            out=call('tick',{'response':response},seq)
+            seq+=1
+            return out
+        self.run_tick=run_tick
+        self.assertEqual(call('status',{})['next_seq'],1)
+        out,stages=self.drive()
+        self.assertEqual(out['completed_cycles'],2)
+        self.assertEqual(len(stages),8)
+        self.assertEqual(self.computations,1)
+        self.assertEqual(out['scientific_evaluation'],'NOT_PERFORMED')
+        self.assertEqual(out['independent_review'],'UNVERIFIED')
+        host=make_host()
+        status=call('status',{})
+        self.assertEqual(status['completed_cycles'],2)
+        self.assertEqual(status['next_seq'],seq)
+        last=status['last_receipt']
+        self.assertEqual(call('receipt',last)['result'],out)
+        self.now=700
+        self.assertEqual(call('status',{})['completed_cycles'],2)
+        self.assertEqual(call('receipt',last)['state'],'METADATA_ONLY')
+        self.assertEqual(call('stop',{})['state'],'STOPPED')
+        self.assertEqual(call('status',{})['completed_cycles'],2)
+        self.assertEqual(self.computations,1)
+        self.assertEqual(self.f.comments,[])
+
+    def test_hlt_host_requires_existing_session_and_context_authority(self):
+        from runner_hlt_host import LocalCycleHost
+        import runner_hlt_journal as journal
+        pair='a'*32; sid=self.session['session_id']
+        cancel=threading.Event()
+        def make_host(sid):
+            return LocalCycleHost(self.root,self.s,key=b'x'*32,pairing_id=pair,
+                session_id=sid,now=lambda:self.now,pairing_valid=lambda:True,
+                execution_allowed=lambda _:True,context_allowed=lambda _:False,
+                execution_lock=self.lock,cancel=cancel,app_version='0.8.49')
+        with self.assertRaises(FileNotFoundError):
+            make_host(sid)
+        journal.provision(self.root,pair,sid,40)
+        with self.assertRaisesRegex(ValueError,'HLT_SESSION_BINDING'):
+            make_host('f'*32)
+        host=make_host(sid)
+        self.assertTrue(host._authorized())
+        self.assertFalse(host._readable())
+        self.assertEqual(self.computations,0)
+        self.assertEqual(journal.status(self.root,pair,sid)['next_seq'],1)
