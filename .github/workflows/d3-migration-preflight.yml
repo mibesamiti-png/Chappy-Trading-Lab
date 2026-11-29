@@ -1,0 +1,33 @@
+name: D3 migration preflight
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/migration_preflight.py'
+      - 'scripts/run_guard.py'
+      - 'tests/test_migration_preflight.py'
+      - 'tests/test_run_guard.py'
+      - 'operations/D3_MIGRATION.md'
+      - '.github/workflows/d3-migration-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Synthetic backup and existing guard tests only
+        run: |
+          python -m unittest discover -s tests -p test_migration_preflight.py -v
+          python -m unittest discover -s tests -p test_run_guard.py -v
