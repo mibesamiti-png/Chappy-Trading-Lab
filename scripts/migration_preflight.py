@@ -5,6 +5,8 @@ The report is deliberately status-only; a backup is not the authoritative DB.
 import datetime as dt
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import sqlite3
 import stat
@@ -112,6 +114,31 @@ def _inspect_database(raw):
         conn.close()
 
 
+def _inspect_metadata(registry, catalog, raw):
+    _require(type(registry) is dict and set(registry) == {"private_catalog","shared_guard","readme"}
+             and all(type(v) is str and v for v in registry.values()), "INVALID_REGISTRY")
+    _require(type(catalog) is dict and catalog.get("active_automation") is False
+             and type(catalog.get("holdout")) is str
+             and catalog["holdout"].startswith("sealed;"), "RESEARCH_SCOPE_UNVERIFIED")
+    artifacts = catalog.get("artifacts")
+    _require(type(artifacts) is dict and 0 < len(artifacts) <= 10000, "INVALID_CATALOG")
+    for entry in artifacts.values():
+        _require(type(entry) is dict and set(entry) == {"path","sha256","size"}
+                 and type(entry["path"]) is str and bool(entry["path"])
+                 and type(entry["size"]) is int and entry["size"] >= 0
+                 and type(entry["sha256"]) is str
+                 and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]) is not None,
+                 "INVALID_ARTIFACT_METADATA")
+    counts, private = _inspect_database(raw)
+    private.update(registry=_canonical_digest(registry), catalog=_canonical_digest(catalog))
+    report = {"status":"BACKUP_METADATA_VERIFIED", "artifact_references":len(artifacts),
+        "completion_counts":counts, "completion_total":sum(counts.values()),
+        "checkpoint":"PRESENT", "archived_guard":"RELEASED",
+        "live_identity":"UNVERIFIED", "artifact_contents":"UNVERIFIED",
+        "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
+    return report, private
+
+
 def _snapshot(path):
     """Read and compare only the exact metadata members from this archive opening."""
     try:
@@ -121,28 +148,7 @@ def _snapshot(path):
                      "DATABASE_SIDECAR_PRESENT")
             registry = _json(_read_member(archive, REGISTRY, MAX_MEMBER))
             catalog = _json(_read_member(archive, CATALOG, MAX_MEMBER))
-            _require(type(registry) is dict and set(registry) == {"private_catalog","shared_guard","readme"}
-                     and all(type(v) is str and v for v in registry.values()), "INVALID_REGISTRY")
-            _require(type(catalog) is dict and catalog.get("active_automation") is False
-                     and type(catalog.get("holdout")) is str
-                     and catalog["holdout"].startswith("sealed;"), "RESEARCH_SCOPE_UNVERIFIED")
-            artifacts = catalog.get("artifacts")
-            _require(type(artifacts) is dict and 0 < len(artifacts) <= 10000, "INVALID_CATALOG")
-            for entry in artifacts.values():
-                _require(type(entry) is dict and set(entry) == {"path","sha256","size"}
-                         and type(entry["path"]) is str and bool(entry["path"])
-                         and type(entry["size"]) is int and entry["size"] >= 0
-                         and type(entry["sha256"]) is str
-                         and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]) is not None,
-                         "INVALID_ARTIFACT_METADATA")
-            counts, private = _inspect_database(_read_member(archive, GUARD, MAX_DB))
-            private.update(registry=_canonical_digest(registry), catalog=_canonical_digest(catalog))
-        report = {"status":"BACKUP_METADATA_VERIFIED", "artifact_references":len(artifacts),
-                "completion_counts":counts, "completion_total":sum(counts.values()),
-                "checkpoint":"PRESENT", "archived_guard":"RELEASED",
-                "live_identity":"UNVERIFIED", "artifact_contents":"UNVERIFIED",
-                "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
-        return report, private
+            return _inspect_metadata(registry, catalog, _read_member(archive, GUARD, MAX_DB))
     except PreflightBlocked:
         raise
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
@@ -164,6 +170,10 @@ def compare_backups(backup_path, candidate_path):
     """
     left, first = _snapshot(backup_path)
     right, second = _snapshot(candidate_path)
+    return _compare(left, first, right, second)
+
+
+def _compare(left, first, right, second):
     checks = {key: "MATCH" if first[key] == second[key] else "DIFFERENT"
               for key in ("registry", "catalog", "guard", "completions")}
     return {"status":"SNAPSHOT_METADATA_MATCH" if all(v == "MATCH" for v in checks.values())
@@ -173,3 +183,71 @@ def compare_backups(backup_path, candidate_path):
             "freshness":"UNVERIFIED", "live_identity":"UNVERIFIED",
             "artifact_contents":"UNVERIFIED", "old_writer_retirement":"UNVERIFIED",
             "migration":"NOT_PERFORMED", "execution":"LOCKED", "holdout":"LOCKED"}
+
+
+def _regular_identity(st):
+    _require(stat.S_ISREG(st.st_mode)
+             and not getattr(st, "st_file_attributes", 0) & 0x400,
+             "ORIGIN_UNSUPPORTED_FILE")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _read_origin_file(path, limit):
+    # Only caller-selected, already-authorized local paths. Never follow a
+    # registry reference, create a directory, or open an SQLite connection.
+    path = Path(path)
+    before = _regular_identity(path.lstat())
+    _require(0 < before[2] <= limit, "ORIGIN_FILE_SIZE")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        _require(_regular_identity(os.fstat(stream.fileno())) == before,
+                 "ORIGIN_CHANGED")
+        raw = stream.read(limit + 1)
+        _require(len(raw) == before[2] and
+                 _regular_identity(os.fstat(stream.fileno())) == before and
+                 _regular_identity(path.lstat()) == before, "ORIGIN_CHANGED")
+    return before, raw
+
+
+def _no_sidecars(path):
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(str(path) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise PreflightBlocked("ORIGIN_DATABASE_SIDECAR_PRESENT")
+
+
+def compare_origin_files(backup_path, *, registry_path, catalog_path, guard_path):
+    """Read exact caller-selected origin metadata, with no source DB writes.
+
+    Two bounded reads detect observed changes. Not an atomic cross-file snapshot,
+    proof of writer retirement, or permission grant; refuse WAL/journal state.
+    The intended executor must supply authorized paths, never guess or resolve
+    them from untrusted metadata. Output is status-only.
+    """
+    try:
+        left, first = _snapshot(backup_path)
+        paths = ((registry_path, MAX_MEMBER), (catalog_path, MAX_MEMBER),
+                 (guard_path, MAX_DB))
+        _no_sidecars(guard_path)
+        initial = [_read_origin_file(path, limit) for path, limit in paths]
+        _no_sidecars(guard_path)
+        final = [_read_origin_file(path, limit) for path, limit in paths]
+        _no_sidecars(guard_path)
+        _require(initial == final, "ORIGIN_CHANGED")
+        # The raw bytes are deserialized only into the private in-memory DB.
+        right, second = _inspect_metadata(_json(final[0][1]),
+                                          _json(final[1][1]), final[2][1])
+        report = _compare(left, first, right, second)
+        report["status"] = ("ORIGIN_METADATA_MATCH" if report["status"] ==
+                            "SNAPSHOT_METADATA_MATCH" else "ORIGIN_METADATA_DIVERGENCE")
+        report["origin_observation"] = "TWO_READS_MATCH"
+        report["atomic_snapshot"] = "UNVERIFIED"
+        return report
+    except PreflightBlocked:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, OverflowError,
+            RecursionError, sqlite3.Error, RuntimeError, NotImplementedError):
+        raise PreflightBlocked("ORIGIN_UNREADABLE_OR_INVALID") from None
