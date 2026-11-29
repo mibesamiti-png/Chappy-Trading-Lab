@@ -3964,6 +3964,156 @@ def plan_review_dialog(parent,saved,win):
     ttk.Button(dlg,text='評価を保存（実行しない）',command=submit).pack(pady=10)
 
 
+
+CRITIQUE_REQUEST_FILE='ctl_plan_critique_request_v1.json'
+CRITIQUE_RESULT_FILE='ctl_plan_critique_result_v1.json'
+CRITIQUE_REQUEST='CTL_PLAN_CRITIQUE_REQUEST_V1\n'
+CRITIQUE_RESULT='CTL_PLAN_CRITIQUE_RESULT_V1\n'
+
+
+def critique_record(record,saved):
+    obj=plan_validate(json.dumps(saved['proposal'],ensure_ascii=False),record)
+    if saved!=plan_evaluate(obj) or obj['kind']=='no_proposal':
+        raise ValueError('CRITIQUE_NO_PROPOSAL')
+    digest=hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
+    return {'schema':1,'proposal_request_id':obj['request_id'],'proposal_sha256':digest,
+            'queue_sha256':record['queue_sha256'],'scope':'REVIEW_ONLY'}
+
+
+def critique_template(record):
+    return {'schema':1,'request_id':handoff_request_id(record),
+            'proposal_sha256':record['proposal_sha256'],
+            'assessments':{axis:{'status':'uncertain','evidence':''} for axis in PLAN_REVIEW_AXES},
+            'improvement':''}
+
+
+def critique_body(record):
+    return (CRITIQUE_REQUEST+'CTL 研究計画の批判的評価依頼（実行禁止）\n'
+            '提案作成とは別の評価役として、同じPR #47のCTL_PLAN_PROPOSAL_V1と最新公開管理文書を確認してください。'
+            '対象提案のrequest_id='+record['proposal_request_id']+' / SHA256='+record['proposal_sha256']+'\n'
+            '6項目を独立に supported / uncertain / failed で評価。確認できない主張はuncertain。各根拠は1行300文字以内。'
+            '既存研究の詳細が非公開なら新規性を断定しない。改善案は1行300文字以内、改善不要ならその根拠を記述。'
+            '私有データ、研究数値、私有パス、認証情報、コードを公開しない。研究実行・キュー変更・権限取得・2026封印アクセス・売買・定期実行は禁止。'
+            '次のマーカーとJSONだけをPR #47に返信。これは未検証の評価であり承認ではない。\n'
+            +json.dumps(critique_template(record),ensure_ascii=False,indent=2))
+
+
+def critique_evaluate(raw,record,saved):
+    if type(raw) is not str or not 1<=len(raw)<=8192:
+        raise ValueError('CRITIQUE_SIZE')
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out:
+                raise ValueError('CRITIQUE_DUPLICATE_KEY')
+            out[key]=value
+        return out
+    obj=json.loads(raw,object_pairs_hook=unique)
+    template=critique_template(record)
+    if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
+            obj['schema']!=1 or obj['request_id']!=template['request_id'] or
+            obj['proposal_sha256']!=record['proposal_sha256']):
+        raise ValueError('CRITIQUE_IDENTITY')
+    improvement=obj['improvement']
+    if type(improvement) is not str or not 1<=len(improvement)<=300 or improvement!=improvement.strip() or any(not c.isprintable() for c in improvement):
+        raise ValueError('CRITIQUE_IMPROVEMENT')
+    review=plan_review(saved,obj['assessments'])
+    if review['proposal_sha256']!=record['proposal_sha256']:
+        raise ValueError('CRITIQUE_PROPOSAL_MISMATCH')
+    return {'schema':1,'response':obj,'state':review['state'],
+            'provenance':'UNVERIFIED_AI_CRITIQUE_INDEPENDENCE_NOT_PROVEN',
+            'research_access':'LOCKED','holdout':'LOCKED','dispatch':'NOT_AUTHORIZED'}
+
+
+def critique_saved(parent,record,saved):
+    path=parent/CRITIQUE_RESULT_FILE
+    if not path.exists():
+        return None
+    result=resume_read(path)
+    if result!=critique_evaluate(json.dumps(result['response'],ensure_ascii=False),record,saved):
+        raise ValueError('CRITIQUE_SAVED_MISMATCH')
+    return result
+
+
+def critique_scan(comments,record,saved,proposal_record):
+    req,proposal=plan_scan(comments,proposal_record)
+    if req is None or proposal!=saved['proposal']:
+        raise ValueError('CRITIQUE_REMOTE_PROPOSAL_MISMATCH')
+    proposal_ids=[c['id'] for c in comments if c['body'].startswith(PLAN_RESULT)]
+    if len(proposal_ids)!=1:
+        raise ValueError('CRITIQUE_PROPOSAL_AMBIGUOUS')
+    requests=[]
+    results=[]
+    for c in comments:
+        body=c['body']
+        if not body.startswith((CRITIQUE_REQUEST,CRITIQUE_RESULT)):
+            continue
+        if (c.get('author_association') not in ('OWNER','MEMBER','COLLABORATOR') or
+                type(c.get('id')) is not int or c['id']<=0 or len(body)>9000):
+            raise ValueError('CRITIQUE_MAIL_AUTHOR')
+        if body.startswith(CRITIQUE_REQUEST):
+            if body!=critique_body(record) or c['id']<=proposal_ids[0]:
+                raise ValueError('CRITIQUE_REQUEST_MISMATCH')
+            requests.append(c['id'])
+        else:
+            results.append((c['id'],critique_evaluate(body[len(CRITIQUE_RESULT):],record,saved)))
+    if len(requests)>1 or len(results)>1 or (results and (not requests or results[0][0]<=requests[0])):
+        raise ValueError('CRITIQUE_MAIL_AMBIGUOUS')
+    return requests[0] if requests else None,results[0][1] if results else None
+
+
+def critique_exchange(parent,api,action,approved=False):
+    if approved is not True or action not in ('send','receive'):
+        raise ValueError('CRITIQUE_APPROVAL')
+    parent=local_folder(str(parent))
+    proposal_record=plan_record(job_fetch(api))
+    if resume_read(parent/PLAN_REQUEST_FILE)!=proposal_record:
+        raise ValueError('CRITIQUE_STALE_PROPOSAL_REQUEST')
+    saved=plan_saved(parent,proposal_record)
+    if saved is None:
+        raise ValueError('CRITIQUE_NO_PROPOSAL')
+    record=critique_record(proposal_record,saved)
+    path=parent/CRITIQUE_REQUEST_FILE
+    issued=path.exists()
+    if issued and resume_read(path)!=record:
+        raise ValueError('CRITIQUE_STALE_REQUEST')
+    if not issued and ((parent/CRITIQUE_RESULT_FILE).exists() or action!='send'):
+        raise ValueError('CRITIQUE_NO_REQUEST')
+    prior=critique_saved(parent,record,saved)
+    if prior is not None:
+        return ('SAVED','AI批判評価：'+prior['state']+' / 未検証・実行不可')
+    request_id,result=critique_scan(api(MAIL_GET),record,saved,proposal_record)
+    if not issued and request_id is not None:
+        raise ValueError('CRITIQUE_REMOTE_ORPHAN')
+    if plan_record(job_fetch(api))!=proposal_record or plan_saved(parent,proposal_record)!=saved:
+        raise ValueError('CRITIQUE_STATE_CHANGED')
+    if action=='receive':
+        if result is None:
+            return ('WAITING','AI批判評価の回答待ち')
+        followup_write_once(parent/CRITIQUE_RESULT_FILE,result)
+        if critique_saved(parent,record,saved)!=result:
+            raise ValueError('CRITIQUE_SAVED_MISMATCH')
+        return ('SAVED','AI批判評価：'+result['state']+' / 未検証・実行不可')
+    if request_id is not None:
+        return ('SENT','AI批判評価の依頼は送信済み')
+    if not issued:
+        followup_write_once(path,record)
+    response=api(MAIL_POST,'POST',{'body':critique_body(record)})
+    if type(response) is not dict or type(response.get('id')) is not int:
+        raise ValueError('CRITIQUE_POST_UNCERTAIN')
+    seen,_=critique_scan(api(MAIL_GET),record,saved,proposal_record)
+    if seen!=response['id']:
+        raise ValueError('CRITIQUE_POST_UNCERTAIN')
+    return ('SENT','AI批判評価の依頼を送信 / PR #47 / 研究未実行')
+
+
+def critique_display(result):
+    obj=result['response']
+    return ('AI批判評価：'+result['state']+' / 独立性・内容は未検証 / 実行不可\n'+
+            '\n'.join(axis+'：'+obj['assessments'][axis]['status']+' / '+obj['assessments'][axis]['evidence'] for axis in PLAN_REVIEW_AXES)+
+            '\n改善案：'+obj['improvement'])
+
+
 def plan_summary(saved):
     return ('AI研究計画：'+saved['state']+' / 種別：'+saved['proposal']['kind']+
             ' / 研究実行ロック中。提案の内容・新規性・実現可能性は未検証。')
@@ -4267,6 +4417,26 @@ class DataDesktop(UpdateDesktop):
                     if review is not None:
                         ttk.Label(planbar,text='評価：'+review['state']).pack(anchor='w')
                     ttk.Button(planbar,text='研究計画を評価・確認',command=lambda:plan_review_dialog(parent,ps,win)).pack(side='left',padx=4)
+                    crit=critique_record(pr,ps)
+                    cp=parent/CRITIQUE_REQUEST_FILE
+                    ci=cp.exists()
+                    if ci and resume_read(cp)!=crit:
+                        raise ValueError('CRITIQUE_STALE_REQUEST')
+                    cs=critique_saved(parent,crit,ps)
+                    critique_bar=ttk.Frame(pane)
+                    critique_bar.pack(fill='x',pady=4)
+                    if cs is not None:
+                        if not ci:
+                            raise ValueError('CRITIQUE_NO_REQUEST')
+                        ttk.Button(critique_bar,text='AI批判評価・改善案（未検証）',command=lambda:messagebox.showinfo('AI批判評価',critique_display(cs),parent=win)).pack(side='left')
+                    else:
+                        def critique_action(action):
+                            detail=('公開PR #47に提案IDと固定評価依頼を送信します。ローカル評価や研究データは送信しません。' if action=='send' else '公開PR #47から未検証のAI評価・改善案を受信します。')
+                            if messagebox.askyesno('AI批判評価',detail+' 実行承認ではありません。',parent=win):
+                                close()
+                                self.exchange_job_mail('critique_'+action)
+                        ttk.Button(critique_bar,text='AIに批判評価を依頼',command=lambda:critique_action('send')).pack(side='left',padx=4)
+                        ttk.Button(critique_bar,text='AI評価を受信',command=lambda:critique_action('receive'),state='normal' if ci else 'disabled').pack(side='left',padx=4)
             else:
                 def plan_action(action):
                     detail=('公開PR #47へ固定の提案依頼を送信します。' if action=='send' else '公開PR #47から提案を取得し未検証の計画としてPC内に保存します。')
@@ -4423,7 +4593,9 @@ class DataDesktop(UpdateDesktop):
         def run():
             try:
                 api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
-                if action.startswith('plan_'):
+                if action.startswith('critique_'):
+                    results.put(critique_exchange(parent,api,action[len('critique_'):],approved=True))
+                elif action.startswith('plan_'):
                     results.put(plan_exchange(parent,api,action[len('plan_'):],approved=True))
                 elif action.startswith('followup_'):
                     results.put(followup_exchange(parent,api,action[len('followup_'):],approved=True))
