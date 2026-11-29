@@ -89,5 +89,79 @@ print("HLT_DESKTOP_START_PASS")
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('HLT_DESKTOP_START_PASS',result.stdout)
 
+    def test_packaged_hlt_update_and_close_boundary(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,tkinter as tk,threading,time,json
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+sys.path[:0]=[str(Path(sys.argv[1]).parent),str(Path(sys.argv[1]).parents[2]/'tests')]
+module=SourceFileLoader("packaged_boundary_fixture",sys.argv[1]).load_module()
+import test_runner_zip_synthetic_cycles as fixture
+
+class TokenVault:
+    def load(self):return 'artificial-saved-auth'
+class PairVault:
+    def __init__(self,path):self.path=path
+    def save(self,raw):self.path.write_text(raw,encoding='utf-8')
+    def load(self):return self.path.read_text(encoding='utf-8')
+
+f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+f.setUp()
+try:
+    for mode in ('update','close'):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            session=base/'launcher';session.mkdir()
+            root=tk.Tk();root.withdraw()
+            app=module.DataDesktop(root,base/'existing.sqlite',session=session,vault=TokenVault())
+            # No background diagnostics, updater probes or GitHub operations.
+            # Explicitly drive the existing Tk callbacks in this fixture.
+            for callback in root.tk.splitlist(root.tk.call('after','info')):
+                root.after_cancel(callback)
+            hlt=app.hlt_modules['runner_hlt_desktop']
+            import socket
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            runtime=dict(f.s,VERSION=module.VERSION)
+            hlt.provision(base,runtime,f.session['queue_record'],app.saved_token,now=100,
+                          approved=True,port=port,vault_factory=PairVault)
+            link=hlt.DesktopLink(app,runtime,vault_factory=PairVault,now=lambda:101)
+            app.hlt_link=link;link.poll()
+            assert link.blocks_update() and not link.blocked,link.status
+            saved=(base/'synthetic_cycle_session.local.json').read_bytes()
+            (session/'update.json').write_text('{}',encoding='utf-8')
+            assert not app.update_tick()
+            assert not (session/'resume.json').exists()
+            if mode=='close':
+                app.close();app.close()
+                assert app.closing and link.cancel.is_set()
+                assert not app.update_tick()
+                app.hlt_settings()  # Closing guard must prevent any new setup dialog.
+            else:
+                link.shutdown()
+            deadline=time.monotonic()+8
+            while link.blocks_update() and time.monotonic()<deadline:
+                time.sleep(.02);link.poll()
+            assert not link.blocks_update()
+            assert (base/'synthetic_cycle_session.local.json').read_bytes()==saved
+            assert not (base/'synthetic_cycle_revoked.local.json').exists()
+            if mode=='update':
+                assert app.update_tick()
+                assert app.exit_code==75 and app.update_exiting
+                data=json.loads((session/'resume.json').read_text())
+                assert data==dict(resident=False,post=False,interval='60',update=True)
+            else:
+                assert app.closing and not app.busy
+                app.drain()
+                assert app.exit_code==0 and not (session/'resume.json').exists()
+    print('HLT_BOUNDARY_PASS')
+finally:
+    f.doCleanups()
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=40)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('HLT_BOUNDARY_PASS',result.stdout)
+
 if __name__=='__main__':
     unittest.main()

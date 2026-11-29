@@ -5991,6 +5991,8 @@ class DataDesktop(UpdateDesktop):
             self.root.after(500,self.hlt_poll)
 
     def hlt_settings(self):
+        if self.closing:
+            return
         from tkinter import filedialog
         link=self.hlt_link
         if link.blocks_update():
@@ -6060,10 +6062,15 @@ class DataDesktop(UpdateDesktop):
         return super().stop()
 
     def close(self):
+        if self.closing:
+            return
         link=getattr(self,'hlt_link',None)
         if link is not None and link.blocks_update():
+            # Latch closing before draining: no new jobs between listener
+            # release and destruction by the existing Desktop.drain loop.
+            self.closing=True
             link.shutdown()
-            self.root.after(150,self.close)
+            self.buttons()
             return
         return super().close()
 
