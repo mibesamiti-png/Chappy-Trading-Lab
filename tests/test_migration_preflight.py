@@ -1,0 +1,103 @@
+import json
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import migration_preflight as p
+from run_guard import RunGuard
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        db = self.root / "fixture.sqlite"
+        g = RunGuard(db)
+        g.acquire("fixture")
+        for task in sorted(p.TASKS):
+            g.finish_task("fixture", task, "synthetic-v1")
+        g.checkpoint("fixture", {"stage":"synthetic"})
+        g.release("fixture")
+        self.registry = {"private_catalog":"DO_NOT_OPEN","shared_guard":"DO_NOT_OPEN","readme":"fixture"}
+        self.catalog = {"holdout":"sealed; fixture", "active_automation":False,
+                        "artifacts":{"fake":{"path":"DO_NOT_OPEN","sha256":"a"*64,"size":1}}}
+        self.raw = db.read_bytes()
+        self.path = self.root / "backup.zip"
+
+    def make(self, extras=()):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr(p.REGISTRY, json.dumps(self.registry))
+            z.writestr(p.CATALOG, json.dumps(self.catalog))
+            z.writestr(p.GUARD, self.raw)
+            for name, value in extras:
+                z.writestr(name, value)
+
+    def test_valid_archive_is_read_only_and_not_authority(self):
+        self.make([("../not-extracted", b"fixture")])
+        before = self.path.read_bytes()
+        result = p.inspect_backup(self.path)
+        self.assertEqual(result["completion_total"], 4)
+        self.assertEqual(result["artifact_references"], 1)
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["live_identity"], "UNVERIFIED")
+        self.assertEqual(result["artifact_contents"], "UNVERIFIED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(sorted(x.name for x in self.root.iterdir()), ["backup.zip", "fixture.sqlite"])
+
+    def test_sidecar_rejected(self):
+        self.make([(p.GUARD+"-wal", b"fixture")])
+        with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
+            p.inspect_backup(self.path)
+
+    def test_automation_rejected(self):
+        self.catalog["active_automation"] = True
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "RESEARCH_SCOPE_UNVERIFIED"):
+            p.inspect_backup(self.path)
+
+    def test_boolean_size_rejected(self):
+        self.catalog["artifacts"]["fake"]["size"] = True
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_ARTIFACT_METADATA"):
+            p.inspect_backup(self.path)
+
+    def test_corrupt_database_rejected(self):
+        self.raw = b"not sqlite"
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_DATABASE"):
+            p.inspect_backup(self.path)
+
+    def test_active_guard_rejected(self):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute("UPDATE guard SET status='active'")
+            self.raw = c.serialize()
+        finally:
+            c.close()
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "GUARD_NOT_RELEASED"):
+            p.inspect_backup(self.path)
+
+    def test_missing_completion_rejected(self):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute("DELETE FROM completed WHERE task='CTL-002'")
+            self.raw = c.serialize()
+        finally:
+            c.close()
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "MISSING_COMPLETED_TASK"):
+            p.inspect_backup(self.path)
+
+
+if __name__ == "__main__":
+    unittest.main()
