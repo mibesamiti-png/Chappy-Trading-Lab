@@ -68,3 +68,26 @@ class LayoutTests(unittest.TestCase):
         self.check_layout('grid')
 if __name__=='__main__':
     unittest.main()
+
+    def test_packaged_desktop_initializes_without_missing_imports(self):
+        import subprocess,sys
+        code='''import sys,tempfile,tkinter as tk
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+module=SourceFileLoader("packaged_fixture",sys.argv[1]).load_module()
+with tempfile.TemporaryDirectory() as tmp:
+    root=tk.Tk()
+    root.withdraw()
+    app=module.DataDesktop(root,Path(tmp)/"existing.sqlite")
+    root.update_idletasks()
+    assert app.hlt_link is not None
+    assert app.hlt_modules["runner_hlt_desktop"]
+    assert not app.hlt_link.blocks_update()
+    root.destroy()
+print("HLT_DESKTOP_START_PASS")
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('HLT_DESKTOP_START_PASS',result.stdout)

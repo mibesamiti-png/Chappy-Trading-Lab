@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -130,7 +131,12 @@ class HltHttpTests(unittest.TestCase):
                 self.assertEqual((kind,data),('text/plain',b'REFUSED'))
         obj=json.loads(raw);obj['mac']='0'*64
         self.assertEqual(self.post(wire.canonical(obj))[0],400)
-        self.assertEqual(self.post(b'x'*65537)[0],400)
+        try:
+            self.assertEqual(self.post(b'x'*65537)[0],400)
+        except (ConnectionAbortedError,ConnectionResetError) as exc:
+            # Windows may reset a rejected socket with an unread oversize body.
+            # This is rejection only if the kernel and cursor below stayed untouched.
+            if os.name!='nt' or exc.winerror not in (10053,10054):raise
         self.assertEqual(self.calls,[])
         self.assertEqual(journal.status(self.root,self.pair,self.session)['next_seq'],1)
 
