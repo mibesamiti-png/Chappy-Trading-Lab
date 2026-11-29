@@ -1,3 +1,27 @@
+## 2026-11-29 JST — 最終受入Workの実測（過去の接続不可記述を更新）
+正式版 **v0.8.56** / signed `31b1cbbebc7f12fd71ce9e376beaa4a6c9138617` / PR85 / CI46264364828 Windows/Linux SUCCESS 662/662。コード・更新チャンネル変更なし。[独立Work受入証拠 PR86](https://github.com/mibesamiti-png/Chappy-Trading-Lab/blob/4216d733cdb22f99e9b5f4322dd26a75f465b076/runs/2026-11-29-final-origin-acceptance.md)（HEAD4216d733cdb22f99e9b5f4322dd26a75f465b076）。
+- 元ユーザー会話の既存私有参照から、元ignored registry/catalog/共有科学DBを別Workでread-only解決。推測探索・代替DBなし。登録資産21/21存在・サイズ一致、軽量非市場成果17/17 SHA256一致、元sourceサイズ/mtime一致。共通DBcheckpointとCTL002〜005の7完了版を読取、終了時もcheckpoint不変・guard released。残る4資産を全件再ハッシュしたとは主張しない。私有パス・値・checkpoint hashは公開しない。
+- **D3実行阻害**: 現Work通常権限で既存共通DBのO_RDWR openがPermissionError（書込前）。RunGuard取得/解放・競合試験は未実施。リモートleaseはidle・同一blobのまま、ローカル排他不能のため未取得。元環境の通常ライブラリAPI資格は未確認のまま。アクセス回避・権限拡大・代替作成・インストールなし。
+- 実機v0.8.56の研究/詳細2タブ・既存15コントロール・研究/2026ロック・終端状態を観測。最小設定850x650（外枠約870x682）で両タブのボタン表示。タブ移動で計算なし。既存ランチャーによるLab正常終了→別プロセス再起動で認証マスク・自動更新ON・終端18/40、2/2を復元。保護された39保存記録/台帳projectionが前後すべて一致。3過去取消保持、最新成功終端は取消markerなしをそのまま保持。
+- **限定**: inactive/terminal再起動であり、有効な実行途中枠・OS再起動・更新中断・全体HLT05/UX01の成功ではない。保護配布cacheは制限shellから読めず、実機source SHAの新たな独立照合なし。HLT04既存実AI成功は再利用、再実行0、新AI/課金0。
+- ユーザーへの通常操作要求 **0件**（ログ/伝言/パス再入力/更新/ジョブ開始の依頼なし）。AIが受入用GUI閲覧・サイズ変更・終了/起動を実施。active通常運転全期間の物理操作件数は未測定、全体UX01未合格。
+- D6は今回明示的にDISABLED/LOCKED。実市場研究・2026開封・PR47 COMMAND/PLAN・新許可・定期実行なし。参考実装進捗85.7%維持、v1.0完成とは宣言しない。
+
+### ゲート別更新（正式閉鎖を水増ししない）
+| Gate | 今回の実測 | 残り |
+|---|---|---|
+| D0 | 既存PASS維持 | 変更なし |
+| D1 | v0.8.56実機起動、inactive終端の正常再起動、39記録保持 | 有効枠途中の復帰/更新、OS再起動、UX01 |
+| D2 | 既存HLT04成功維持 | HubとHLT05/07調整 |
+| D3 | 元registry/成果/共通DB/checkpoint/7完了版の別Work読取 | DB RW PermissionError、RunGuard/CAS・通常依存・実行継続 |
+| D4 | 既存成果21サイズ、軽量17digest、checkpoint同一 | 科学実行経路はD3依存 |
+| D5 | 2/2・18/40保存終端と過去取消を再起動後保持 | active境界と全体UX01 |
+| D6 | 明示DISABLED/LOCKED | 研究は別承認、完成のために解禁しない |
+| D7 | 実機2タブ・15機能表示・最小サイズ・inactive復元 | 全機能実行/異常注入/総合UXは未実施 |
+v1.0はD3等の必須条件が残り未完成。追加機能や同じ人工計算で進捗率を上げない。
+
+---
+
 ## v1.0 final acceptance checklist (2026-11-29 21:54 JST)
 This checklist consolidates existing requirements without expanding them. Engineering candidate is v0.8.56, signed release 31b1cbbebc7f12fd71ce9e376beaa4a6c9138617; CI46264364828 662/662. No new execution permission is implied.
 | Gate | Accepted evidence | Remaining evidence / disposition |

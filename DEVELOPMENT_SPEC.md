@@ -1,3 +1,17 @@
+## 2026-11-29 JST — 最終受入Workの実測（過去の接続不可記述を更新）
+正式版 **v0.8.56** / signed `31b1cbbebc7f12fd71ce9e376beaa4a6c9138617` / PR85 / CI46264364828 Windows/Linux SUCCESS 662/662。コード・更新チャンネル変更なし。[独立Work受入証拠 PR86](https://github.com/mibesamiti-png/Chappy-Trading-Lab/blob/4216d733cdb22f99e9b5f4322dd26a75f465b076/runs/2026-11-29-final-origin-acceptance.md)（HEAD4216d733cdb22f99e9b5f4322dd26a75f465b076）。
+- 元ユーザー会話の既存私有参照から、元ignored registry/catalog/共有科学DBを別Workでread-only解決。推測探索・代替DBなし。登録資産21/21存在・サイズ一致、軽量非市場成果17/17 SHA256一致、元sourceサイズ/mtime一致。共通DBcheckpointとCTL002〜005の7完了版を読取、終了時もcheckpoint不変・guard released。残る4資産を全件再ハッシュしたとは主張しない。私有パス・値・checkpoint hashは公開しない。
+- **D3実行阻害**: 現Work通常権限で既存共通DBのO_RDWR openがPermissionError（書込前）。RunGuard取得/解放・競合試験は未実施。リモートleaseはidle・同一blobのまま、ローカル排他不能のため未取得。元環境の通常ライブラリAPI資格は未確認のまま。アクセス回避・権限拡大・代替作成・インストールなし。
+- 実機v0.8.56の研究/詳細2タブ・既存15コントロール・研究/2026ロック・終端状態を観測。最小設定850x650（外枠約870x682）で両タブのボタン表示。タブ移動で計算なし。既存ランチャーによるLab正常終了→別プロセス再起動で認証マスク・自動更新ON・終端18/40、2/2を復元。保護された39保存記録/台帳projectionが前後すべて一致。3過去取消保持、最新成功終端は取消markerなしをそのまま保持。
+- **限定**: inactive/terminal再起動であり、有効な実行途中枠・OS再起動・更新中断・全体HLT05/UX01の成功ではない。保護配布cacheは制限shellから読めず、実機source SHAの新たな独立照合なし。HLT04既存実AI成功は再利用、再実行0、新AI/課金0。
+- ユーザーへの通常操作要求 **0件**（ログ/伝言/パス再入力/更新/ジョブ開始の依頼なし）。AIが受入用GUI閲覧・サイズ変更・終了/起動を実施。active通常運転全期間の物理操作件数は未測定、全体UX01未合格。
+- D6は今回明示的にDISABLED/LOCKED。実市場研究・2026開封・PR47 COMMAND/PLAN・新許可・定期実行なし。参考実装進捗85.7%維持、v1.0完成とは宣言しない。
+
+### 元環境継承の実証境界
+原資産への読取接続と、同じ主体の共通DB書込/RunGuard/CAS付き実行資格を分離する。今回のD3は前者を実証し後者が制限された。登録済みRunner成果フォルダと元Workの私有registryは同一とは推定しない。工学台帳と科学RunGuardも別。既存環境への書込不可を別DB・権限回避・人工HLT経由の私有転送で補わない。終端/期限切れセッションの再起動は新許可や実行枠復活ではない。
+
+---
+
 ## 2026-11-29 20:50 JST — 並行開発再開・現行基準（以下の過去記録より優先）
 - Lab正式チャンネル HEAD 62bf2de3ebb7b08ce9295fa9063b73d2d6f06402 v0.8.51、PR80 candidate c163104f0482bf49038877f485551fb3570630a3、CI46251062020 Windows/Linux SUCCESS。main a2f16d770c0334a5165a62bf7695eee5adca3108。Hub統合チャンネル HEAD 602a28cf273c8e0e21dac9ec03ccaa6b10dcc8d2、Rev29 delivery 47206a04c0bc618b6ae41c1d34b93c330130ad2d、publication CI46256721655 SUCCESS。
 - [HLT-04受入報告](https://github.com/mibesamiti-png/Chappy-Hub/blob/602a28cf273c8e0e21dac9ec03ccaa6b10dcc8d2/HLT_INSTALLED_REAL_ACCEPTANCE_20261129.md): owner保存済みexportをオフライン照合し、固定人工2/2サイクル、8 AI判断、18/40状態変更receipt、固定計算1回の再利用、報告11055 tokens、24/24 digest一致、STOPPED/EVALUATOR_STOP。過去3取消記録保持。独立PC実測、全HTTP件数、正確な経過・操作数・実請求、科学評価/レビュー独立性は未確認。数値誤認はHub判断品質課題。再試験不要。成功終端を取消済みと推定しない。
