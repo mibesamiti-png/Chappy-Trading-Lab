@@ -19,7 +19,7 @@ class ListenerLifecycle:
 
     def start(self):
         with self._lock:
-            if self._server is not None or self._failed:
+            if self._server is not None or self._drain is not None or self._failed:
                 raise ValueError('HLT_LIFECYCLE_BOUND')
             server = self.host.listener(self.port)
             thread = threading.Thread(target=server.serve_forever,
@@ -40,7 +40,7 @@ class ListenerLifecycle:
     def begin_drain(self):
         """Asynchronous local shutdown; do not block Tk or cancel a saved grant."""
         with self._lock:
-            if self._server is None or self._drain is not None:
+            if self._server is None or self._drain is not None or self._failed:
                 return
             server, thread = self._server, self._thread
 
