@@ -1,3 +1,16 @@
+## 統合Workの最新状態（2026-11-29 JST・過去記述より優先）
+- 正式配信: Lab v0.8.50、PR79統合、署名付き正式チャンネルHEAD 175fee5d6e79379161147549e573a7634eccbabe。検証候補02118e9bfb8342202477559edf1b043312613ae6とGit tree一致、署名verified・owner一致。CI46246245452 Windows/Linux成功。
+- Hub Rev.23、PR11統合、payload d90922177b4e71e23bf1c95cef3ba75f6832f52e、配信マニフェスト348a6c152d0e61c22338f7b807a1164d36c0a40b。検証候補64dd9f6c24367d69f25a7931654849d78a627800とpayload tree一致。HLT CI46246249825、基盤CI46246254311成功。既存統合チャンネルを維持、旧recoveredチャンネル未変更。
+- Lab DataDesktopへ既存LocalCycleHost/ListenerLifecycle/共通execution lockを組込。保存済み有限許可・認証・ペアリングを復元、起動時の自動待受、終了時drain、実行中更新禁止、停止の永続取消を実装。署名付き6ファイル更新を維持、同梱ソース一致・manifest検証成功。
+- 既存Vaultはトークン形式専用でペアリングJSONを拒否する。原本vault.pyの配信ハッシュ一致を確認し、同じdpapi/atomic処理を薄いPairingVaultで再利用。Hubは初回に同一ユーザーDPAPIで保護された接続情報を選択・検証し、AI送信は別途明示承認。鍵の表示・コピー・平文ファイル・GitHub送信なし。
+- CI: Lab 301 Runner ZIP＋6人工Parquet＋11選択/OHLCV＋3実Tk起動/配置試験を両OSで実行、全workflow成功。Hub統合Windows139 PASS/1 Docker skip、Linux135 PASS/5 skip、HLT25試験と実BoundRun/Schedulerを含む2種類のcross試験成功。Windows実DPAPI往復も成功。人工2サイクル・18tick・模擬判断8回・固定計算1回であり、実APIではない。
+- 研究環境の保存済み証拠を既知の設定場所から読取のみで再確認: 選択済みDB/Pilot記録/完了ID4件PASS、元registry/正確な研究版/独立AIはUNVERIFIED。ベースPython SQLite/NumPy/pandas PASS、PyArrow/exchange_calendars NOT_INSTALLED。専用Parquet/カレンダー/人工パイプラインはRECORDED_PASS。現在の元Work共通DB・私有成果・チェックポイントの同一性確認には代用しない。
+- D3/CTL-001はBLOCKED/UNVERIFIED、D6・2026はロック。既存PR47の12/12は消費済み。新COMMAND/PLAN、研究実行、追加枠の有効化、外部AIの実呼出、私有成果送信、定期実行は0件。
+- 実機の新版本体適用・初回有限許可/AI送信同意・2アプリ接続・実AI判断・有効権限での再起動/更新・UX-01は未受入。Work内のTk/DPAPI利用不可と、通常Windows CIでの成功を区別する。現在のユーザーPCでの動作をCI成功と同一視しない。
+- UX-01通常操作要求0件。初回接続・有限人工実行・外部AI送信の必要な承認は省略しない。許可後の各ジョブに操作・ログ貼付・伝言を要求しない。
+- 次の開始点: 最新正式チャンネル、Hub Issue10、当PR68の最新HEADを確認。既存自動更新の適用を読取確認し、必要な明示承認が成立した場合だけ実機受入へ。完了済み研究・人工旧12件を再実行しない。
+
+
 # Work引き継ぎ・現在の実行境界 (2026-11-29 JST)
 
 最初に [USER_AUTOMATION_CONTRACT.md](USER_AUTOMATION_CONTRACT.md)、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)、[DEVELOPMENT_SPEC.md](DEVELOPMENT_SPEC.md) を読む。**UX-01: 初回設定後の通常操作要求0件。** 本書は研究・追加実行枠・私有情報公開・外部AI送信・スケジュールの承認ではない。
