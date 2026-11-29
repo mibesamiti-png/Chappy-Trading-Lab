@@ -1,0 +1,499 @@
+import json
+import hashlib
+import contextlib
+import io
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1] / part) for part in ("scripts","operations")]
+import runner_migration_preflight as p
+from run_guard import RunGuard, Busy, LostLease
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        db = self.root / "fixture.sqlite"
+        g = RunGuard(db)
+        g.acquire("fixture")
+        for task in sorted(p.TASKS):
+            g.finish_task("fixture", task, "synthetic-v1")
+        g.checkpoint("fixture", {"stage":"synthetic"})
+        g.release("fixture")
+        self.registry = {"private_catalog":"DO_NOT_OPEN","shared_guard":"DO_NOT_OPEN","readme":"fixture"}
+        self.catalog = {"holdout":"sealed; fixture", "active_automation":False,
+                        "artifacts":{"fake":{"path":"DO_NOT_OPEN","sha256":"a"*64,"size":1}}}
+        self.raw = db.read_bytes()
+        self.path = self.root / "backup.zip"
+
+    def make(self, extras=()):
+        with zipfile.ZipFile(self.path, "w") as z:
+            z.writestr(p.REGISTRY, json.dumps(self.registry))
+            z.writestr(p.CATALOG, json.dumps(self.catalog))
+            z.writestr(p.GUARD, self.raw)
+            for name, value in extras:
+                z.writestr(name, value)
+
+    def test_valid_archive_is_read_only_and_not_authority(self):
+        self.make([("../not-extracted", b"fixture")])
+        before = self.path.read_bytes()
+        result = p.inspect_backup(self.path)
+        self.assertEqual(result["completion_total"], 4)
+        self.assertEqual(result["artifact_references"], 1)
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["live_identity"], "UNVERIFIED")
+        self.assertEqual(result["artifact_contents"], "UNVERIFIED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(sorted(x.name for x in self.root.iterdir()), ["backup.zip", "fixture.sqlite"])
+
+    def comparison_pair(self):
+        self.make()
+        first = self.path
+        self.path = self.root / "candidate.zip"
+        return first
+
+    def mutate_db(self, sql):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute(sql)
+            c.commit()
+            self.raw = c.serialize()
+        finally:
+            c.close()
+
+    def test_identical_snapshots_do_not_prove_freshness_or_authority(self):
+        first = self.comparison_pair()
+        self.make()
+        before = (first.read_bytes(), self.path.read_bytes())
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_METADATA_MATCH")
+        self.assertEqual(set(result["checks"].values()), {"MATCH"})
+        for key in ("freshness","live_identity","artifact_contents","old_writer_retirement"):
+            self.assertEqual(result[key], "UNVERIFIED")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+        self.assertEqual((first.read_bytes(), self.path.read_bytes()), before)
+
+    def test_same_count_different_completion_refused(self):
+        first = self.comparison_pair()
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["backup_completion_total"], result["candidate_completion_total"])
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["completions"], "DIFFERENT")
+
+    def test_changed_checkpoint_detected(self):
+        first = self.comparison_pair()
+        self.mutate_db("UPDATE guard SET checkpoint='{}'")
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["guard"], "DIFFERENT")
+
+    def test_changed_registry_and_catalog_detected(self):
+        first = self.comparison_pair()
+        self.registry["shared_guard"] = "DIFFERENT_PRIVATE_REFERENCE"
+        self.catalog["artifacts"]["fake"]["sha256"] = "b"*64
+        self.make()
+        result = p.compare_backups(first, self.path)
+        self.assertEqual(result["status"], "SNAPSHOT_DIVERGENCE")
+        self.assertEqual(result["checks"]["registry"], "DIFFERENT")
+        self.assertEqual(result["checks"]["catalog"], "DIFFERENT")
+        self.assertNotIn("DIFFERENT_PRIVATE_REFERENCE", json.dumps(result))
+
+    def test_metadata_numeric_types_are_not_equal(self):
+        first = self.comparison_pair()
+        self.catalog["extra"] = 1
+        self.make()
+        second = self.path
+        self.path = self.root / "third.zip"
+        self.catalog["extra"] = True
+        self.make()
+        result = p.compare_backups(second, self.path)
+        self.assertEqual(result["checks"]["catalog"], "DIFFERENT")
+
+    def test_invalid_second_snapshot_fails_closed(self):
+        first = self.comparison_pair()
+        self.make([(p.GUARD+"-wal", b"fixture")])
+        with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
+            p.compare_backups(first, self.path)
+
+    def origin_files(self):
+        registry = self.root / "registry.json"
+        catalog = self.root / "catalog.json"
+        guard = self.root / "origin.sqlite"
+        registry.write_text(json.dumps(self.registry), encoding="utf-8")
+        catalog.write_text(json.dumps(self.catalog), encoding="utf-8")
+        guard.write_bytes(self.raw)
+        return dict(registry_path=registry, catalog_path=catalog, guard_path=guard)
+
+    def test_origin_comparison_read_only(self):
+        self.make()
+        paths = self.origin_files()
+        before = {p:p.read_bytes() for p in paths.values()}
+        result = p.compare_origin_files(self.path, **paths)
+        self.assertEqual(result["status"], "ORIGIN_METADATA_MATCH")
+        self.assertEqual(result["origin_observation"], "TWO_READS_MATCH")
+        for key in ("atomic_snapshot","live_identity","freshness","old_writer_retirement"):
+            self.assertEqual(result[key], "UNVERIFIED")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual({p:p.read_bytes() for p in paths.values()}, before)
+        self.assertEqual(len(list(self.root.iterdir())), 5)
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+
+    def test_origin_divergent_completion(self):
+        self.make()
+        self.mutate_db("UPDATE completed SET revision='different' WHERE task='CTL-002'")
+        paths = self.origin_files()
+        result = p.compare_origin_files(self.path, **paths)
+        self.assertEqual(result["status"], "ORIGIN_METADATA_DIVERGENCE")
+        self.assertEqual(result["checks"]["completions"], "DIFFERENT")
+        self.assertEqual(result["execution"], "LOCKED")
+
+    def test_origin_sidecar_rejected_without_opening_database(self):
+        self.make()
+        paths = self.origin_files()
+        pathlib.Path(str(paths["guard_path"])+"-wal").write_bytes(b"fixture")
+        with patch.object(p, "_read_origin_file", side_effect=AssertionError("unexpected read")):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_DATABASE_SIDECAR_PRESENT"):
+                p.compare_origin_files(self.path, **paths)
+
+    def test_origin_change_between_reads_rejected(self):
+        self.make()
+        paths = self.origin_files()
+        original = p._read_origin_file
+        calls = []
+        def change(path, limit):
+            calls.append(path)
+            if len(calls) == 4:
+                paths["registry_path"].write_text("{}", encoding="utf-8")
+            return original(path, limit)
+        with patch.object(p, "_read_origin_file", side_effect=change):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_CHANGED"):
+                p.compare_origin_files(self.path, **paths)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows file identity")
+    def test_native_windows_identity_change_rejected(self):
+        self.make()
+        paths = self.origin_files()
+        original = p._windows_open_identity
+        calls = []
+        def different(fd):
+            result = original(fd)
+            calls.append(result)
+            return (result[0], b"X" * 16) if len(calls) == 2 else result
+        with patch.object(p, "_windows_open_identity", side_effect=different):
+            with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_CHANGED"):
+                p.compare_origin_files(self.path, **paths)
+
+    def test_origin_missing_path_is_not_created(self):
+        self.make()
+        paths = self.origin_files()
+        paths["guard_path"].unlink()
+        with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_UNREADABLE_OR_INVALID"):
+            p.compare_origin_files(self.path, **paths)
+        self.assertFalse(paths["guard_path"].exists())
+
+    def test_stage_requires_separate_approval(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGING_APPROVAL_REQUIRED"):
+            p.stage_metadata(self.path, dest, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_preserves_exact_source_bytes_but_has_no_authority(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        before = {path:path.read_bytes() for path in paths.values()}
+        result = p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertEqual(result["status"], "INERT_METADATA_STAGED")
+        self.assertEqual(result["stage_readback"], "MATCH")
+        self.assertEqual(result["authority"], "NONE")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(result["migration"], "NOT_PERFORMED")
+        with zipfile.ZipFile(dest) as archive:
+            for name, key in ((p.REGISTRY,"registry_path"), (p.CATALOG,"catalog_path"),
+                              (p.GUARD,"guard_path")):
+                self.assertEqual(archive.read(name), before[paths[key]])
+            self.assertEqual(json.loads(archive.read(p.STAGE_MARKER)), p.STAGE_STATE)
+        self.assertEqual({path:path.read_bytes() for path in paths.values()}, before)
+        self.assertEqual(p.compare_backups(self.path, dest)["status"], "SNAPSHOT_METADATA_MATCH")
+        self.assertFalse(dest.read_bytes().startswith(b"SQLite format 3"))
+        self.assertNotIn("DO_NOT_OPEN", json.dumps(result))
+
+    def test_stage_refuses_divergent_metadata(self):
+        self.make()
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        with self.assertRaisesRegex(p.PreflightBlocked, "ORIGIN_DIVERGENCE"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_never_overwrites(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        dest.write_bytes(b"prior interrupted or existing stage")
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_ALREADY_EXISTS"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertEqual(dest.read_bytes(), b"prior interrupted or existing stage")
+
+    def test_stage_refuses_live_sqlite_destination(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "live.sqlite"
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_STAGE_DESTINATION"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertFalse(dest.exists())
+
+    def test_stage_readback_failure_never_reports_success(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        original = p._read_origin_file
+        def fail(path, limit):
+            if path == dest:
+                raise OSError("fixture readback failure")
+            return original(path, limit)
+        with patch.object(p, "_read_origin_file", side_effect=fail):
+            with self.assertRaisesRegex(p.PreflightBlocked, "STAGING_UNAVAILABLE_OR_INCOMPLETE"):
+                p.stage_metadata(self.path, dest, approved=True, **paths)
+        self.assertTrue(dest.exists())  # Inert stage retained for explicit reconciliation.
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_ALREADY_EXISTS"):
+            p.stage_metadata(self.path, dest, approved=True, **paths)
+
+    def retirement_fixture(self):
+        self.make()
+        paths = self.origin_files()
+        dest = self.root / "pending.ctl-stage"
+        p.stage_metadata(self.path, dest, approved=True, **paths)
+        return dest, paths["guard_path"], "ctl-retired-" + "a"*32
+
+    def mark_fixture_retired(self, guard, owner):
+        # Artificial fixture only. No actual retirement writer is implemented.
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
+            c.execute("UPDATE guard SET owner=?,status='active',deadline=? WHERE id=1",
+                      (owner, p.RETIREMENT_DEADLINE))
+
+    def test_retirement_fence_legacy_compatibility_and_history(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        before = guard.read_bytes()
+        result = p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+        self.assertEqual(result["status"], "RETIREMENT_FENCE_OBSERVED")
+        self.assertEqual(result["checkpoint"], "MATCH")
+        self.assertEqual(result["completions"], "MATCH")
+        self.assertEqual(result["old_writer_retirement"], "UNVERIFIED")
+        self.assertEqual(result["authority"], "NONE")
+        self.assertEqual(result["execution"], "LOCKED")
+        self.assertEqual(guard.read_bytes(), before)
+        legacy = RunGuard(guard)
+        with self.assertRaises(Busy):
+            legacy.acquire("old-writer")
+        with self.assertRaises(LostLease):
+            legacy.live(owner)
+        with self.assertRaises(LostLease):
+            legacy.release("old-writer")
+        self.assertEqual(legacy.inspect()["status"], "active")
+
+    def test_retirement_released_or_foreign_guard_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+        self.mark_fixture_retired(guard, "ctl-retired-"+"b"*32)
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retired_guard_changed_history_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
+            c.execute("UPDATE guard SET checkpoint='{}'")
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retired_guard_same_count_changed_revision_refused(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        with contextlib.closing(sqlite3.connect(guard)) as c, c:
+            c.execute("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIRED_HISTORY_CHANGED"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def test_retirement_fence_is_not_irreversible(self):
+        dest, guard, owner = self.retirement_fixture()
+        self.mark_fixture_retired(guard, owner)
+        # The legacy implementation permits its exact owner to release;
+        # do not mistake this cooperative marker for server-enforced fencing.
+        RunGuard(guard).release(owner)
+        with self.assertRaisesRegex(p.PreflightBlocked, "RETIREMENT_FENCE_MISMATCH"):
+            p.inspect_retirement_candidate(dest, guard_path=guard, retirement_owner=owner)
+
+    def output_pair(self):
+        data = {"fixture.json":b"synthetic metadata", "fixture.sqlite":b"opaque fixture"}
+        self.catalog["artifacts"] = {
+            name:{"path":"C:/synthetic/outputs/"+name,"size":len(raw),
+                  "sha256":hashlib.sha256(raw).hexdigest()}
+            for name,raw in data.items()}
+        self.make()
+        outputs = self.root / "outputs.zip"
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,raw)
+            z.writestr("outputs/extra.txt",b"not registered")
+        return outputs, data
+
+    def test_output_pair_only_reads_explicit_scope(self):
+        outputs,data = self.output_pair()
+        original = p._stream_output
+        seen = []
+        def capture(z,item,expected,sink=None):
+            seen.append(item.filename)
+            return original(z,item,expected,sink)
+        with patch.object(p,"_stream_output",side_effect=capture):
+            result = p.inspect_output_backup(self.path,outputs,
+                                             approved_artifacts=["fixture.json"])
+        self.assertEqual(seen,["outputs/fixture.json"])
+        self.assertEqual((result["size_matches"],result["hash_matches"],
+                          result["hash_pending"],result["extra_members"]),(2,1,1,1))
+        self.assertEqual(result["execution"],"LOCKED")
+
+    def test_output_pair_rejects_duplicate_and_bad_digest(self):
+        outputs,data = self.output_pair()
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,raw)
+            z.writestr("outputs/FIXTURE.JSON",data["fixture.json"])
+        with self.assertRaisesRegex(p.PreflightBlocked,"OUTPUT_MISSING_OR_AMBIGUOUS"):
+            p.inspect_output_backup(self.path,outputs)
+        with zipfile.ZipFile(outputs,"w") as z:
+            for name,raw in data.items():
+                z.writestr(p.OUTPUT_ROOT+name,b"x"*len(raw))
+        with self.assertRaisesRegex(p.PreflightBlocked,"OUTPUT_DIGEST_MISMATCH"):
+            p.inspect_output_backup(self.path,outputs,approved_artifacts=["fixture.json"])
+
+    def test_bundle_requires_approval_and_all_content_scope(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        with self.assertRaisesRegex(p.PreflightBlocked,"STAGING_APPROVAL_REQUIRED"):
+            p.stage_backup_pair(self.path,outputs,dest,approved_artifacts=list(data))
+        with self.assertRaisesRegex(p.PreflightBlocked,"FULL_ARTIFACT_SCOPE_REQUIRED"):
+            p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                approved_artifacts=["fixture.json"])
+        self.assertFalse(dest.exists())
+
+    def test_bundle_preserves_registered_bytes_without_activation(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        before = (self.path.read_bytes(),outputs.read_bytes())
+        result = p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                     approved_artifacts=list(data))
+        self.assertEqual(result["status"],"INERT_BACKUP_BUNDLE_STAGED")
+        self.assertEqual(result["hash_matches"],2)
+        self.assertEqual(result["authority"],"NONE")
+        self.assertEqual(result["execution"],"LOCKED")
+        self.assertEqual((self.path.read_bytes(),outputs.read_bytes()),before)
+        with zipfile.ZipFile(dest) as z:
+            self.assertNotIn("outputs/extra.txt",z.namelist())
+            for name,raw in data.items():
+                self.assertEqual(z.read(p.OUTPUT_ROOT+name),raw)
+            self.assertEqual(z.read(p.GUARD),self.raw)
+        with self.assertRaisesRegex(p.PreflightBlocked,"STAGE_ALREADY_EXISTS"):
+            p.stage_backup_pair(self.path,outputs,dest,approved=True,
+                                approved_artifacts=list(data))
+
+    def test_local_entry_default_metadata_only_and_explicit_hash(self):
+        outputs,data = self.output_pair()
+        args = ["--work",str(self.path),"--outputs",str(outputs)]
+        for extra, expected in (([],0),(["--verify-registered"],2)):
+            result = io.StringIO()
+            with contextlib.redirect_stdout(result):
+                self.assertEqual(p.local_import_main(args+extra),0)
+            report = json.loads(result.getvalue())
+            self.assertEqual(report["hash_matches"],expected)
+            self.assertEqual(report["execution"],"LOCKED")
+            self.assertNotIn(str(self.root),result.getvalue())
+
+    def test_local_entry_staging_requires_explicit_approval(self):
+        outputs,data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        args = ["--work",str(self.path),"--outputs",str(outputs),
+                "--prepare",str(dest),"--verify-registered"]
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args),3)
+        self.assertFalse(dest.exists())
+        self.assertEqual(json.loads(result.getvalue())["reason"],"STAGING_APPROVAL_REQUIRED")
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args+["--approve-staging"]),0)
+        self.assertEqual(json.loads(result.getvalue())["status"],"INERT_BACKUP_BUNDLE_STAGED")
+        self.assertTrue(dest.is_file())
+
+    def test_sidecar_rejected(self):
+        self.make([(p.GUARD+"-wal", b"fixture")])
+        with self.assertRaisesRegex(p.PreflightBlocked, "DATABASE_SIDECAR_PRESENT"):
+            p.inspect_backup(self.path)
+
+    def test_automation_rejected(self):
+        self.catalog["active_automation"] = True
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "RESEARCH_SCOPE_UNVERIFIED"):
+            p.inspect_backup(self.path)
+
+    def test_boolean_size_rejected(self):
+        self.catalog["artifacts"]["fake"]["size"] = True
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_ARTIFACT_METADATA"):
+            p.inspect_backup(self.path)
+
+    def test_corrupt_database_rejected(self):
+        self.raw = b"not sqlite"
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "INVALID_DATABASE"):
+            p.inspect_backup(self.path)
+
+    def test_active_guard_rejected(self):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute("UPDATE guard SET status='active'")
+            c.commit()
+            self.raw = c.serialize()
+        finally:
+            c.close()
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "GUARD_NOT_RELEASED"):
+            p.inspect_backup(self.path)
+
+    def test_missing_completion_rejected(self):
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(self.raw)
+            c.execute("DELETE FROM completed WHERE task='CTL-002'")
+            c.commit()
+            self.raw = c.serialize()
+        finally:
+            c.close()
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "MISSING_COMPLETED_TASK"):
+            p.inspect_backup(self.path)
+
+
+if __name__ == "__main__":
+    unittest.main()

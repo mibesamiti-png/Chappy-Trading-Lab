@@ -32,12 +32,12 @@ class LayoutTests(unittest.TestCase):
         owner.root=root
         calls=[]
         methods=('configure_folders','run_research_probe','run_ohlcv_probe','configure_parquet',
-                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings')
+                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings','prepare_migration_backup')
         for name in methods:
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
-        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn')
-        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn')
+        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn','migration_btn')
+        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn','migration_btn')
         check_names=('probe_btn','ohlcv_btn','parquet_btn','synthetic_run_btn','footer_probe_btn','batch_adapter_btn','dual_guard_btn','diag_btn')
         common=('auto_remote_btn','hlt_btn','hlt_status_label','research_lock_label')
         self.assertEqual(owner.runner_tabs.select(),str(owner.runner_main_tab))
@@ -93,6 +93,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root.update_idletasks()
     assert app.hlt_link is not None
     assert app.hlt_modules["runner_hlt_desktop"]
+    assert app.hlt_modules["runner_migration_preflight"].stage_backup_pair
     assert not app.hlt_link.blocks_update()
     root.destroy()
 print("HLT_DESKTOP_START_PASS")
@@ -198,6 +199,91 @@ finally:
             capture_output=True,text=True,timeout=40)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('HLT_BOUNDARY_PASS',result.stdout)
+
+
+    def test_packaged_migration_button_prepares_only_inert_backup(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,tkinter as tk,time,zipfile
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+source=Path(sys.argv[1])
+sys.path[:0]=[str(source.parent),str(source.parents[2]/'tests')]
+module=SourceFileLoader("packaged_migration_fixture",str(source)).load_module()
+import test_runner_migration_preflight as fixture
+f=fixture.PreflightTests('test_bundle_preserves_registered_bytes_without_activation')
+f.setUp()
+try:
+    outputs,data=f.output_pair()
+    before=(f.path.read_bytes(),outputs.read_bytes(),f.raw)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp).resolve()
+        root=tk.Tk();root.withdraw()
+        try:
+            app=module.DataDesktop(root,base/'existing.sqlite')
+            for callback in root.tk.splitlist(root.tk.call('after','info')):
+                root.after_cancel(callback)
+            dest=base/'prepared.ctl-bundle'
+            embedded=app.hlt_modules['runner_migration_preflight']
+            logs=[]
+            def invoke(approved=True,target=dest):
+                with patch.object(module.filedialog,'askopenfilename',
+                                  side_effect=[str(f.path),str(outputs)]) as opens, \
+                     patch.object(module.messagebox,'askyesno',return_value=approved) as consent, \
+                     patch.object(module.filedialog,'asksaveasfilename',return_value=str(target)) as save:
+                    app.migration_btn.invoke()
+                    deadline=time.monotonic()+15
+                    while app.busy and time.monotonic()<deadline:
+                        root.update();time.sleep(.01)
+                    assert not app.busy and not app.parquet_busy
+                    assert not app.runner_execution_lock.locked()
+                    assert opens.call_count==2 and consent.call_count==1
+                    assert save.call_count==int(approved)
+                    assert str(app.migration_btn.cget('state'))=='normal'
+            with patch.object(app,'log',side_effect=logs.append), \
+                 patch.object(embedded,'stage_backup_pair',wraps=embedded.stage_backup_pair) as stage:
+                # Busy, held execution lock and active HLT must not prompt or stage.
+                with patch.object(module.filedialog,'askopenfilename') as dialog:
+                    app.busy=True
+                    app.prepare_migration_backup()
+                    app.busy=False
+                    app.runner_execution_lock.acquire()
+                    try: app.prepare_migration_backup()
+                    finally: app.runner_execution_lock.release()
+                    with patch.object(app.hlt_link,'blocks_update',return_value=True):
+                        app.prepare_migration_backup()
+                    dialog.assert_not_called()
+                assert stage.call_count==0
+                invoke(approved=False)
+                assert not dest.exists() and stage.call_count==0
+                existing_files={p.relative_to(base) for p in base.rglob('*')}
+                invoke()
+                assert stage.call_count==1 and dest.is_file()
+                assert any('2/2' in line and '実行権なし' in line and '2026ロック中' in line for line in logs),logs
+                with zipfile.ZipFile(dest) as z:
+                    assert z.read(embedded.GUARD)==before[2]
+                    assert 'outputs/extra.txt' not in z.namelist()
+                    for name,raw in data.items():
+                        assert z.read(embedded.OUTPUT_ROOT+name)==raw
+                staged=dest.read_bytes()
+                assert {p.relative_to(base) for p in base.rglob('*')}==existing_files|{dest.relative_to(base)}
+                invoke()
+                assert stage.call_count==2 and dest.read_bytes()==staged
+                assert '停止' in logs[-1] and '上書き' in logs[-1],logs
+                assert (f.path.read_bytes(),outputs.read_bytes(),f.raw)==before
+                assert not app.hlt_link.blocks_update()
+                assert 'ロック中' in app.research_lock_label.cget('text')
+                assert all(str(f.root) not in line and str(base) not in line for line in logs)
+        finally:
+            root.destroy()
+    print('MIGRATION_GUI_INERT_PASS')
+finally:
+    f.doCleanups()
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=65)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('MIGRATION_GUI_INERT_PASS',result.stdout)
 
 if __name__=='__main__':
     unittest.main()

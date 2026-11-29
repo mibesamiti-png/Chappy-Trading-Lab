@@ -61,6 +61,9 @@ jobs:
         run: |
           python -m py_compile operations/runner_dist/START_GUI.pyw
           python -m unittest discover -s tests -p 'test_runner_zip_*.py' -v
+      - name: Verify migrated backup preparation (artificial fixtures)
+        run: |
+          python -m unittest discover -s tests -p test_runner_migration_preflight.py -v
       - name: Install isolated PyArrow and run actual artificial Parquet checks
         run: python -m unittest discover -s tests -p test_runner_parquet_probe.py -v
       - name: Exercise selection and artificial OHLCV audit
