@@ -6024,6 +6024,8 @@ class DataDesktop(UpdateDesktop):
                         raise ValueError('HLT_SETUP_STOP')
                     api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
                     record=plan_record(job_fetch(api))
+                    if self.closing or self.saved_token!=token:
+                        raise ValueError('HLT_SETUP_STOP')
                     path=self.hlt_modules['runner_hlt_desktop'].provision(parent,globals(),record,token,
                         now=int(time.time()),approved=True)
                 results.put(True)
