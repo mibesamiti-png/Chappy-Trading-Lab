@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 SOURCE=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
 tree=ast.parse(SOURCE.read_text(encoding='utf-8'))
-names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display'}
-constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS'}
+names={'control_queue_summary','job_snapshot','job_decision','handoff_job_allowed','handoff_job_record','resume_read','handoff_job_text','handoff_request_id','handoff_result_template','handoff_result_validate','handoff_result_evaluate','handoff_result_saved','handoff_result_import','handoff_result_text','job_mail_body','job_mail_scan','job_mail_exchange','followup_write_once','plan_record','plan_template','plan_body','plan_validate','plan_evaluate','plan_saved','plan_scan','plan_exchange','plan_summary','plan_display','plan_review','plan_review_saved','plan_review_store','critique_record','critique_template','critique_body','critique_evaluate','critique_saved','critique_scan','critique_exchange','critique_display','revision_record','revision_template','revision_body','revision_evaluate','revision_saved','revision_scan','revision_context','revision_exchange','revision_display','reassess_record','reassess_template','reassess_body','reassess_evaluate','reassess_saved','reassess_scan','reassess_context','reassess_exchange','reassess_display','aggregate_session_rows','pilot_digest','pilot_context','pilot_remote','pilot_expected','pilot_compare','pilot_receipt','pilot_saved','pilot_execute','pilot_display','pilot_analysis_record','pilot_analysis_template','pilot_analysis_body','pilot_analysis_evaluate','pilot_analysis_saved','pilot_analysis_context','pilot_analysis_scan','pilot_analysis_exchange','pilot_analysis_display'}
+constants={'CONTROL_IDS','JOB_MODES','HANDOFF_JOB_FILE','HANDOFF_JOB_CONTRACT','HANDOFF_RESULT_FILE','HANDOFF_CHECKS','HANDOFF_CHECK_LABELS','DUAL_BASE','MAIL_POST','MAIL_GET','MAIL_REQUEST','MAIL_RESULT','PLAN_REQUEST_FILE','PLAN_RESULT_FILE','PLAN_REQUEST','PLAN_RESULT','PLAN_FIELDS','PLAN_KINDS','PLAN_REVIEW_FILE','PLAN_REVIEW_AXES','CRITIQUE_REQUEST_FILE','CRITIQUE_RESULT_FILE','CRITIQUE_REQUEST','CRITIQUE_RESULT','REVISION_REQUEST_FILE','REVISION_RESULT_FILE','REVISION_REQUEST','REVISION_RESULT','REASSESS_REQUEST_FILE','REASSESS_RESULT_FILE','REASSESS_REQUEST','REASSESS_RESULT','PLAN_PILOT_START','PLAN_PILOT_RESULT','PLAN_PILOT_PROTOCOL','RESEARCH_HORIZONS','PILOT_ANALYSIS_REQUEST_FILE','PILOT_ANALYSIS_RESULT_FILE','PILOT_ANALYSIS_REQUEST','PILOT_ANALYSIS_RESULT'}
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in constants for t in n.targets)]
 scope=dict(Path=Path,hashlib=hashlib,json=json,os=os,re=re,local_folder=lambda x:Path(x))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),scope)
@@ -560,3 +560,118 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pilot()
         self.assertFalse((self.parent/scope['PLAN_PILOT_START']).exists())
+
+    def setup_pilot_analysis(self):
+        self.setup_pilot_direct()
+        self.pilot()
+        _,_,rec=scope['pilot_analysis_context'](self.parent,self.record)
+        return rec
+
+    def analysis_exchange(self,action,approved=True):
+        return scope['pilot_analysis_exchange'](self.parent,self.api,action,approved)
+
+    def analysis_response(self,rec,propose=False):
+        obj=scope['pilot_analysis_template'](rec)
+        obj['interpretation']='The joined fixture creates one cross-session bar.'
+        obj['limitations']='Fixed synthetic comparison only; the original proposal was not scientifically tested.'
+        if propose:
+            obj.update(decision='propose',next_question='How does missingness interact with session boundaries?',
+                       next_method='Compare fixed artificial missing rows with a complete control.',
+                       next_expected_evidence='Count invalid cross-boundary bars.',next_stop_condition='Stop after one comparison.',
+                       budget_minutes=5,max_tests=1)
+        return obj
+
+    def analysis_reply(self,obj,author='OWNER'):
+        self.comments.append(dict(id=len(self.comments)+1,author_association=author,body=scope['PILOT_ANALYSIS_RESULT']+json.dumps(obj)))
+
+    def test_analysis_roundtrip_stop(self):
+        rec=self.setup_pilot_analysis()
+        self.assertEqual(self.analysis_exchange('send')[0],'SENT')
+        self.assertEqual(self.analysis_exchange('send')[0],'SENT')
+        self.assertEqual(self.posts,3)
+        self.assertEqual(self.analysis_exchange('receive')[0],'WAITING')
+        self.analysis_reply(self.analysis_response(rec))
+        self.assertEqual(self.analysis_exchange('receive')[0],'SAVED')
+        self.assertEqual(self.analysis_exchange('send')[0],'SAVED')
+        result=scope['pilot_analysis_saved'](self.parent,rec)
+        self.assertEqual(result['state'],'CYCLE_STOPPED')
+        self.assertEqual(result['next_dispatch'],'NOT_AUTHORIZED')
+        self.assertEqual(result['holdout'],'LOCKED')
+
+    def test_analysis_proposal_draft_only(self):
+        rec=self.setup_pilot_analysis()
+        self.analysis_exchange('send')
+        self.analysis_reply(self.analysis_response(rec,True))
+        self.analysis_exchange('receive')
+        result=scope['pilot_analysis_saved'](self.parent,rec)
+        self.assertEqual(result['state'],'NEXT_HYPOTHESIS_DRAFT_ONLY')
+        self.assertEqual(result['research_access'],'LOCKED')
+        self.assertEqual(result['next_dispatch'],'NOT_AUTHORIZED')
+        self.assertIn('次の問い',scope['pilot_analysis_display'](result))
+        self.assertEqual(self.posts,3)
+
+    def test_analysis_exact_observation_identity_and_limits(self):
+        rec=self.setup_pilot_analysis()
+        for key,val in [('request_id','0'*64),('result_sha256','0'*64),('observed',{}),('limitations',''),
+                        ('budget_minutes',31),('max_tests',4),('next_stop_condition','')]:
+            obj=self.analysis_response(rec,True)
+            obj[key]=val
+            with self.assertRaises(ValueError):
+                scope['pilot_analysis_evaluate'](json.dumps(obj),rec)
+        obj=self.analysis_response(rec)
+        obj['observed']=dict(obj['observed'],joined_cross_boundary_bars=True)
+        with self.assertRaises(ValueError):
+            scope['pilot_analysis_evaluate'](json.dumps(obj),rec)
+
+    def test_analysis_public_payload_no_local_receipt(self):
+        rec=self.setup_pilot_analysis()
+        self.analysis_exchange('send')
+        self.assertNotIn(rec['local_receipt_sha256'],self.comments[-1]['body'])
+        self.assertNotIn('local_review_sha256',self.comments[-1]['body'])
+        self.assertNotIn(str(self.parent),self.comments[-1]['body'])
+
+    def test_analysis_requires_pilot_approval_and_request(self):
+        self.setup_pilot_direct()
+        with self.assertRaises(ValueError):
+            self.analysis_exchange('send')
+        self.pilot()
+        for action,approved in [('send',False),('receive',True)]:
+            with self.assertRaises(ValueError):
+                self.analysis_exchange(action,approved)
+        self.assertEqual(self.posts,2)
+
+    def test_analysis_remote_duplicate_or_untrusted(self):
+        rec=self.setup_pilot_analysis()
+        self.analysis_exchange('send')
+        self.analysis_reply(self.analysis_response(rec),'NONE')
+        with self.assertRaises(ValueError):
+            self.analysis_exchange('receive')
+        self.comments.pop()
+        self.analysis_reply(self.analysis_response(rec))
+        self.analysis_reply(self.analysis_response(rec))
+        with self.assertRaises(ValueError):
+            self.analysis_exchange('receive')
+
+    def test_analysis_changed_saved_remote_response_rejected(self):
+        rec=self.setup_pilot_analysis()
+        self.analysis_exchange('send')
+        self.analysis_reply(self.analysis_response(rec))
+        self.analysis_exchange('receive')
+        obj=self.analysis_response(rec)
+        obj['interpretation']='Changed after receipt'
+        self.comments[-1]['body']=scope['PILOT_ANALYSIS_RESULT']+json.dumps(obj)
+        with self.assertRaises(ValueError):
+            self.analysis_exchange('receive')
+
+    def test_analysis_revised_path(self):
+        _,_,_,_,rr=self.setup_reassess()
+        self.reassess_exchange('send')
+        self.reassess_reply(self.reassess_response(rr))
+        self.reassess_exchange('receive')
+        self.pilot()
+        _,_,rec=scope['pilot_analysis_context'](self.parent,self.record)
+        self.analysis_exchange('send')
+        self.analysis_reply(self.analysis_response(rec,True))
+        self.analysis_exchange('receive')
+        self.assertEqual(scope['pilot_analysis_saved'](self.parent,rec)['state'],'NEXT_HYPOTHESIS_DRAFT_ONLY')
+        self.assertEqual(self.posts,5)
