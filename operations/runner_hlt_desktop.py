@@ -91,9 +91,11 @@ def previous_closed(root, vault_factory):
             session.get('holdout')!='LOCKED' or not os.path.lexists(root/CONSENT) or
             _read(root/CONSENT).get('session_sha256')!=digest(session)):
         raise ValueError('HLT_PREVIOUS_BINDING')
-    if not os.path.lexists(root/cycles.REVOKED) or _read(root/cycles.REVOKED)!={'session_sha256':digest(session)}:
-        raise ValueError('HLT_PREVIOUS_NOT_REVOKED')
     journal.status(root,record['pairing_id'],record['session_id'])
+    if not os.path.lexists(root/cycles.REVOKED):
+        raise ValueError('HLT_PREVIOUS_NOT_REVOKED')
+    if _read(root/cycles.REVOKED)!={'session_sha256':digest(session)}:
+        raise ValueError('HLT_PREVIOUS_REVOCATION_CHANGED')
     return True
 
 def provision_next(base, runtime, queue_record, token, *, now, approved=False, port=PORT,
@@ -251,6 +253,26 @@ class DesktopLink:
         self.cancel.set()
         if self.lifecycle is not None:
             self.lifecycle.begin_drain()
+
+    def revoke_inactive(self, *, approved=False):
+        """Explicit local stop of a verified saved trial with no live listener.
+        Never provisions a replacement; a later new grant needs separate approval.
+        """
+        if approved is not True:
+            raise ValueError('HLT_STOP_APPROVAL')
+        if not self.idle() or self.blocks_update() or self.root!=current_root(self.base):
+            raise ValueError('HLT_STOP_BUSY_OR_CHANGED')
+        with self.owner.runner_execution_lock:
+            if not self.idle() or self.blocks_update() or self.root!=current_root(self.base):
+                raise ValueError('HLT_STOP_BUSY_OR_CHANGED')
+            try:
+                previous_closed(self.root,self.vault_factory)
+                return
+            except ValueError as exc:
+                if str(exc)!='HLT_PREVIOUS_NOT_REVOKED':
+                    raise
+            self.stop()
+            previous_closed(self.root,self.vault_factory)
 
     def stop(self):
         # Owner stop is persistent and distinct from a normal application close.

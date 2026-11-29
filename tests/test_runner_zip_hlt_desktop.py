@@ -141,6 +141,39 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaises(Exception):next_trial()
         self.assertEqual(before,{p:p.read_bytes() for p in before})
 
+ 
+    def test_inactive_trial_explicit_revoke_preserves_saved_records(self):
+        self.setup()
+        # A verified expired session is inactive, but still needs explicit revoke.
+        link=desktop.DesktopLink(self.owner,self.runtime,vault_factory=self.vault,now=lambda:1901)
+        link.poll()
+        self.assertFalse(link.blocks_update())
+        self.assertIn('期限外',link.status)
+        before={p:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        with self.assertRaisesRegex(ValueError,'HLT_STOP_APPROVAL'):
+            link.revoke_inactive()
+        self.owner.busy=True
+        with self.assertRaisesRegex(ValueError,'HLT_STOP_BUSY_OR_CHANGED'):
+            link.revoke_inactive(approved=True)
+        self.owner.busy=False
+        self.assertFalse((self.root/cycles.REVOKED).exists())
+        link.revoke_inactive(approved=True)
+        self.assertTrue(desktop.previous_closed(self.root,self.vault))
+        self.assertEqual(before,{p:p.read_bytes() for p in before})
+        self.assertFalse((self.root/desktop.TRIALS).exists())
+        self.assertTrue(link.cancel.is_set())
+        self.assertTrue(link.blocked)
+        self.assertEqual(self.f.computations,0)
+
+    def test_inactive_trial_corrupt_revocation_is_not_replaced(self):
+        self.setup()
+        (self.root/cycles.REVOKED).write_text('{}',encoding='utf-8')
+        link=self.link();link.poll()
+        self.assertFalse(link.blocks_update())
+        with self.assertRaisesRegex(ValueError,'HLT_PREVIOUS_REVOCATION_CHANGED'):
+            link.revoke_inactive(approved=True)
+        self.assertEqual((self.root/cycles.REVOKED).read_text(encoding='utf-8'),'{}')
+        self.assertFalse((self.root/desktop.TRIALS).exists())
 
     def test_active_checkpoint_restore_and_uncertain_claim_display(self):
         # Exercise real desktop lifecycle and saved signed RPC state; no provider,
