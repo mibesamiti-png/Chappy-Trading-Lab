@@ -4,7 +4,6 @@ The host supplies Vault at a distinct fixed local filename. Real DPAPI
 compatibility and same-user provisioning must be tested on installed Windows.
 No plaintext key file, automatic pairing, remote grant, or key export.
 """
-import json
 import os
 import re
 from runner_job_controller import _directory
@@ -74,3 +73,22 @@ def valid(root, vault_factory, expected):
         return load(root,vault_factory) == _record(expected)
     except Exception:
         return False
+
+
+def restore_host(root, vault_factory, runtime, *, now, execution_allowed,
+                 context_allowed, execution_lock, cancel, app_version):
+    """Restore only an existing pairing + existing authorized host state.
+
+    No implicit session or journal provisioning. Caller owns desktop gates
+    and must verify actual OS-protected Vault compatibility before enabling.
+    """
+    from runner_hlt_host import LocalCycleHost
+    record = load(root, vault_factory)
+    if record is None:
+        return None
+    host = LocalCycleHost(root, runtime, key=bytes.fromhex(record['key_hex']),
+        pairing_id=record['pairing_id'], session_id=record['session_id'], now=now,
+        pairing_valid=lambda: valid(root, vault_factory, record),
+        execution_allowed=execution_allowed, context_allowed=context_allowed,
+        execution_lock=execution_lock, cancel=cancel, app_version=app_version)
+    return host, record['port']
