@@ -213,7 +213,7 @@ class DesktopTests(unittest.TestCase):
         """Actual loopback HTTP, original fixed port, saved authority; no live AI."""
         import hashlib
         import hmac
-        import http.client
+        from http.client import HTTPConnection
         import runner_hlt_wire as wire
         import runner_hlt_journal as journal
         self.setup()
@@ -228,7 +228,7 @@ class DesktopTests(unittest.TestCase):
                 issued=101,op=op,seq=seq,body={} if body is None else body)
         def http(req,expected=200,discard=False):
             raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
-            conn=http.client.HTTPConnection('127.0.0.1',record['port'],timeout=5)
+            conn=HTTPConnection('127.0.0.1',record['port'],timeout=5)
             try:
                 conn.request('POST','/hlt/v1/rpc',body=raw,
                     headers={'Content-Type':'application/json'})
