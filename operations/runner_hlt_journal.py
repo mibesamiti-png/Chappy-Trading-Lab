@@ -40,6 +40,9 @@ def provision(root, pairing_id, session_id, max_ticks):
         db.execute('INSERT INTO identity VALUES (?,?,?,0)', (pairing_id, session_id, max_ticks))
         db.execute('CREATE TABLE mutation (seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, '
                    'request_sha TEXT NOT NULL, receipt BLOB, receipt_sha TEXT)')
+        db.execute('CREATE TABLE seen_request (request_id TEXT PRIMARY KEY, issued INTEGER NOT NULL)')
+        db.execute('CREATE TABLE replay_clock (last_clock INTEGER NOT NULL)')
+        db.execute('INSERT INTO replay_clock VALUES (0)')
 
 
 @contextmanager
@@ -174,3 +177,34 @@ def receipt(root, pairing_id, session_id, seq, request_sha256, *, can_read):
             out['state'] = 'FOUND'
             out['result'] = decode(row[3])
         return out
+
+
+def accept_fresh(root, request, *, now):
+    """Durably reserve an authenticated request ID, before any operation.
+
+    Only a trusted host may call after wire verification. Read-only RPCs do
+    not change research or mutation counters; this security metadata is
+    persisted independently. Retain IDs for the entire paired session.
+    Missing/corrupt journal fails closed, never silently creates a new one.
+    Clock rollback blocks normal requests; authenticated stop remains safe
+    to attempt because it only reduces authority.
+    """
+    rid = request['request_id']
+    issued = request['issued']
+    if (not _hex(rid, 32) or type(now) is not int or now < 1 or
+            type(issued) is not int or not 1 <= issued <= 2**63-1 or
+            abs(now-issued) > 60):
+        return False
+    with _connection(root, write=True) as db:
+        _inspect(db, request['pairing_id'], request['session_id'])
+        rows = db.execute('SELECT last_clock FROM replay_clock').fetchall()
+        if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] < 0:
+            raise ValueError('HLT_REPLAY_CLOCK')
+        clock = rows[0][0]
+        if now < clock and request['op'] != 'stop':
+            return False
+        if db.execute('SELECT 1 FROM seen_request WHERE request_id=?', (rid,)).fetchone():
+            return False
+        db.execute('INSERT INTO seen_request VALUES (?,?)', (rid, issued))
+        db.execute('UPDATE replay_clock SET last_clock=?', (max(clock, now),))
+    return True
