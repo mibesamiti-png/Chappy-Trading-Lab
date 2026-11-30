@@ -133,6 +133,146 @@ def provision_next(base, runtime, queue_record, token, *, now, approved=False, p
     return provision(target,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory,storage_binding=binding)
 
 
+EVIDENCE = 'hlt_final_evidence.local.json'
+
+def evidence_roots(base):
+    """Select only the fixed original and numbered local trials."""
+    base=_directory(base)
+    current=current_root(base)
+    if current==base:
+        return [base] if os.path.lexists(base/SETUP) else []
+    return [base]+[_directory(base/TRIALS/('trial-%02d'%i))
+                   for i in range(1,int(current.name[-2:])+1)]
+
+def evidence_summary(report):
+    """Explicit fixed projection, safe aggregate only; never a publish action."""
+    import re
+    enums={
+        'scope':{pairing.SCOPE},
+        'kind':{'TERMINAL','PARTIAL_STOP'},
+        'runtime':{'COMPLETE','STOPPED','UNKNOWN'},
+        'authority':{'ACTIVE_AT_CAPTURE','REVOKED','EXPIRED'},
+        'receipt':{'COMMITTED','PENDING','NONE'},
+        'db_save':{'SAVED','NOT_BOUND','NOT_SAVED','UNKNOWN'},
+        'research_access':{'LOCKED'},'holdout':{'LOCKED'}}
+    if type(report) is not dict or set(report)!=set(enums)|{
+            'schema','capture_version','mutations','max_ticks','committed','completed_cycles'}:
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    if type(report['schema']) is not int or report['schema']!=1:
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    version=report['capture_version']
+    if type(version) is not str or re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}',version) is None:
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    for name,values in enums.items():
+        if type(report[name]) is not str or report[name] not in values:
+            raise ValueError('HLT_EVIDENCE_SCHEMA')
+    n,limit,c=report['mutations'],report['max_ticks'],report['committed']
+    if any(type(x) is not int for x in (n,limit,c)) or not 0<=c<=n<=limit<=40 or limit<1 or n-c>1:
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    expected_receipt='PENDING' if n>c else ('COMMITTED' if c else 'NONE')
+    if report['receipt']!=expected_receipt:
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    cycles_done=report['completed_cycles']
+    if report['kind']=='TERMINAL':
+        if report['runtime'] not in ('COMPLETE','STOPPED') or report['receipt']!='COMMITTED' or type(cycles_done) is not int or not 0<=cycles_done<=2:
+            raise ValueError('HLT_EVIDENCE_SCHEMA')
+    elif cycles_done is not None or report['runtime'] not in ('STOPPED','UNKNOWN') or report['authority']=='ACTIVE_AT_CAPTURE' or report['db_save'] not in ('NOT_BOUND','UNKNOWN'):
+        raise ValueError('HLT_EVIDENCE_SCHEMA')
+    return {key:report[key] for key in sorted(report)}
+
+def capture_final_evidence(base,root,vault_factory,*,version,now):
+    """Immutable local point-in-time report; source journal/DB stay read-only.
+    The caller must have drained the listener and hold the desktop execution lock.
+    No new execution authority and no cross-store atomic snapshot claim.
+    """
+    import re
+    base=_directory(base);root=_directory(root)
+    if root not in evidence_roots(base):
+        raise ValueError('HLT_EVIDENCE_SELECTION')
+    record=pairing.load(root,vault_factory)
+    session=_read(root/cycles.SESSION)
+    if (record is None or session.get('session_id')!=record['session_id']
+            or session.get('scope')!=pairing.SCOPE or session.get('research_access')!='LOCKED'
+            or session.get('holdout')!='LOCKED'):
+        raise ValueError('HLT_EVIDENCE_BINDING')
+    sid=record['session_id'];session_hash=digest(session)
+    consent=_read(root/CONSENT)
+    if (type(consent) is not dict or set(consent)!={'schema','scope','session_sha256','auth_sha256'}
+            or consent['schema']!=1 or consent['scope']!=pairing.SCOPE
+            or consent['session_sha256']!=session_hash
+            or type(consent['auth_sha256']) is not str or re.fullmatch('[0-9a-f]{64}',consent['auth_sha256']) is None):
+        raise ValueError('HLT_EVIDENCE_BINDING')
+    path=root/EVIDENCE
+    def readback():
+        saved=_read(path)
+        if (type(saved) is not dict or set(saved)!={'session_id','session_sha256','report','report_sha256'}
+                or saved['session_id']!=sid or saved['session_sha256']!=session_hash
+                or digest(saved['report'])!=saved['report_sha256']):
+            raise ValueError('HLT_EVIDENCE_CHANGED')
+        return evidence_summary(saved['report'])
+    if os.path.lexists(path):
+        return 'REPLAY',readback()
+    def observe():
+        revoked=root/cycles.REVOKED
+        if os.path.lexists(revoked):
+            if _read(revoked)!={'session_sha256':session_hash}:
+                raise ValueError('HLT_EVIDENCE_REVOCATION')
+            authority='REVOKED'
+        elif type(now) is int and type(session.get('expires')) is int and now>=session['expires']:
+            authority='EXPIRED'
+        elif type(now) is int and type(session.get('issued')) is int and session['issued']<=now<session['expires']:
+            authority='ACTIVE_AT_CAPTURE'
+        else:
+            raise ValueError('HLT_EVIDENCE_CLOCK')
+        terminal_path=root/'synthetic_cycle_terminal.local.json'
+        terminal=_read(terminal_path) if os.path.lexists(terminal_path) else None
+        marker=root/LAB_STORAGE
+        binding=None
+        if os.path.lexists(marker):
+            raw=_read(marker)
+            if (type(raw) is not dict or set(raw)!={'schema','session_sha256','baseline'} or raw['schema']!=1
+                    or raw['session_sha256']!=session_hash or type(raw['baseline']) is not str
+                    or re.fullmatch('[0-9a-f]{64}',raw['baseline']) is None):
+                raise ValueError('HLT_EVIDENCE_STORAGE')
+            binding=raw['baseline']
+        counts=journal.local_evidence_counts(root,record['pairing_id'],sid,
+                    digest(terminal) if terminal is not None else None)
+        matched=counts['terminal_match']
+        if matched:
+            import runner_research_store as store
+            store._terminal(terminal)  # exact existing terminal contract
+            runtime=terminal['state'];done=terminal['completed_cycles'];kind='TERMINAL'
+            db='NOT_BOUND' if binding is None else store.saved_terminal_status(
+                base/'research_store.sqlite',sid,terminal,expected_binding=binding)
+        else:
+            if authority=='ACTIVE_AT_CAPTURE':
+                return None
+            kind='PARTIAL_STOP';runtime='STOPPED' if terminal is None and not counts['pending'] else 'UNKNOWN'
+            done=None;db='NOT_BOUND' if binding is None else 'UNKNOWN'
+        report=dict(schema=1,capture_version=version,scope=pairing.SCOPE,kind=kind,
+            runtime=runtime,authority=authority,receipt='PENDING' if counts['pending'] else
+                ('COMMITTED' if counts['committed'] else 'NONE'),db_save=db,
+            mutations=counts['mutations'],max_ticks=counts['max_ticks'],committed=counts['committed'],
+            completed_cycles=done,research_access='LOCKED',holdout='LOCKED')
+        if _read(root/cycles.SESSION)!=session or _read(root/CONSENT)!=consent or not pairing.valid(root,vault_factory,record):
+            raise ValueError('HLT_EVIDENCE_CHANGED')
+        return evidence_summary(report)
+    report=observe()
+    if report is None:
+        return 'NOT_FINAL',None
+    if observe()!=report:
+        raise ValueError('HLT_EVIDENCE_CHANGED')
+    envelope=dict(session_id=sid,session_sha256=session_hash,report=report,report_sha256=digest(report))
+    try:
+        _once(path,envelope)
+    except FileExistsError:
+        if readback()!=report:
+            raise ValueError('HLT_EVIDENCE_CHANGED')
+        return 'REPLAY',report
+    if readback()!=report:
+        raise ValueError('HLT_EVIDENCE_CHANGED')
+    return 'SAVED',report
+
 def consent_valid(root, session, token):
     expected = dict(schema=1, scope=pairing.SCOPE,
                     session_sha256=digest(session), auth_sha256=auth_digest(token))
@@ -156,6 +296,7 @@ class DesktopLink:
         self.expected_token = None
         self.status = '試験記録要確認 / 自動再作成なし' if root_error else '未設定 / 研究ロック中'
         self.reserved = False
+        self.evidence_state = 'NOT_FINAL'
         self.cancel = threading.Event()
 
     def idle(self):
@@ -197,6 +338,22 @@ class DesktopLink:
                 'UNKNOWN':'研究DB保存要確認 / 不明','NEEDS_REVIEW':'研究DB保存要確認',
                 'PENDING':'研究DB保存待ち','NOT_BOUND':'研究DB保存未設定'}.get(state,'研究DB保存要確認 / 不明')
 
+    def capture_evidence(self):
+        if not self.owner.runner_execution_lock.acquire(blocking=False):
+            self.evidence_state='NEEDS_REVIEW'
+            return
+        try:
+            self.evidence_state,_=capture_final_evidence(self.base,self.root,self.vault_factory,
+                version=self.runtime['VERSION'],now=self.now())
+        except Exception:
+            self.evidence_state='NEEDS_REVIEW'
+        finally:
+            self.owner.runner_execution_lock.release()
+        if self.evidence_state in ('SAVED','REPLAY'):
+            self.status += ' / ローカル証拠保存済み'
+        elif self.evidence_state=='NEEDS_REVIEW':
+            self.status += ' / ローカル証拠保存要確認'
+
     def poll(self):
         o = self.owner
         # Read Tk state on its owning thread, never in an HTTP callback.
@@ -204,6 +361,7 @@ class DesktopLink:
         if self.lifecycle is not None:
             if self.lifecycle.drained():
                 self.lifecycle = None
+                self.capture_evidence()
                 if self.reserved:
                     o.busy = o.parquet_busy = False
                     self.reserved = False
@@ -275,6 +433,7 @@ class DesktopLink:
                     elif inactive:
                         host.inspect_saved_lab_terminal()
                     self.status += ' / '+self.storage_text(host.lab_storage_state)
+                self.capture_evidence()
                 return
             lifecycle = ListenerLifecycle(host, port)
             # Exclude the existing desktop jobs and updater for the entire listener lifetime.

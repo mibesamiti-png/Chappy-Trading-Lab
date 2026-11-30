@@ -159,6 +159,25 @@ def status(root, pairing_id, session_id):
                     dict(seq=saved[-1][0], request_sha256=saved[-1][2]))
 
 
+def local_evidence_counts(root, pairing_id, session_id, terminal_digest=None):
+    """One bounded read-only journal observation, no receipt bodies returned."""
+    path=_path(root)
+    def clean():
+        return not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal"))
+    if not clean():
+        raise ValueError("HLT_EVIDENCE_JOURNAL_BUSY")
+    with _connection(root) as db:
+        ceiling,_,ledger=_inspect(db,pairing_id,session_id)
+        pending=bool(ledger and ledger[-1][3] is None)
+        result=dict(max_ticks=ceiling,mutations=len(ledger),
+                    committed=len(ledger)-int(pending),pending=pending,
+                    terminal_match=bool(ledger and not pending and terminal_digest is not None
+                        and ledger[-1][4]==terminal_digest))
+        if not clean():
+            raise ValueError("HLT_EVIDENCE_JOURNAL_BUSY")
+        return result
+
+
 def local_terminal_matches(root, pairing_id, session_id, terminal_digest):
     """Local display verification only; no receipt disclosure or mutation."""
     path=_path(root)

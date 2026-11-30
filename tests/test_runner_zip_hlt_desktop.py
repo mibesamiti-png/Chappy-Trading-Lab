@@ -55,6 +55,52 @@ class DesktopTests(unittest.TestCase):
             time.sleep(.02);link.poll()
         self.assertFalse(link.blocks_update())
 
+    def test_local_evidence_partial_stop_is_immutable_and_safe(self):
+        import runner_hlt_journal as journal
+        from unittest.mock import patch
+        self.setup()
+        self.assertEqual(desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101),('NOT_FINAL',None))
+        record=pairing.load(self.root,self.vault)
+        req=dict(op='tick',seq=1,request_id='c'*32,pairing_id=record['pairing_id'],session_id=record['session_id'])
+        journal.claim(self.root,req,now=101,authorized=lambda:True)
+        cycles.revoke(self.root)
+        before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        link=self.link();link.poll()
+        self.assertFalse(link.blocks_update())
+        self.assertIn('ローカル証拠保存済み',link.status)
+        path=self.root/desktop.EVIDENCE
+        saved=path.read_bytes()
+        state,report=desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'REPLAY')
+        self.assertEqual((report['kind'],report['receipt'],report['runtime']),('PARTIAL_STOP','PENDING','UNKNOWN'))
+        self.assertIsNone(report['completed_cycles'])
+        self.assertNotIn(record['session_id'],str(report))
+        self.assertNotIn(record['key_hex'],str(report))
+        self.assertEqual(path.read_bytes(),saved)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file() and p.name in before})
+        self.assertEqual(self.f.computations,0)
+        with self.assertRaises(ValueError):
+            desktop.evidence_summary(dict(report,raw='secret-canary'))
+        # Corrupt evidence is never overwritten or silently repaired.
+        path.write_bytes(b'not json')
+        again=self.link();again.poll()
+        self.assertIn('ローカル証拠保存要確認',again.status)
+        self.assertEqual(path.read_bytes(),b'not json')
+
+    def test_local_evidence_write_failure_never_recomputes(self):
+        from unittest.mock import patch
+        self.setup()
+        cycles.revoke(self.root)
+        before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        with patch.object(desktop,'_once',side_effect=OSError('secret-canary')):
+            link=self.link();link.poll()
+            self.assertIn('ローカル証拠保存要確認',link.status)
+            self.assertNotIn('secret-canary',link.status)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()})
+        self.assertEqual(self.f.computations,0)
+
     def test_lab_storage_capacity_refused_before_new_grant(self):
         import runner_research_store as store
         import test_runner_migration_preflight as migration
@@ -122,6 +168,10 @@ class DesktopTests(unittest.TestCase):
         link.poll()
         self.assertIn('研究DB保存済み',link.status)
         self.drain(link)
+        state,report=desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'REPLAY')
+        self.assertEqual((report['kind'],report['db_save'],report['completed_cycles']),('TERMINAL','SAVED',2))
 
     def test_terminal_restart_recovers_only_committed_receipt_without_tick(self):
         import contextlib,json,sqlite3
