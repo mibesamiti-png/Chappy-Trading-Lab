@@ -27,7 +27,7 @@ def fields(p,stage):
         return [(p['proposal'],k) for k in existing.scope['PLAN_FIELDS'] if k!='question']+[(p['responses'],k) for k in p['responses']]
     return [(p,k) for k in ('interpretation','limitations','next_question','next_method','next_expected_evidence','next_stop_condition') if p[k]]
 
-def experiment_scope(limit,byte_limit):
+def experiment_scope(limit,byte_limit,canonical=wire.canonical):
     # Clone the complete existing extracted fixture dependency graph so all
     # downstream record builders and replay validators use the same namespace.
     # Change limits in only the six named validators, never product source.
@@ -58,7 +58,7 @@ def experiment_scope(limit,byte_limit):
         original=scope[name]
         def bounded(raw,*a,_fn=original,**kw):
             value=json.loads(raw)
-            if len(wire.canonical(value))>byte_limit:raise ValueError('CQ_STAGE_BYTES')
+            if len(canonical(value))>byte_limit:raise ValueError('CQ_STAGE_BYTES')
             return _fn(raw,*a,**kw)
         scope[name]=bounded
     return scope
@@ -275,3 +275,130 @@ class Utf8WireComparison(unittest.TestCase):
                   sort_keys=True), flush=True)
         finally:
             f.doCleanups()
+
+
+class Utf8StagePropagation(unittest.TestCase):
+    """Measure the remaining envelopes of ten high-pressure fixture cases.
+
+    Not a production codec, RPC or journal implementation. The legacy context
+    digests deliberately remain unchanged; candidate envelope MACs are separate.
+    """
+    def test_utf8_save_reload_next_response(self):
+        import hashlib
+        import hmac
+        import types
+
+        def canonical(obj):
+            return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                              allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+        class Utf8Json:
+            def dumps(self, obj, **kwargs):
+                kwargs.setdefault('ensure_ascii', False)
+                return json.dumps(obj, **kwargs)
+            def __getattr__(self, name):
+                return getattr(json, name)
+
+        def read(path):
+            with path.open('rb') as stream:
+                raw = stream.read(wire.LIMIT + 1)
+            if len(raw) > wire.LIMIT:
+                raise ValueError('CQ_UTF8_RECORD_SIZE')
+            return json.loads(raw.decode('utf-8'))
+
+        def once(path, value):
+            raw = canonical(value)
+            if len(raw) > wire.LIMIT:
+                raise ValueError('CQ_UTF8_RECORD_SIZE')
+            with path.open('xb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        def signed(unsigned):
+            tag = hmac.new(KEY, b'CQ01_UTF8_FIXTURE_ONLY\x00' +
+                           canonical(unsigned), hashlib.sha256).hexdigest()
+            raw = canonical(dict(unsigned, mac=tag))
+            obj = json.loads(raw.decode('utf-8'))
+            self.assertEqual(obj.pop('mac'), tag)
+            self.assertEqual(obj, unsigned)
+            return raw
+
+        def response(req, body):
+            return signed(dict(v=2, kind='response', pairing_id=req['pairing_id'],
+                session_id=req['session_id'], request_id=req['request_id'],
+                request_sha256=hashlib.sha256(canonical(req)).hexdigest(),
+                op=req['op'], seq=req['seq'], body=body))
+
+        original_tick = cycles.tick
+        original_canonical = wire.canonical
+        rows = []
+        for stage in STAGES:
+            for alphabet in ('jp', 'supplementary'):
+                f = fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+                f.setUp()
+                try:
+                    f.s = experiment_scope(65536, 32768, canonical=canonical)
+                    original_compute = f.s['pilot_compare']
+                    def compute():
+                        f.computations += 1
+                        return original_compute()
+                    f.s['pilot_compare'] = compute
+                    # Isolate the tick function's JSON serialization and file
+                    # helpers without patching any module-level production state.
+                    scope = dict(original_tick.__globals__, json=Utf8Json(),
+                                 _read=read, _once=once)
+                    tick = types.FunctionType(original_tick.__code__, scope,
+                                              original_tick.__name__,
+                                              original_tick.__defaults__)
+                    tick.__kwdefaults__ = original_tick.__kwdefaults__
+                    def run(answer=None):
+                        return tick(f.root, f.session, f.s, now=lambda:f.now,
+                            authorized=lambda _:f.allow, execution_lock=f.lock,
+                            response=answer)
+                    for _ in range(30):
+                        out = run()
+                        if out['state'] != 'NEED_DECISION':
+                            continue
+                        q = out['request']
+                        answer = f.answer(out)
+                        if q['cycle'] != 1 or q['stage'] != stage:
+                            self.assertEqual(run(answer)['state'], 'SAVED')
+                            continue
+                        p = answer['payload']
+                        for obj, k in fields(p, stage):
+                            obj[k] = sample(ALPHABETS[alphabet], 1000)
+                        req = dict(request(1, answer), v=2)
+                        incoming = signed(req)
+                        self.assertLessEqual(len(incoming), wire.LIMIT)
+                        self.assertEqual(run(answer)['state'], 'SAVED')
+                        path = f.root/'synthetic_cycle_01'/(stage.lower()+'.local.json')
+                        saved = read(path)['value']
+                        self.assertEqual(saved.get('response', saved), p)
+                        self.assertEqual(path.read_bytes(), canonical(read(path)))
+                        # Read the real decision through the isolated tick again.
+                        nxt = run()
+                        out_req = dict(request(2, None), v=2)
+                        rcpt_req = dict(request(3, None), v=2, op='receipt', seq=None)
+                        rcpt = dict(state='FOUND', seq=2, request_sha256='c'*64, result=nxt)
+                        next_raw = response(out_req, nxt)
+                        receipt_raw = response(rcpt_req, rcpt)
+                        row = dict(stage=stage, alphabet=alphabet, length=1000,
+                            incoming_bytes=len(incoming), saved_bytes=path.stat().st_size,
+                            next_signed_bytes=len(next_raw), next_receipt_bytes=len(receipt_raw),
+                            next_state=nxt['state'])
+                        row['fits'] = max(row[k] for k in ('incoming_bytes','saved_bytes',
+                            'next_signed_bytes','next_receipt_bytes')) <= wire.LIMIT
+                        rows.append(row)
+                        print('CQ01_UTF8_PROPAGATION '+json.dumps(row,sort_keys=True),flush=True)
+                        break
+                    else:
+                        self.fail('stage not reached')
+                finally:
+                    f.doCleanups()
+        self.assertEqual(len(rows),10)
+        self.assertIs(cycles.tick, original_tick)
+        self.assertIs(wire.canonical, original_canonical)
+        print('CQ01_UTF8_PROPAGATION_SUMMARY '+json.dumps(dict(cases=len(rows),
+            fits=sum(r['fits'] for r in rows), max_receipt=max(r['next_receipt_bytes'] for r in rows),
+            fixture_only=True, next_stage_only=True, real_ai=0, market=0),sort_keys=True),flush=True)
