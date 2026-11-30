@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mibesamiti-png/Chappy-Hub
-          ref: e92d4f25e9546984d292277af2529d991437ecfd
+          ref: 4b64d9d3b2c73cf7e7a3eba09d8918410c3ce054
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -96,8 +96,8 @@ jobs:
                              object_pairs_hook=unique)
           raw=canonical(profile)
           profile_sha=hashlib.sha256(raw).hexdigest()
-          assert profile_sha==vectors["profile_sha256"]=="7aa25b66ee17305ec1f540d50a9757f4234e688086eab8d13d1f19d82014f01e"
-          assert len(raw)==vectors["profile_utf8_bytes"]==1958
+          assert profile_sha==vectors["profile_sha256"]=="3867576122e5775d84b4084f80399326696ca36e25f59a8250ca1111d285a22a"
+          assert len(raw)==vectors["profile_utf8_bytes"]==2655
           assert profile["id"]=="CQ01-P1-UTF8-C32K" and profile["wire_version"]==2
           assert profile["canonical"]["max_container_depth"]==32
           assert profile["limits"]["decision_payload_utf8_bytes"]==32768
@@ -114,6 +114,8 @@ jobs:
               v=dict(signed)
               mac=v.pop("mac")
               assert type(v["v"]) is int and v["v"]==2
+              if role=="request":
+                  assert type(v["issued"]) is int and 0<v["issued"]<2**63
               assert v["kind"]==role and v["profile_sha256"]==profile_sha
               assert set(signed)==set(profile[role+"_fields"])
               assert hmac.compare_digest(mac,tag("CQ01-HLT-V2-"+role.upper(),v))
@@ -141,19 +143,35 @@ jobs:
               rejected(lambda:decode(bad))
           assert decode(b'['*32+b'0'+b']'*32) is not None
           assert decode(canonical({"text": '[{'+chr(92)+'"'+']}' })) is not None
-          for change in (dict(v=1),dict(v=True),dict(profile_sha256="0"*64),
+          for change in (dict(v=1),dict(v=True),dict(issued=True),dict(profile_sha256="0"*64),
                          dict(mac="0"*64),dict(kind="response")):
               rejected(lambda:verify(dict(vectors["request"]["signed"],**change),"request"))
           assert tag("CQ01-HLT-V2-RESPONSE",request)!=vectors["request"]["signed"]["mac"]
-          # Review omissions are explicit, not silently treated as agreed.
+          # Check the amended fields rather than counting their presence only.
+          auth=profile["authentication"]
+          assert auth["journal_result_domain"]=="CQ01-HLT-V2-JOURNAL-RESULT"
+          assert auth["journal_result_digest"]=="SHA256_DOMAIN_NUL_CANONICAL_RESULT"
+          j=vectors["journal_result"]
+          assert digest(auth["journal_result_domain"],j["value"])==j["sha256"]
+          assert digest(auth["request_binding_domain"],j["value"])!=j["sha256"]
+          assert set(profile["errors"])=={"MALFORMED","UNAUTHENTICATED",
+              "PROFILE_MISMATCH","CAPACITY","STALE","UNSUPPORTED_CAPABILITY",
+              "UNAUTHORIZED","UNCERTAIN_COMMIT"}
+          assert profile["negotiation"]=={
+              "confirmation_domain":"CQ01-HLT-V2-CONFIRM",
+              "control_plane":"DISTINCT_FROM_DATA_PLANE",
+              "pin":"N2P_SHAPE_DURABLE_BOTH_PEERS",
+              "protocol":"CQ01-HLT-V2-NEGOTIATION",
+              "reconnect_domain":"CQ01-HLT-V2-RECONNECT","schema":1,
+              "transcript":"N1_SHAPE_EXACT_PROFILE_BINDING"}
+          extra=vectors["additional_canonical_unicode"]
+          extra_raw=bytes.fromhex(extra["canonical_utf8_hex"])
+          extra_obj=decode(extra_raw)
+          assert extra_obj["max"]==2**63-1 and extra_obj["min"]==-2**63
+          assert hashlib.sha256(extra_raw).hexdigest()==extra["sha256"]
+          assert chr(0) in extra_obj["text"] and chr(0x2029) in extra_obj["text"]
           missing=[]
-          if "journal_result_domain" not in profile["authentication"]:
-              missing.append("JOURNAL_RESULT_DOMAIN")
-          if "error_classes" not in profile:
-              missing.append("ERROR_CLASSES")
-          if "negotiation" not in profile:
-              missing.append("NEGOTIATION_BINDING")
           print("CQ02_G0_LAB_REVIEW "+json.dumps(dict(profile_sha256=profile_sha,
-              canonical_bytes=len(raw),outer_vectors="PASS",missing=missing,
+              canonical_bytes=len(raw),outer_vectors="PASS",journal_vector="PASS",additional_unicode="PASS",missing=missing,
               fixture_only=True,product_semantics=False,activated=False),sort_keys=True))
           PY
