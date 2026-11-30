@@ -459,8 +459,9 @@ class Utf8StagePropagation(unittest.TestCase):
 class Utf8JournalChain(unittest.TestCase):
     """Bounded artificial chain using the existing SQLite journal, isolated
     candidate codec and disposable kernel previews. No production RPC wiring.
-    Previews may repeat ONLY the artificial fixture computation; this is not
-    a proposal to execute scientific work twice or copy live private data.
+    Previews use the exact existing fixed artificial expected-result constant,
+    never the calculator; this is not a general scientific prediction or
+    permission to copy live private data.
     """
     def test_chained_journal_and_capacity_preflight(self):
         import hashlib
@@ -569,7 +570,7 @@ class Utf8JournalChain(unittest.TestCase):
                         marker=f"{q['cycle']}:{q['stage']}:{k}:"
                         obj[k]=marker+sample(ALPHABETS[alphabet],length-len(marker))
                     return ans
-                answer=None;largest=0;preview_computations=0;out=None
+                answer=None;largest=0;preview_expected_reads=0;out=None
                 status='FINITE_LIMIT';rejected=''
                 for seq in range(1,31):
                     req=dict(request(seq,answer),v=2)
@@ -582,10 +583,15 @@ class Utf8JournalChain(unittest.TestCase):
                             shadow=Path(td)/'shadow'
                             shutil.copytree(f.root,shadow)
                             def preview_compute():
-                                nonlocal preview_computations
-                                preview_computations+=1
-                                return original_compute()
-                            rt=dict(f.s,pilot_compare=preview_compute)
+                                nonlocal preview_expected_reads
+                                preview_expected_reads+=1
+                                # Existing fixed artificial expected result is
+                                # an exact constant, not scientific work.
+                                return f.s['pilot_expected']()
+                            def forbidden_aggregate(*args, **kwargs):
+                                raise AssertionError('preview must not aggregate')
+                            rt=dict(f.s,pilot_compare=preview_compute,
+                                    aggregate_session_rows=forbidden_aggregate)
                             predicted=run(shadow,rt,answer)
                             cap=check_capacity(req,predicted,ceiling)
                             follow=predicted
@@ -631,10 +637,13 @@ class Utf8JournalChain(unittest.TestCase):
                     self.assertEqual(rejected,'CQ_ENVELOPE_CAPACITY')
                     self.assertGreater(stat['next_seq'],1)
                     self.assertEqual(f.computations,0)
+                    self.assertEqual(preview_expected_reads,0)
+                else:
+                    self.assertGreater(preview_expected_reads,0)
                 row=dict(alphabet=alphabet,length=length,ceiling=ceiling,
                     forced_boundary=forced_boundary,status=status,reason=rejected,
                     max_accepted_envelope=largest,committed=stat['next_seq']-1,
-                    computations=f.computations,preview_computations=preview_computations)
+                    computations=f.computations,preview_computations=0,preview_expected_reads=preview_expected_reads)
                 rows.append(row)
                 print('CQ01_UTF8_JOURNAL_CHAIN '+json.dumps(row,sort_keys=True),flush=True)
             finally:
