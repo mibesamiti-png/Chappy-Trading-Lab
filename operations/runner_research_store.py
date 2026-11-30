@@ -371,7 +371,7 @@ def _baseline_binding(db):
         for name,raw in db.execute("SELECT name,raw FROM metadata ORDER BY name")])
 
 
-def store_binding(path):
+def store_binding(path, *, require_capacity=False):
     """Local private identity of the immutable imported baseline."""
     path=_private_path(path)
     p._regular_identity(path.lstat())
@@ -382,9 +382,37 @@ def store_binding(path):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         _readback(db,False)
+        if require_capacity:
+            p._require(len(_terminals(db)) < MAX_TERMINALS,"LAB_TERMINAL_LIMIT")
         return _baseline_binding(db)
     finally:
         db.close()
+
+
+def saved_terminal_status(path, session_id, value, *, expected_binding):
+    """Trusted local read-only comparison. Never returns private values."""
+    try:
+        path=_private_path(path)
+        p._regular_identity(path.lstat())
+        p._no_sidecars(path)
+        p._require(_hex_id(session_id,32),"LAB_EVENT_ID")
+        raw=_encoded(_terminal(value))
+        db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            _readback(db,False)
+            p._require(_baseline_binding(db)==expected_binding,"LAB_STORE_BINDING_CHANGED")
+            saved=_terminals(db)
+            p._no_sidecars(path)
+            if session_id not in saved:
+                return "NOT_SAVED"
+            return "SAVED" if _encoded(saved[session_id])==raw else "UNKNOWN"
+        finally:
+            db.close()
+    except Exception:
+        return "UNKNOWN"
 
 
 def save_terminal(path, session_id, value, *, authorized, expected_binding=None):

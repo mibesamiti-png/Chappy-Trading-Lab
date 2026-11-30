@@ -55,6 +55,31 @@ class DesktopTests(unittest.TestCase):
             time.sleep(.02);link.poll()
         self.assertFalse(link.blocks_update())
 
+    def test_lab_storage_capacity_refused_before_new_grant(self):
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        source=migration.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+        source.setUp();self.addCleanup(source.doCleanups)
+        outputs,data=source.output_pair()
+        path=self.root/'research_store.sqlite'
+        store.import_pair(source.path,outputs,path,approved=True,approved_artifacts=list(data))
+        terminal=dict(state='COMPLETE',completed_cycles=2,reason='FINITE_CYCLE_BUDGET',
+            scope=pairing.SCOPE,computation='SHARED_FIXED_FIXTURE_ONLY',
+            scientific_evaluation='NOT_PERFORMED',independent_review='UNVERIFIED',
+            research_access='LOCKED',holdout='LOCKED')
+        for i in range(14):
+            store.save_terminal(path,'%032x'%i,terminal,authorized=lambda:True)
+        self.assertEqual(store.store_binding(path,require_capacity=True),store.store_binding(path))
+        store.save_terminal(path,'%032x'%14,terminal,authorized=lambda:True)
+        before=path.read_bytes()
+        names=set(self.root.iterdir())
+        with self.assertRaisesRegex(Exception,'LAB_TERMINAL_LIMIT'):
+            desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+                self.owner.saved_token,now=100,approved=True,port=self.port(),
+                vault_factory=self.vault,storage_approved=True)
+        self.assertEqual(set(self.root.iterdir()),names)
+        self.assertEqual(path.read_bytes(),before)
+
     def test_opted_in_signed_cycle_automatically_saves_terminal(self):
         import hashlib,hmac,json,sqlite3,contextlib
         import runner_hlt_wire as wire
@@ -147,6 +172,22 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(),committed)
         self.assertEqual(self.f.computations,0)
         self.assertEqual(store.inspect_store(path,verify_artifacts=True),baseline)
+        # Revocation never turns an independently verified saved row into an unknown result.
+        restored.revoke_inactive(approved=True)
+        journal_bytes=(self.root/journal.NAME).read_bytes()
+        revoked=self.link();revoked.poll()
+        self.assertFalse(revoked.blocks_update())
+        self.assertIn('研究DB保存済み',revoked.status)
+        self.assertEqual(path.read_bytes(),committed)
+        self.assertEqual((self.root/journal.NAME).read_bytes(),journal_bytes)
+        self.assertEqual(self.f.computations,0)
+        # Sidecar or inconsistent terminal is unknown; no repair or replay.
+        side=Path(str(path)+'-journal');side.write_bytes(b'fixture')
+        unknown=self.link();unknown.poll()
+        self.assertIn('不明',unknown.status)
+        side.unlink()
+        self.assertEqual(path.read_bytes(),committed)
+        self.assertEqual((self.root/journal.NAME).read_bytes(),journal_bytes)
 
     def test_no_implicit_grant_explicit_setup_restore_close_and_persistent_stop(self):
         link=self.link();link.poll()

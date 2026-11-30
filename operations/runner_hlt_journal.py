@@ -159,6 +159,19 @@ def status(root, pairing_id, session_id):
                     dict(seq=saved[-1][0], request_sha256=saved[-1][2]))
 
 
+def local_terminal_matches(root, pairing_id, session_id, terminal_digest):
+    """Local display verification only; no receipt disclosure or mutation."""
+    path=_path(root)
+    def no_sidecars():
+        return not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal"))
+    if not _hex(terminal_digest,64) or not no_sidecars():
+        return False
+    with _connection(root) as db:
+        _,_,ledger=_inspect(db,pairing_id,session_id)
+        return bool(ledger and ledger[-1][3] is not None
+                    and ledger[-1][4]==terminal_digest and no_sidecars())
+
+
 def receipt(root, pairing_id, session_id, seq, request_sha256, *, can_read):
     """Read-only; exact binding, no result disclosure without current consent."""
     if not _count(seq) or not _hex(request_sha256, 64):

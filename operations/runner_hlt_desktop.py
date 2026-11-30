@@ -114,7 +114,7 @@ def provision_next(base, runtime, queue_record, token, *, now, approved=False, p
     binding=None
     if storage_approved:
         import runner_research_store as store
-        binding=store.store_binding(base/'research_store.sqlite')
+        binding=store.store_binding(base/'research_store.sqlite',require_capacity=True)
     active = current_root(base)
     if active==base and not os.path.lexists(base/SETUP):
         return provision(base,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory,storage_binding=binding)
@@ -189,6 +189,12 @@ class DesktopLink:
             state, consumed, counters['max_ticks'],
             snapshot['completed_cycles'] if snapshot['completed_cycles'] is not None else '—')
 
+    @staticmethod
+    def storage_text(state):
+        return {'SAVED':'研究DB保存済み','NOT_SAVED':'研究DB保存要確認 / 未保存',
+                'UNKNOWN':'研究DB保存要確認 / 不明','NEEDS_REVIEW':'研究DB保存要確認',
+                'PENDING':'研究DB保存待ち','NOT_BOUND':'研究DB保存未設定'}.get(state,'研究DB保存要確認 / 不明')
+
     def poll(self):
         o = self.owner
         # Read Tk state on its owning thread, never in an HTTP callback.
@@ -212,7 +218,9 @@ class DesktopLink:
                     if not inactive and host.mutation_lock.locked():
                         return
                     if host.lab_storage_state!='NOT_BOUND':
-                        self.status += ' / 研究DB保存済み' if host.lab_storage_state=='SAVED' else ' / 研究DB保存要確認'
+                        if inactive and not host.mutation_lock.locked():
+                            host.inspect_saved_lab_terminal()
+                        self.status += ' / '+self.storage_text(host.lab_storage_state)
                     self.shutdown()
             except Exception:
                 self.blocked = True
@@ -259,7 +267,9 @@ class DesktopLink:
                     # No listener restart or automatic new grant.
                     if not inactive and snapshot['state'] in ('COMPLETE','STOPPED'):
                         host.recover_lab_terminal()
-                    self.status += ' / 研究DB保存済み' if host.lab_storage_state=='SAVED' else ' / 研究DB保存要確認'
+                    elif inactive:
+                        host.inspect_saved_lab_terminal()
+                    self.status += ' / '+self.storage_text(host.lab_storage_state)
                 return
             lifecycle = ListenerLifecycle(host, port)
             # Exclude the existing desktop jobs and updater for the entire listener lifetime.
