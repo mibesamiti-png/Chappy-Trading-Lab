@@ -27,6 +27,7 @@ JOURNAL_SCHEMA = "CREATE TABLE lab_events (seq INTEGER PRIMARY KEY, operation_id
 MAX_EVENTS = 64
 TERMINAL_SCHEMA = "CREATE TABLE lab_terminals (session_id TEXT PRIMARY KEY, raw TEXT NOT NULL, digest TEXT NOT NULL)"
 MAX_TERMINALS = 15
+CUTOVER_SCHEMA = "CREATE TABLE lab_cutover (id INTEGER PRIMARY KEY CHECK(id=1), raw TEXT NOT NULL, digest TEXT NOT NULL)"
 
 def _history(raw):
     p._inspect_database(raw)
@@ -55,8 +56,10 @@ def _private_path(path):
 def _readback(db, verify_artifacts):
     actual = db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
     base = {("table", sql) for sql in SCHEMA}
-    allowed=base | {("table",JOURNAL_SCHEMA),("table",TERMINAL_SCHEMA)}
+    allowed=base | {("table",JOURNAL_SCHEMA),("table",TERMINAL_SCHEMA),("table",CUTOVER_SCHEMA)}
     p._require(base <= set(actual) <= allowed, "STORE_SCHEMA")
+    if ("table",CUTOVER_SCHEMA) in actual:
+        _cutover_read(db)
     if ("table",TERMINAL_SCHEMA) in actual:
         _terminals(db)
     if ("table",JOURNAL_SCHEMA) in actual:
@@ -424,3 +427,152 @@ def save_terminal(path, session_id, value, *, authorized, expected_binding=None)
         raise
     except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,RuntimeError,RecursionError,OverflowError):
         raise p.PreflightBlocked("LAB_STORE_UNAVAILABLE") from None
+
+
+# Authority transition contract. The only possible new remote state is a
+# generation-1 LOCKED fence, never a scientific grant. No network here.
+def _hex_id(value, size):
+    return type(value) is str and re.fullmatch("[0-9a-f]{%d}"%size,value) is not None
+
+
+def _idle_legacy(value):
+    return (type(value) is dict and type(value.get("schema_version")) is int
+            and value["schema_version"]==1 and value.get("status")=="idle"
+            and "owner" in value and value["owner"] is None
+            and value.get("task_ids")==[] and "expires_utc" in value and value["expires_utc"] is None)
+
+
+def _fence(intent):
+    return {"schema_version":2,"status":"fenced_locked","generation":1,
+            "cutover_id":intent["cutover_id"],"owner":None,"task_ids":[],
+            "expires_utc":None,"research_access":"LOCKED","holdout":"LOCKED"}
+
+
+def _cutover_read(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_cutover'").fetchone():
+        return None
+    rows=db.execute("SELECT id,raw,digest FROM lab_cutover").fetchall()
+    p._require(len(rows)==1 and rows[0][0]==1,"LAB_CUTOVER_RECORD")
+    _,raw,sha=rows[0]
+    p._require(type(raw) is str and len(raw)<=2048 and _hex_id(sha,64),"LAB_CUTOVER_RECORD")
+    value=p._json(raw)
+    p._require(type(value) is dict and set(value)=={"cutover_id","baseline","legacy_blob","legacy_digest",
+        "retirement_digest","phase","fenced_blob"} and _encoded(value)==raw
+        and hashlib.sha256(raw.encode("ascii")).hexdigest()==sha,"LAB_CUTOVER_RECORD")
+    p._require(_hex_id(value["cutover_id"],32) and _hex_id(value["baseline"],64)
+        and _hex_id(value["legacy_blob"],40) and _hex_id(value["legacy_digest"],64)
+        and _hex_id(value["retirement_digest"],64)
+        and ((value["phase"] in ("PREPARED","REQUESTED") and value["fenced_blob"] is None)
+             or (value["phase"]=="FENCED_LOCKED" and _hex_id(value["fenced_blob"],40)
+                 and value["fenced_blob"]!=value["legacy_blob"])),"LAB_CUTOVER_RECORD")
+    return value
+
+
+def _cutover_write(db,value):
+    raw=_encoded(value)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_cutover'").fetchone():
+        db.execute(CUTOVER_SCHEMA)
+    db.execute("INSERT INTO lab_cutover VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET raw=excluded.raw,digest=excluded.digest",
+               (raw,hashlib.sha256(raw.encode("ascii")).hexdigest()))
+    p._require(_cutover_read(db)==value,"LAB_CUTOVER_RECORD")
+
+
+def _cutover_tx(path, action):
+    path=_private_path(path)
+    p._regular_identity(path.lstat())
+    p._no_sidecars(path)
+    db=sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=2)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        _readback(db,False)
+        value=action(db,_cutover_read(db))
+        db.commit()
+        return value
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def prepare_cutover(path, *, cutover_id, legacy_blob, legacy, retirement_digest, authorized, retired):
+    """Record immutable local intent; no remote mutation, no authority.
+    Trusted host callbacks must independently validate retirement evidence.
+    An idle shared lease or an archived released guard alone is insufficient.
+    """
+    p._require(authorized() is True and retired(retirement_digest) is True,"LAB_CUTOVER_CONSENT")
+    p._require(_hex_id(cutover_id,32) and _hex_id(legacy_blob,40)
+               and _hex_id(retirement_digest,64) and _idle_legacy(legacy),"LAB_CUTOVER_LEGACY")
+    def action(db,prior):
+        p._require(authorized() is True and retired(retirement_digest) is True,"LAB_CUTOVER_CONSENT")
+        value=dict(cutover_id=cutover_id,baseline=_baseline_binding(db),legacy_blob=legacy_blob,
+                   legacy_digest=p._canonical_digest(legacy),retirement_digest=retirement_digest,
+                   phase="PREPARED",fenced_blob=None)
+        if prior is not None:
+            p._require(prior==value,"LAB_CUTOVER_ALREADY_BOUND")
+        else:
+            _cutover_write(db,value)
+        return _fence(value)
+    return _cutover_tx(path,action)
+
+
+def cutover_status(path):
+    """Read-only local state; no private identity hashes returned."""
+    path=_private_path(path)
+    p._regular_identity(path.lstat())
+    p._no_sidecars(path)
+    db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        _readback(db,False)
+        prior=_cutover_read(db)
+        return {"phase":prior["phase"] if prior else "NONE",
+                "authority":"NONE","execution":"LOCKED","holdout":"LOCKED"}
+    finally:
+        db.close()
+
+
+def fence_once(path, *, observe, compare_and_swap, authorized, retired):
+    """One trusted-host CAS attempt. Intent precedes mutation, no retry.
+    observe() returns (blob_sha, record); compare_and_swap(expected_blob,record)
+    must be an atomic CAS. Neither callback is supplied by an AI request.
+    Actual deployment binding is deliberately absent.
+    """
+    def request(db,prior):
+        p._require(prior is not None and prior["phase"]=="PREPARED","LAB_CUTOVER_NO_RETRY")
+        p._require(authorized() is True and retired(prior["retirement_digest"]) is True
+                   and _baseline_binding(db)==prior["baseline"],"LAB_CUTOVER_CONSENT")
+        blob,record=observe()
+        p._require(blob==prior["legacy_blob"] and _idle_legacy(record)
+                   and p._canonical_digest(record)==prior["legacy_digest"],"LAB_CUTOVER_STALE")
+        p._require(authorized() is True and retired(prior["retirement_digest"]) is True,"LAB_CUTOVER_CONSENT")
+        value=dict(prior,phase="REQUESTED")
+        _cutover_write(db,value)
+        return value
+    intent=_cutover_tx(path,request)
+    p._require(authorized() is True and retired(intent["retirement_digest"]) is True,"LAB_CUTOVER_CONSENT")
+    # A lost response leaves REQUESTED and may only be reconciled by observation.
+    compare_and_swap(intent["legacy_blob"],_fence(intent))
+    return reconcile_fence(path,observe=observe,authorized=authorized,retired=retired)
+
+
+def reconcile_fence(path, *, observe, authorized, retired):
+    """No CAS or computation on recovery; verify an exact observed fence."""
+    def reconcile(db,prior):
+        p._require(prior is not None and prior["phase"] in ("REQUESTED","FENCED_LOCKED"),"LAB_CUTOVER_NOT_REQUESTED")
+        p._require(authorized() is True and retired(prior["retirement_digest"]) is True
+                   and _baseline_binding(db)==prior["baseline"],"LAB_CUTOVER_CONSENT")
+        blob,record=observe()
+        p._require(_hex_id(blob,40) and blob!=prior["legacy_blob"]
+                   and p._canonical_digest(record)==p._canonical_digest(_fence(prior)),"LAB_CUTOVER_UNCERTAIN")
+        p._require(authorized() is True and retired(prior["retirement_digest"]) is True,"LAB_CUTOVER_CONSENT")
+        if prior["phase"]=="FENCED_LOCKED":
+            p._require(prior["fenced_blob"]==blob,"LAB_CUTOVER_FENCE_CHANGED")
+        else:
+            _cutover_write(db,dict(prior,phase="FENCED_LOCKED",fenced_blob=blob))
+        return {"phase":"FENCED_LOCKED","authority":"NONE","execution":"LOCKED","holdout":"LOCKED"}
+    return _cutover_tx(path,reconcile)

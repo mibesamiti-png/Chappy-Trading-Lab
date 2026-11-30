@@ -558,6 +558,55 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(sorted(pool.map(submit,(1,2))),["BLOCKED","SAVED"])
         self.assertEqual(store.progress_status(dest,authorized=lambda:True)["saved_events"],1)
 
+    def test_lab_cutover_single_cas_and_read_only_reconciliation(self):
+        import runner_research_store as store
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        baseline=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        legacy=dict(schema_version=1,status="idle",owner=None,task_ids=[],expires_utc=None)
+        remote=["a"*40,legacy];calls=[]
+        allow=lambda:True
+        evidence="e"*64
+        retired=lambda digest:digest==evidence
+        def prepare(record=legacy,verify=retired):
+            return store.prepare_cutover(dest,cutover_id="c"*32,legacy_blob="a"*40,
+                legacy=record,retirement_digest=evidence,authorized=allow,retired=verify)
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_CONSENT"):
+            prepare(verify=lambda _:False)
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_LEGACY"):
+            prepare(dict(legacy,status="active",owner="old"))
+        self.assertEqual(store.cutover_status(dest)["phase"],"NONE")
+        proposed=prepare()
+        self.assertEqual(prepare(),proposed)
+        self.assertEqual(proposed["schema_version"],2)
+        self.assertEqual(proposed["research_access"],"LOCKED")
+        def observe():return tuple(remote)
+        def cas(expected,record):
+            calls.append(expected)
+            self.assertEqual(expected,remote[0])
+            remote[:]=["b"*40,record]
+            raise OSError("lost response after commit")
+        remote[0]="d"*40
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_STALE"):
+            store.fence_once(dest,observe=observe,compare_and_swap=cas,authorized=allow,retired=retired)
+        self.assertEqual(calls,[])
+        remote[0]="a"*40
+        with self.assertRaises(OSError):
+            store.fence_once(dest,observe=observe,compare_and_swap=cas,authorized=allow,retired=retired)
+        self.assertEqual(store.cutover_status(dest)["phase"],"REQUESTED")
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_NO_RETRY"):
+            store.fence_once(dest,observe=observe,compare_and_swap=cas,authorized=allow,retired=retired)
+        self.assertEqual(calls,["a"*40])
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_CONSENT"):
+            store.reconcile_fence(dest,observe=observe,authorized=lambda:False,retired=retired)
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_UNCERTAIN"):
+            store.reconcile_fence(dest,observe=lambda:("b"*40,legacy),authorized=allow,retired=retired)
+        self.assertEqual(store.reconcile_fence(dest,observe=observe,authorized=allow,retired=retired)["phase"],"FENCED_LOCKED")
+        self.assertEqual(store.cutover_status(dest)["authority"],"NONE")
+        self.assertEqual(store.reconcile_fence(dest,observe=observe,authorized=allow,retired=retired)["execution"],"LOCKED")
+        self.assertEqual(calls,["a"*40])
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()
