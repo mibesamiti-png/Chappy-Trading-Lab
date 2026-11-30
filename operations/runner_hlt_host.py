@@ -32,6 +32,8 @@ class LocalCycleHost:
         self.cancel = cancel
         self.app_version = app_version
         self.mutation_lock = threading.Lock()
+        self.lab_storage = None
+        self.lab_storage_state = 'NOT_BOUND'
         if type(key) is not bytes or len(key) != 32 or pairing_valid() is not True:
             raise ValueError('HLT_PAIRING')
         self.session = _read(self.root / cycles.SESSION)
@@ -78,6 +80,72 @@ class LocalCycleHost:
             authorized=lambda s: s == self.session and self._readable(),
             execution_lock=self.execution_lock, cancel=self.cancel, response=response)
 
+    def _persist_lab_terminal_locked(self, store_path, *, storage_allowed, expected_binding=None):
+        import runner_research_store as store
+        def allowed():
+            return storage_allowed() is True and self._readable()
+        with self.execution_lock:
+            if not allowed():
+                raise ValueError('LAB_TERMINAL_AUTHORITY_OR_BUSY')
+            counters=journal.status(self.root,self.pairing_id,self.session_id)
+            last=counters['last_receipt']
+            if counters['pending_claim'] or last is None:
+                raise ValueError('LAB_TERMINAL_RECEIPT')
+            found=journal.receipt(self.root,self.pairing_id,self.session_id,
+                last['seq'],last['request_sha256'],can_read=allowed)
+            terminal=_read(self.root/'synthetic_cycle_terminal.local.json')
+            if found['state']!='FOUND' or digest(found['result'])!=digest(terminal):
+                raise ValueError('LAB_TERMINAL_RECEIPT')
+            return store.save_terminal(store_path,self.session_id,terminal,
+                authorized=allowed,expected_binding=expected_binding)
+
+    def persist_lab_terminal(self, store_path, *, storage_allowed):
+        if storage_allowed() is not True or not self._readable() or not self.mutation_lock.acquire(blocking=False):
+            raise ValueError('LAB_TERMINAL_AUTHORITY_OR_BUSY')
+        try:
+            return self._persist_lab_terminal_locked(store_path,storage_allowed=storage_allowed)
+        finally:
+            self.mutation_lock.release()
+
+    def bind_lab_storage(self, path, *, storage_allowed, expected_binding):
+        # Trusted desktop only; no path, callback or permission on the wire.
+        self.lab_storage=(path,storage_allowed,expected_binding)
+        self.lab_storage_state='PENDING'
+
+    def recover_lab_terminal(self):
+        """Restore only a committed receipt under the same still-live consent.
+
+        No kernel tick, new claim, computation, or new session. An incomplete
+        HLT claim or SQLite sidecar remains review-only. Exact DB replay is safe.
+        """
+        if self.lab_storage is None:
+            return 'NOT_BOUND'
+        path,allowed,binding=self.lab_storage
+        if not self._readable() or allowed() is not True:
+            self.lab_storage_state='NEEDS_REVIEW'
+            return self.lab_storage_state
+        if not self.mutation_lock.acquire(blocking=False):
+            return 'BUSY'
+        try:
+            self._persist_lab_terminal_locked(path,storage_allowed=allowed,expected_binding=binding)
+            self.lab_storage_state='SAVED'
+        except Exception:
+            self.lab_storage_state='NEEDS_REVIEW'
+        finally:
+            self.mutation_lock.release()
+        return self.lab_storage_state
+
+    def _after_receipt(self, result):
+        if self.lab_storage is None or result.get('scope')!=SCOPE or result.get('state') not in ('COMPLETE','STOPPED'):
+            return
+        path,allowed,binding=self.lab_storage
+        try:
+            self._persist_lab_terminal_locked(path,storage_allowed=allowed,expected_binding=binding)
+            self.lab_storage_state='SAVED'
+        except Exception:
+            # Existing receipt is already durable; do not repeat computation.
+            self.lab_storage_state='NEEDS_REVIEW'
+
     def _revoke(self):
         # Dispatcher latches cancel first. Do not claim a running worker has drained.
         if not self._same_session():
@@ -98,7 +166,7 @@ class LocalCycleHost:
             authorized=self._authorized, can_read=self._readable,
             snapshot=self._snapshot, transition=self._transition, cancel=self.cancel,
             revoke=self._revoke, mutation_lock=self.mutation_lock,
-            app_version=self.app_version)
+            app_version=self.app_version, after_receipt=self._after_receipt)
 
     def listener(self, port):
         # Trusted caller starts/drains this server; no autonomous startup.

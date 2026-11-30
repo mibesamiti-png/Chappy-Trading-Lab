@@ -458,6 +458,106 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(p.PreflightBlocked, reason):
                 p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
 
+    def test_hlt_terminal_bridge_exact_receipt_and_separate_consent(self):
+        import runner_research_store as store
+        import runner_hlt_host as h
+        import runner_hlt_journal as j
+        import runner_synthetic_cycles as cycles
+        import threading
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        baseline=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        root=self.root/"hlt";root.mkdir()
+        sid="a"*32;pair="b"*32
+        cycles.create_session(root,sid,100,100,dict(scope="PROPOSAL_ONLY",research_access="LOCKED",holdout="LOCKED"),approved=True)
+        j.provision(root,pair,sid,4)
+        host=h.LocalCycleHost(root,{},key=b"x"*32,pairing_id=pair,session_id=sid,now=lambda:101,
+            pairing_valid=lambda:True,execution_allowed=lambda s:True,context_allowed=lambda s:True,
+            execution_lock=threading.Lock(),cancel=threading.Event(),app_version="fixture")
+        terminal=dict(state="COMPLETE",completed_cycles=2,reason="FINITE_CYCLE_BUDGET",
+            scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",computation="SHARED_FIXED_FIXTURE_ONLY",
+            scientific_evaluation="NOT_PERFORMED",independent_review="UNVERIFIED",
+            research_access="LOCKED",holdout="LOCKED")
+        h._read(root/cycles.SESSION)
+        (root/"synthetic_cycle_terminal.local.json").write_text(json.dumps(terminal),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+        req=dict(op="tick",seq=1,request_id="c"*32,pairing_id=pair,session_id=sid)
+        j.claim(root,req,now=101,authorized=lambda:True)
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+        j.save_receipt(root,req,terminal)
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_AUTHORITY_OR_BUSY"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:False)
+        self.assertEqual(host.persist_lab_terminal(dest,storage_allowed=lambda:True)["receipt"],"SAVED")
+        self.assertEqual(host.persist_lab_terminal(dest,storage_allowed=lambda:True)["receipt"],"REPLAY")
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            self.assertEqual(json.loads(db.execute("SELECT raw FROM lab_terminals").fetchone()[0]),terminal)
+        (root/"synthetic_cycle_terminal.local.json").write_text(json.dumps(dict(terminal,completed_cycles=1)),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+
+    def test_lab_progress_transaction_replay_and_restart(self):
+        import runner_research_store as store
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        original=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        def event(n,kind,step,**changes):
+            return dict(operation_id="%032x"%n,expected_seq=n-1,job_id="a"*32,kind=kind,
+                        step=step,total=2,result_digest="b"*64 if kind=="RESULT" else None,**changes)
+        e1=event(1,"START",0)
+        e2=event(2,"CHECKPOINT",1)
+        e3=event(3,"RESULT",2)
+        allow=lambda:True
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_ACCESS_DENIED"):
+            store.save_progress(dest,e1,authorized=lambda:False)
+        self.assertEqual(store.progress_status(dest,authorized=allow)["saved_events"],0)
+        self.assertEqual(store.save_progress(dest,e1,authorized=allow)["receipt"],"SAVED")
+        self.assertEqual(store.save_progress(dest,e1,authorized=allow)["receipt"],"REPLAY")
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_OPERATION_REBIND"):
+            store.save_progress(dest,dict(e1,total=3),authorized=allow)
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_EVENT_STALE"):
+            store.save_progress(dest,e3,authorized=allow)
+        checks=iter((True,True,False))
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_ACCESS_DENIED"):
+            store.save_progress(dest,e2,authorized=lambda:next(checks))
+        self.assertEqual(store.progress_status(dest,authorized=allow)["saved_events"],1)
+        store.save_progress(dest,e2,authorized=allow)
+        result=store.save_progress(dest,e3,authorized=allow)
+        self.assertEqual((result["completed_jobs"],result["saved_events"]),(1,3))
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),original)
+        import subprocess
+        script="import sys,json;sys.path.insert(0,sys.argv[1]);import runner_research_store as s;print(json.dumps(s.progress_status(sys.argv[2],authorized=lambda:True)))"
+        child=subprocess.run([sys.executable,"-c",script,str(pathlib.Path(store.__file__).parent),str(dest)],
+                             capture_output=True,text=True,timeout=15)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout)["completed_jobs"],1)
+        with contextlib.closing(sqlite3.connect(dest)) as db, db:
+            db.execute("UPDATE lab_events SET digest=? WHERE seq=2",("0"*64,))
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_JOURNAL_CHANGED"):
+            store.progress_status(dest,authorized=allow)
+
+    def test_lab_progress_competing_writers(self):
+        import runner_research_store as store
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        barrier=threading.Barrier(2)
+        def submit(n):
+            barrier.wait(timeout=5)
+            try:
+                store.save_progress(dest,dict(operation_id="%032x"%n,expected_seq=0,
+                    job_id="%032x"%n,kind="START",step=0,total=1,result_digest=None),authorized=lambda:True)
+                return "SAVED"
+            except p.PreflightBlocked:
+                return "BLOCKED"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(submit,(1,2))),["BLOCKED","SAVED"])
+        self.assertEqual(store.progress_status(dest,authorized=lambda:True)["saved_events"],1)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()

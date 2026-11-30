@@ -7,6 +7,8 @@ on:
     paths:
       - 'operations/runner_continuation_runtime.py'
       - 'operations/runner_private_results.py'
+      - 'operations/runner_research_store.py'
+      - 'tests/test_runner_migration_preflight.py'
       - 'operations/runner_synthetic_cycles.py'
       - 'tests/test_runner_zip_synthetic_cycles.py'
       - 'scripts/bundle_runner_continuation.py'

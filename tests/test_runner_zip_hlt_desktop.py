@@ -55,6 +55,99 @@ class DesktopTests(unittest.TestCase):
             time.sleep(.02);link.poll()
         self.assertFalse(link.blocks_update())
 
+    def test_opted_in_signed_cycle_automatically_saves_terminal(self):
+        import hashlib,hmac,json,sqlite3,contextlib
+        import runner_hlt_wire as wire
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        source=migration.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+        source.setUp();self.addCleanup(source.doCleanups)
+        outputs,data=source.output_pair()
+        path=self.root/'research_store.sqlite'
+        baseline=store.import_pair(source.path,outputs,path,approved=True,approved_artifacts=list(data))
+        desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+            self.owner.saved_token,now=100,approved=True,port=self.port(),vault_factory=self.vault,
+            storage_approved=True)
+        self.assertTrue((self.root/desktop.LAB_STORAGE).is_file())
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        self.assertTrue(link.blocks_update())
+        host=link.lifecycle.host
+        seq=0
+        def tick(response=None):
+            nonlocal seq
+            seq+=1
+            req=dict(v=1,kind='request',pairing_id=record['pairing_id'],session_id=record['session_id'],
+                request_id='%032x'%seq,issued=101,op='tick',seq=seq,body={'response':response})
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            out=wire.decode(host.rpc(raw))
+            mac=out.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(out),hashlib.sha256).hexdigest())
+            return out['body']
+        self.f.run_tick=tick
+        terminal,_=self.f.drive()
+        self.assertEqual(terminal['completed_cycles'],2)
+        self.assertEqual(self.f.computations,1)
+        self.assertEqual(host.lab_storage_state,'SAVED')
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            rows=db.execute("SELECT raw FROM lab_terminals").fetchall()
+        self.assertEqual([json.loads(x[0]) for x in rows],[terminal])
+        self.assertEqual(store.inspect_store(path,verify_artifacts=True),baseline)
+        link.poll()
+        self.assertIn('研究DB保存済み',link.status)
+        self.drain(link)
+
+    def test_terminal_restart_recovers_only_committed_receipt_without_tick(self):
+        import contextlib,json,sqlite3
+        import runner_hlt_journal as journal
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        source=migration.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+        source.setUp();self.addCleanup(source.doCleanups)
+        outputs,data=source.output_pair()
+        path=self.root/'research_store.sqlite'
+        baseline=store.import_pair(source.path,outputs,path,approved=True,approved_artifacts=list(data))
+        desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+            self.owner.saved_token,now=100,approved=True,port=self.port(),vault_factory=self.vault,
+            storage_approved=True)
+        record=pairing.load(self.root,self.vault)
+        terminal=dict(state='COMPLETE',completed_cycles=2,reason='FINITE_CYCLE_BUDGET',
+            scope=pairing.SCOPE,computation='SHARED_FIXED_FIXTURE_ONLY',
+            scientific_evaluation='NOT_PERFORMED',independent_review='UNVERIFIED',
+            research_access='LOCKED',holdout='LOCKED')
+        desktop._once(self.root/'synthetic_cycle_terminal.local.json',terminal)
+        req=dict(op='tick',seq=1,request_id='c'*32,pairing_id=record['pairing_id'],session_id=record['session_id'])
+        journal.claim(self.root,req,now=101,authorized=lambda:True)
+        before=path.read_bytes()
+        # A terminal file alone is not proof of committed execution.
+        pending=self.link();pending.poll()
+        self.assertFalse(pending.blocks_update())
+        self.assertIn('研究DB保存要確認',pending.status)
+        self.assertEqual(path.read_bytes(),before)
+        journal.save_receipt(self.root,req,terminal)
+        # Expired authority cannot be silently renewed to save.
+        expired=desktop.DesktopLink(self.owner,self.runtime,vault_factory=self.vault,now=lambda:1901)
+        expired.poll()
+        self.assertFalse(expired.blocks_update())
+        self.assertIn('研究DB保存要確認',expired.status)
+        self.assertEqual(path.read_bytes(),before)
+        # Simulate loss after receipt commit, before DB save.
+        prior=journal.status(self.root,record['pairing_id'],record['session_id'])
+        restored=self.link();restored.poll()
+        self.assertFalse(restored.blocks_update())
+        self.assertIn('研究DB保存済み',restored.status)
+        self.assertEqual(journal.status(self.root,record['pairing_id'],record['session_id']),prior)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            self.assertEqual([json.loads(x[0]) for x in db.execute("SELECT raw FROM lab_terminals")],[terminal])
+        # Simulate loss after DB commit but before response/UI confirmation.
+        committed=path.read_bytes()
+        again=self.link();again.poll()
+        self.assertIn('研究DB保存済み',again.status)
+        self.assertEqual(path.read_bytes(),committed)
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual(store.inspect_store(path,verify_artifacts=True),baseline)
+
     def test_no_implicit_grant_explicit_setup_restore_close_and_persistent_stop(self):
         link=self.link();link.poll()
         self.assertEqual(list(self.root.iterdir()),[])
