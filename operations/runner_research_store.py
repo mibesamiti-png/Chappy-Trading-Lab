@@ -2,6 +2,8 @@
 Legacy paths are retained as opaque evidence, never resolved. No market inputs.
 """
 import hashlib
+import json
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +20,11 @@ SCHEMA = (
     "CREATE TABLE import_state (id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT NOT NULL CHECK(phase='IMPORTED_LOCKED'))",
 )
 
+
+# Journal is separate from the immutable imported baseline. It accepts only
+# bounded local artificial progress, never arbitrary SQL, paths or science.
+JOURNAL_SCHEMA = "CREATE TABLE lab_events (seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, raw TEXT NOT NULL, digest TEXT NOT NULL)"
+MAX_EVENTS = 64
 
 def _history(raw):
     p._inspect_database(raw)
@@ -45,7 +52,10 @@ def _private_path(path):
 
 def _readback(db, verify_artifacts):
     actual = db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
-    p._require(set(actual) == {("table", sql) for sql in SCHEMA}, "STORE_SCHEMA")
+    base = {("table", sql) for sql in SCHEMA}
+    p._require(set(actual) in (base, base | {("table",JOURNAL_SCHEMA)}), "STORE_SCHEMA")
+    if ("table",JOURNAL_SCHEMA) in actual:
+        _journal(db)
     p._require(db.execute("SELECT id,phase FROM import_state").fetchall() ==
                [(1,"IMPORTED_LOCKED")], "STORE_NOT_COMMITTED")
     meta = dict(db.execute("SELECT name,raw FROM metadata"))
@@ -178,3 +188,137 @@ def inspect_store(path, *, verify_artifacts=False):
     except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError,
             sqlite3.Error,RuntimeError,NotImplementedError):
         raise p.PreflightBlocked("STORE_UNAVAILABLE_OR_INCOMPLETE") from None
+
+
+def _encoded(value):
+    return json.dumps(value,sort_keys=True,ensure_ascii=True,allow_nan=False,separators=(",",":"))
+
+
+def _event(value):
+    p._require(type(value) is dict and set(value)=={"operation_id","expected_seq","job_id","kind","step","total","result_digest"},
+               "LAB_EVENT_SCHEMA")
+    p._require(type(value["operation_id"]) is str and re.fullmatch(r"[0-9a-f]{32}",value["operation_id"]) is not None
+               and type(value["job_id"]) is str and re.fullmatch(r"[0-9a-f]{32}",value["job_id"]) is not None,
+               "LAB_EVENT_ID")
+    p._require(type(value["expected_seq"]) is int and 0<=value["expected_seq"]<MAX_EVENTS
+               and type(value["step"]) is int and type(value["total"]) is int
+               and 1<=value["total"]<=8 and 0<=value["step"]<=value["total"], "LAB_EVENT_RANGE")
+    kind=value["kind"]
+    digest=value["result_digest"]
+    p._require((kind=="START" and value["step"]==0 and digest is None)
+               or (kind=="CHECKPOINT" and 0<value["step"]<value["total"] and digest is None)
+               or (kind=="RESULT" and value["step"]==value["total"] and type(digest) is str
+                   and re.fullmatch(r"[0-9a-f]{64}",digest) is not None), "LAB_EVENT_KIND")
+    return value
+
+
+def _advance(previous, event, completed):
+    if previous is None or previous["kind"]=="RESULT":
+        p._require(event["kind"]=="START" and event["job_id"] not in completed,"LAB_EVENT_ORDER")
+    else:
+        p._require(event["job_id"]==previous["job_id"] and event["total"]==previous["total"]
+                   and event["step"]==previous["step"]+1 and event["kind"]!="START","LAB_EVENT_ORDER")
+    if event["kind"]=="RESULT":
+        completed.add(event["job_id"])
+
+
+def _journal(db):
+    present=db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_events'").fetchone()
+    if not present:
+        return []
+    rows=db.execute("SELECT seq,operation_id,raw,digest FROM lab_events ORDER BY seq LIMIT ?",(MAX_EVENTS+1,)).fetchall()
+    p._require(len(rows)<=MAX_EVENTS,"LAB_EVENT_LIMIT")
+    events=[]
+    completed=set()
+    previous_digest="0"*64
+    for seq,op,raw,digest in rows:
+        p._require(type(raw) is str and len(raw)<=1024,"LAB_EVENT_SCHEMA")
+        event=_event(p._json(raw))
+        p._require(seq==len(events)+1 and event["expected_seq"]==seq-1
+                   and event["operation_id"]==op and _encoded(event)==raw
+                   and hashlib.sha256((previous_digest+raw).encode("ascii")).hexdigest()==digest,
+                   "LAB_JOURNAL_CHANGED")
+        _advance(events[-1] if events else None,event,completed)
+        events.append(event)
+        previous_digest=digest
+    return events
+
+
+def progress_status(path, *, authorized):
+    """Local trusted-host read. Return only fixed counters, never imported data."""
+    p._require(authorized() is True,"LAB_ACCESS_DENIED")
+    try:
+        path=_private_path(path)
+        p._regular_identity(path.lstat())
+        p._no_sidecars(path)
+        db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            _readback(db,False)
+            events=_journal(db)
+            p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            return _progress(events)
+        finally:
+            db.close()
+    except p.PreflightBlocked:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,RuntimeError,RecursionError,OverflowError):
+        raise p.PreflightBlocked("LAB_STORE_UNAVAILABLE") from None
+
+
+def _progress(events):
+    last=events[-1] if events else None
+    return {"scope":"SYNTHETIC_ONLY","saved_events":len(events),
+            "completed_jobs":sum(e["kind"]=="RESULT" for e in events),
+            "phase":last["kind"] if last else "IDLE",
+            "step":last["step"] if last else 0,"total":last["total"] if last else 0,
+            "execution":"LOCKED","holdout":"LOCKED"}
+
+
+def save_progress(path, event, *, authorized):
+    """Trusted Lab host only. Fixed artificial events; no scientific authority.
+    Callback must be supplied by host, not a request flag. SQLite serializes
+    competing writers; retries with the exact operation ID are idempotent.
+    """
+    p._require(authorized() is True,"LAB_ACCESS_DENIED")
+    event=_event(event)
+    raw=_encoded(event)
+    try:
+        path=_private_path(path)
+        p._regular_identity(path.lstat())
+        p._no_sidecars(path)
+        db=sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=2)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            _readback(db,False)
+            p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            events=_journal(db)
+            for prior in events:
+                if prior["operation_id"]==event["operation_id"]:
+                    p._require(_encoded(prior)==raw,"LAB_OPERATION_REBIND")
+                    db.rollback()
+                    return {**_progress(events),"receipt":"REPLAY","operation_seq":prior["expected_seq"]+1}
+            p._require(len(events)<MAX_EVENTS and event["expected_seq"]==len(events),"LAB_EVENT_STALE")
+            _advance(events[-1] if events else None,event,{e["job_id"] for e in events if e["kind"]=="RESULT"})
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_events'").fetchone():
+                db.execute(JOURNAL_SCHEMA)
+            last=db.execute("SELECT digest FROM lab_events ORDER BY seq DESC LIMIT 1").fetchone()
+            digest=hashlib.sha256(((last[0] if last else "0"*64)+raw).encode("ascii")).hexdigest()
+            db.execute("INSERT INTO lab_events VALUES (?,?,?,?)",(len(events)+1,event["operation_id"],raw,digest))
+            verified=_journal(db)
+            p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            db.commit()
+            return {**_progress(verified),"receipt":"SAVED","operation_seq":len(verified)}
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    except p.PreflightBlocked:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,RuntimeError,RecursionError,OverflowError):
+        raise p.PreflightBlocked("LAB_STORE_UNAVAILABLE") from None

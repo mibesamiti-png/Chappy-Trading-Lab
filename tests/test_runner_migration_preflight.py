@@ -458,6 +458,66 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(p.PreflightBlocked, reason):
                 p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
 
+    def test_lab_progress_transaction_replay_and_restart(self):
+        import runner_research_store as store
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        original=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        def event(n,kind,step,**changes):
+            return dict(operation_id="%032x"%n,expected_seq=n-1,job_id="a"*32,kind=kind,
+                        step=step,total=2,result_digest="b"*64 if kind=="RESULT" else None,**changes)
+        e1=event(1,"START",0)
+        e2=event(2,"CHECKPOINT",1)
+        e3=event(3,"RESULT",2)
+        allow=lambda:True
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_ACCESS_DENIED"):
+            store.save_progress(dest,e1,authorized=lambda:False)
+        self.assertEqual(store.progress_status(dest,authorized=allow)["saved_events"],0)
+        self.assertEqual(store.save_progress(dest,e1,authorized=allow)["receipt"],"SAVED")
+        self.assertEqual(store.save_progress(dest,e1,authorized=allow)["receipt"],"REPLAY")
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_OPERATION_REBIND"):
+            store.save_progress(dest,dict(e1,total=3),authorized=allow)
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_EVENT_STALE"):
+            store.save_progress(dest,e3,authorized=allow)
+        checks=iter((True,True,False))
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_ACCESS_DENIED"):
+            store.save_progress(dest,e2,authorized=lambda:next(checks))
+        self.assertEqual(store.progress_status(dest,authorized=allow)["saved_events"],1)
+        store.save_progress(dest,e2,authorized=allow)
+        result=store.save_progress(dest,e3,authorized=allow)
+        self.assertEqual((result["completed_jobs"],result["saved_events"]),(1,3))
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),original)
+        import subprocess
+        script="import sys,json;sys.path.insert(0,sys.argv[1]);import runner_research_store as s;print(json.dumps(s.progress_status(sys.argv[2],authorized=lambda:True)))"
+        child=subprocess.run([sys.executable,"-c",script,str(pathlib.Path(store.__file__).parent),str(dest)],
+                             capture_output=True,text=True,timeout=15)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout)["completed_jobs"],1)
+        with contextlib.closing(sqlite3.connect(dest)) as db, db:
+            db.execute("UPDATE lab_events SET digest=? WHERE seq=2",("0"*64,))
+        with self.assertRaisesRegex(p.PreflightBlocked,"LAB_JOURNAL_CHANGED"):
+            store.progress_status(dest,authorized=allow)
+
+    def test_lab_progress_competing_writers(self):
+        import runner_research_store as store
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        barrier=threading.Barrier(2)
+        def submit(n):
+            barrier.wait(timeout=5)
+            try:
+                store.save_progress(dest,dict(operation_id="%032x"%n,expected_seq=0,
+                    job_id="%032x"%n,kind="START",step=0,total=1,result_digest=None),authorized=lambda:True)
+                return "SAVED"
+            except p.PreflightBlocked:
+                return "BLOCKED"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(submit,(1,2))),["BLOCKED","SAVED"])
+        self.assertEqual(store.progress_status(dest,authorized=lambda:True)["saved_events"],1)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()
