@@ -5981,10 +5981,14 @@ def install_runner_controls(owner):
     connection.pack(fill='x')
     connection.columnconfigure(0,weight=3)
     connection.columnconfigure(1,weight=1)
+    connection.columnconfigure(2,weight=1)
     owner.auto_remote_btn=ttk.Button(connection,text='自動待受 ON/OFF',command=owner.toggle_remote_auto)
     owner.auto_remote_btn.grid(row=0,column=0,sticky='ew',padx=2,pady=2)
     owner.hlt_btn=ttk.Button(connection,text='Hub連携',command=lambda:owner.hlt_settings())
     owner.hlt_btn.grid(row=0,column=1,sticky='ew',padx=2,pady=2)
+    if hasattr(owner,'hlt_copy_pairing_path'):
+        owner.hlt_path_btn=ttk.Button(connection,text='接続ファイル場所コピー',command=owner.hlt_copy_pairing_path)
+        owner.hlt_path_btn.grid(row=0,column=2,sticky='ew',padx=2,pady=2)
     owner.hlt_status_label=ttk.Label(footer,text='Hub連携: 未設定 / 研究ロック中',
                                     anchor='w',wraplength=580)
     owner.hlt_status_label.pack(fill='x',pady=(2,4))
@@ -6059,8 +6063,44 @@ class DataDesktop(UpdateDesktop):
         if not self.closing or self.hlt_link.blocks_update():
             self.root.after(500,self.hlt_poll)
 
+    def hlt_diagnostic(self,code):
+        # Fixed local messages only. Never interpolate exceptions, tokens or keys.
+        messages={
+            'BUSY':'他の処理中です。終了後に確認してください。',
+            'CANCELLED':'設定を中止しました。新規許可なし。',
+            'OLD_PERMISSION':'旧試験の許可・記録を確認してください。新規許可なし。',
+            'AUTH':'保存済み認証を確認してください。',
+            'QUEUE':'固定人工課題の取得・照合に失敗しました。認証と通信を確認してください。',
+            'DB_FULL':'研究DBの保存上限です。既存結果を保持し、新規許可を作成しません。',
+            'DB':'研究DBを確認してください。自動修復・上書きなし。',
+            'PARTIAL':'接続設定が不完全、または保存に失敗しました。既存記録を確認してください。',
+            'CHANGED':'設定確認中に状態が変化しました。新規許可なし。',
+            'PATH':'接続ファイルを確認できません。既存設定を確認してください。',
+            'UNKNOWN':'原因未確認。既存記録を保持し、自動再実行しません。'}
+        code=code if code in messages else 'UNKNOWN'
+        self.log('Hub連携 ['+code+'] '+messages[code])
+
+    def hlt_copy_pairing_path(self):
+        # Explicit local clipboard operation; encrypted file path only, never its contents.
+        try:
+            module=self.hlt_modules['runner_hlt_desktop']
+            active=module.current_root(Path(self.path).parent)
+            target=active/'hlt_pairing.dpapi'
+            info=target.lstat()
+            import stat
+            if not stat.S_ISREG(info.st_mode) or getattr(info,'st_file_attributes',0)&0x400:
+                raise ValueError('PAIRING_PATH')
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(target))
+            self.log('Hub連携：暗号化接続ファイルの場所をコピーしました。鍵のコピーではありません。')
+        except Exception:
+            self.hlt_diagnostic('PATH')
+
     def hlt_settings(self):
         if self.closing:
+            return
+        if getattr(self,'hlt_setup_prompt',False):
+            self.hlt_diagnostic('BUSY')
             return
         from tkinter import filedialog
         link=self.hlt_link
@@ -6083,47 +6123,65 @@ class DataDesktop(UpdateDesktop):
                     try:link.revoke_inactive(approved=True)
                     except Exception:self.log('Hub連携：取消保存を確認できません。新規試験を作成しません。')
                 return
-            self.log('Hub連携：既存試験が永続取消済みと確認できません。旧記録を保持し、新規試験を作成しません。')
+            self.hlt_diagnostic('OLD_PERMISSION')
             return
         except Exception:
-            self.log('Hub連携：既存試験が永続取消済みと確認できません。旧記録を保持し、新規試験を作成しません。')
+            self.hlt_diagnostic('OLD_PERMISSION')
             return
         if not link.idle():
+            self.hlt_diagnostic('BUSY')
             return
         if not self.saved_token or self.token.get().strip()!=self.saved_token:
-            self.log('Hub連携：既存の保存済み認証を確認してください。')
+            self.hlt_diagnostic('AUTH')
             return
-        if not messagebox.askyesno('新規の有限Hub連携許可',
-            '同じPCのHubに、固定人工計算1回を共有する最大2サイクル・40通信・30分のローカル実行を許可します。'
-            '市場・2026・私有研究・公開投稿・外部AI送信は許可しません。'
-            '旧試験は永続取消・消費・不確定記録を保持します。別の新規試験だけを作成します。Hub側のAI送信許可は別に設定します。許可しますか？',
-            parent=self.root):
+        token=self.saved_token
+        self.hlt_setup_prompt=True
+        try:
+            if not messagebox.askyesno('新規の有限Hub連携許可',
+                '同じPCのHubに、固定人工計算1回を共有する最大2サイクル・40通信・30分のローカル実行を許可します。'
+                '市場・2026・私有研究・公開投稿・外部AI送信は許可しません。'
+                '旧試験は永続取消・消費・不確定記録を保持します。別の新規試験だけを作成します。Hub側のAI送信許可は別に設定します。許可しますか？',
+                parent=self.root):
+                self.hlt_diagnostic('CANCELLED')
+                return
+            storage_approved=False
+            if os.path.lexists(parent/'research_store.sqlite'):
+                storage_approved=messagebox.askyesno('Lab研究DBへの保存許可',
+                    'この新しい人工試験の確定済み終端結果だけを、既存のLab専用研究DBに自動保存しますか？'
+                    '実市場・2026・私有成果の外部送信は許可しません。',parent=self.root)
+        finally:
+            self.hlt_setup_prompt=False
+        if self.hlt_link is not link or not link.idle() or self.saved_token!=token or self.token.get().strip()!=token:
+            self.hlt_diagnostic('CHANGED')
             return
-        storage_approved=False
-        if os.path.lexists(parent/'research_store.sqlite'):
-            storage_approved=messagebox.askyesno('Lab研究DBへの保存許可',
-                'この新しい人工試験の確定済み終端結果だけを、既存のLab専用研究DBに自動保存しますか？'
-                '実市場・2026・私有成果の外部送信は許可しません。',parent=self.root)
         self.busy=self.parquet_busy=True
         self.buttons()
-        token=self.saved_token
         results=queue.Queue()
         def work():
+            stage='CHANGED'
             try:
                 with self.runner_execution_lock:
                     if self.closing or self.saved_token!=token:
                         raise ValueError('HLT_SETUP_STOP')
                     api=lambda endpoint,method='GET',body=None:dual_api(endpoint,method,body,token=token)
+                    stage='QUEUE'
                     record=plan_record(job_fetch(api))
+                    stage='CHANGED'
                     if self.closing or self.saved_token!=token:
                         raise ValueError('HLT_SETUP_STOP')
+                    if storage_approved:
+                        stage='DB'
+                        self.hlt_modules['runner_research_store'].store_binding(parent/'research_store.sqlite',require_capacity=True)
+                    stage='PARTIAL'
                     path=module.provision_next(parent,globals(),record,token,
                         now=int(time.time()),approved=True,storage_approved=storage_approved)
-                results.put(path)
-            except Exception:
-                results.put(False)
+                results.put(('OK',path))
+            except Exception as exc:
+                # Exact allowlisted errors only; no raw diagnostic exception.
+                if str(exc)=='LAB_TERMINAL_LIMIT':stage='DB_FULL'
+                results.put((stage,None))
         def done():
-            try:ok=results.get_nowait()
+            try:code,ok=results.get_nowait()
             except queue.Empty:
                 self.root.after(100,done)
                 return
@@ -6131,9 +6189,9 @@ class DataDesktop(UpdateDesktop):
             self.buttons()
             if ok:
                 self.hlt_link=module.DesktopLink(self,globals())
-                self.log('Hub連携設定を暗号化保存。Hub側でフォルダ '+str(ok.parent)+' を開き、hlt_pairing.dpapi を選択してください。鍵の表示・コピーは不要です。')
+                self.log('Hub連携設定を暗号化保存。接続ファイル場所コピーでHub側の選択欄へ貼り付けできます。鍵の表示・コピーは不要です。')
             else:
-                self.log('Hub連携設定を完了できません。既存記録を保持し、自動再作成しません。')
+                self.hlt_diagnostic(code)
         threading.Thread(target=work,daemon=False).start()
         self.root.after(100,done)
 

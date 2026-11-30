@@ -79,6 +79,55 @@ class LayoutTests(unittest.TestCase):
         self.check_layout('pack')
     def test_gridded_desktop(self):
         self.check_layout('grid')
+    def test_packaged_qa_connection_diagnostics_and_geometry(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,tkinter as tk
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+source=Path(sys.argv[1])
+sys.path.insert(0,str(source.parent))
+module=SourceFileLoader("qa_layout_fixture",str(source)).load_module()
+with tempfile.TemporaryDirectory() as tmp:
+    base=Path(tmp).resolve()
+    root=tk.Tk()
+    try:
+        app=module.DataDesktop(root,base/'existing.sqlite')
+        for callback in root.tk.splitlist(root.tk.call('after','info')):
+            root.after_cancel(callback)
+        logs=[]
+        with patch.object(app,'log',side_effect=logs.append):
+            app.busy=True
+            app.hlt_settings()
+            assert '[BUSY]' in logs[-1],logs
+            app.busy=False
+            app.saved_token=''
+            app.hlt_settings()
+            assert '[AUTH]' in logs[-1],logs
+            app.hlt_copy_pairing_path()
+            assert '[PATH]' in logs[-1],logs
+            app.hlt_diagnostic('secret-canary-raw-error')
+            assert '[UNKNOWN]' in logs[-1] and 'secret-canary' not in logs[-1]
+        assert not (base/'hlt_setup_claim.local.json').exists()
+        app.hlt_status_label.configure(text='Hub連携: '+('研究DB保存要確認 / 権限終了 / 状態変更枠 40/40 / '*3))
+        for size in ('850x650','1000x700'):
+            root.geometry(size)
+            root.update()
+            for tab in (app.runner_main_tab,app.runner_check_tab):
+                app.runner_tabs.select(tab);root.update_idletasks()
+                for widget in (app.hlt_btn,app.hlt_path_btn,app.auto_remote_btn,app.research_lock_label,app.hlt_status_label,app.runner_tabs):
+                    assert widget.winfo_ismapped(),str(widget)
+                    assert widget.winfo_rootx()+widget.winfo_width()<=root.winfo_rootx()+root.winfo_width(),str(widget)
+                    assert widget.winfo_rooty()+widget.winfo_height()<=root.winfo_rooty()+root.winfo_height(),str(widget)
+    finally:
+        root.destroy()
+print("QA_LAYOUT_PASS")
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('QA_LAYOUT_PASS',result.stdout)
+
     def test_packaged_desktop_initializes_without_missing_imports(self):
         import subprocess,sys
         code='''import sys,tempfile,tkinter as tk
