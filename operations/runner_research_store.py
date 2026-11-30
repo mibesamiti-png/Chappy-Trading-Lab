@@ -75,6 +75,62 @@ def _readback(db, verify_artifacts):
             "old_writer_retirement":"UNVERIFIED"}
 
 
+def _import_selected(archive, dest, raw, artifacts, scope, members):
+    checkpoint, completed = _history(raw[2])
+    fd = os.open(dest, os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    os.close(fd)
+    db = sqlite3.connect(dest.as_uri()+"?mode=rw",uri=True,isolation_level=None)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        for sql in SCHEMA:
+            db.execute(sql)
+        db.executemany("INSERT INTO metadata VALUES (?,?)",zip((p.REGISTRY,p.CATALOG,p.GUARD),raw))
+        db.executemany("INSERT INTO completed VALUES (?,?,?,?)",completed)
+        db.execute("INSERT INTO checkpoint VALUES (1,?)",(checkpoint,))
+        for name in sorted(scope):
+            entry = artifacts[name]
+            cursor = db.execute("INSERT INTO artifacts(name,digest,size,raw) VALUES (?,?,?,zeroblob(?))",
+                                (name,entry["sha256"],entry["size"],entry["size"]))
+            with db.blobopen("artifacts","raw",cursor.lastrowid) as blob:
+                class Sink:
+                    def write(self, chunk):
+                        blob.write(chunk)
+                        return len(chunk)
+                p._stream_output(archive,members[name],entry,Sink())
+        db.execute("INSERT INTO import_state VALUES (1,'IMPORTED_LOCKED')")
+        report = _readback(db,True)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return report
+
+
+def import_pair(work_path, outputs_path, destination, *, approved=False, approved_artifacts=()):
+    """Import two selected original archives directly; no intermediate bundle."""
+    p._require(approved is True,"STORE_APPROVAL_REQUIRED")
+    try:
+        dest = _private_path(destination)
+        p._require(not os.path.lexists(dest),"STORE_ALREADY_EXISTS")
+        with zipfile.ZipFile(work_path,"r") as work, zipfile.ZipFile(outputs_path,"r") as outputs:
+            _, _, raw, artifacts = p._pair_metadata(work)
+            scope = p._selected_scope(approved_artifacts,artifacts)
+            p._require(scope == set(artifacts),"FULL_ARTIFACT_SCOPE_REQUIRED")
+            members = p._output_members(outputs,artifacts)
+            return _import_selected(outputs,dest,raw,artifacts,scope,members)
+    except p.PreflightBlocked:
+        raise
+    except FileExistsError:
+        raise p.PreflightBlocked("STORE_ALREADY_EXISTS") from None
+    except (OSError,ValueError,TypeError,KeyError,OverflowError,RecursionError,
+            sqlite3.Error,zipfile.BadZipFile,RuntimeError,NotImplementedError):
+        raise p.PreflightBlocked("STORE_UNAVAILABLE_OR_INCOMPLETE") from None
+
+
 def import_bundle(work_path, bundle_path, destination, *, approved=False, approved_artifacts=()):
     """One-time explicit import to a NEW Lab-managed SQLite store.
     Exclusive create; one transaction; a failed file is never reused/overwritten.
@@ -92,37 +148,7 @@ def import_bundle(work_path, bundle_path, destination, *, approved=False, approv
         with zipfile.ZipFile(bundle_path,"r") as staged:
             p._verify_staged_bundle(staged,private,raw,scope)
             members = p._output_members(staged,artifacts)
-            checkpoint, completed = _history(raw[2])
-            fd = os.open(dest, os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-            os.close(fd)
-            db = sqlite3.connect(dest.as_uri()+"?mode=rw",uri=True,isolation_level=None)
-            try:
-                db.execute("PRAGMA trusted_schema=OFF")
-                db.execute("PRAGMA synchronous=FULL")
-                db.execute("BEGIN IMMEDIATE")
-                for sql in SCHEMA:
-                    db.execute(sql)
-                db.executemany("INSERT INTO metadata VALUES (?,?)",zip((p.REGISTRY,p.CATALOG,p.GUARD),raw))
-                db.executemany("INSERT INTO completed VALUES (?,?,?,?)",completed)
-                db.execute("INSERT INTO checkpoint VALUES (1,?)",(checkpoint,))
-                for name in sorted(scope):
-                    entry = artifacts[name]
-                    cursor = db.execute("INSERT INTO artifacts(name,digest,size,raw) VALUES (?,?,?,zeroblob(?))",
-                                        (name,entry["sha256"],entry["size"],entry["size"]))
-                    with db.blobopen("artifacts","raw",cursor.lastrowid) as blob:
-                        class Sink:
-                            def write(self, chunk):
-                                blob.write(chunk)
-                                return len(chunk)
-                        p._stream_output(staged,members[name],entry,Sink())
-                db.execute("INSERT INTO import_state VALUES (1,'IMPORTED_LOCKED')")
-                report = _readback(db,True)
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-            finally:
-                db.close()
+            report = _import_selected(staged, dest, raw, artifacts, scope, members)
         return report
     except p.PreflightBlocked:
         raise

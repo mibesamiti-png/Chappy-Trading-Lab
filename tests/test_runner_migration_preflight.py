@@ -458,6 +458,17 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(p.PreflightBlocked, reason):
                 p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
 
+    def test_lab_owned_store_direct_pair_no_intermediate(self):
+        import runner_research_store as store
+        outputs,data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        with self.assertRaisesRegex(p.PreflightBlocked,"FULL_ARTIFACT_SCOPE_REQUIRED"):
+            store.import_pair(self.path,outputs,dest,approved=True)
+        self.assertFalse(dest.exists())
+        result=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        self.assertEqual(result,store.inspect_store(dest,verify_artifacts=True))
+        self.assertFalse(list(self.root.glob("*.ctl-bundle")))
+
     def test_lab_owned_store_import_and_independent_reopen(self):
         import runner_research_store as store
         import subprocess
