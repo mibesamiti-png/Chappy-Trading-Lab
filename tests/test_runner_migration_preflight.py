@@ -458,6 +458,46 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(p.PreflightBlocked, reason):
                 p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
 
+    def test_hlt_terminal_bridge_exact_receipt_and_separate_consent(self):
+        import runner_research_store as store
+        import runner_hlt_host as h
+        import runner_hlt_journal as j
+        import runner_synthetic_cycles as cycles
+        import threading
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        baseline=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        root=self.root/"hlt";root.mkdir()
+        sid="a"*32;pair="b"*32
+        cycles.create_session(root,sid,100,100,dict(scope="PROPOSAL_ONLY",research_access="LOCKED",holdout="LOCKED"),approved=True)
+        j.provision(root,pair,sid,4)
+        host=h.LocalCycleHost(root,{},key=b"x"*32,pairing_id=pair,session_id=sid,now=lambda:101,
+            pairing_valid=lambda:True,execution_allowed=lambda s:True,context_allowed=lambda s:True,
+            execution_lock=threading.Lock(),cancel=threading.Event(),app_version="fixture")
+        terminal=dict(state="COMPLETE",completed_cycles=2,reason="FINITE_CYCLE_BUDGET",
+            scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",computation="SHARED_FIXED_FIXTURE_ONLY",
+            scientific_evaluation="NOT_PERFORMED",independent_review="UNVERIFIED",
+            research_access="LOCKED",holdout="LOCKED")
+        h._read(root/cycles.SESSION)
+        (root/"synthetic_cycle_terminal.local.json").write_text(json.dumps(terminal),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+        req=dict(op="tick",seq=1,request_id="c"*32,pairing_id=pair,session_id=sid)
+        j.claim(root,req,now=101,authorized=lambda:True)
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+        j.save_receipt(root,req,terminal)
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_AUTHORITY_OR_BUSY"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:False)
+        self.assertEqual(host.persist_lab_terminal(dest,storage_allowed=lambda:True)["receipt"],"SAVED")
+        self.assertEqual(host.persist_lab_terminal(dest,storage_allowed=lambda:True)["receipt"],"REPLAY")
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            self.assertEqual(json.loads(db.execute("SELECT raw FROM lab_terminals").fetchone()[0]),terminal)
+        (root/"synthetic_cycle_terminal.local.json").write_text(json.dumps(dict(terminal,completed_cycles=1)),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"LAB_TERMINAL_RECEIPT"):
+            host.persist_lab_terminal(dest,storage_allowed=lambda:True)
+
     def test_lab_progress_transaction_replay_and_restart(self):
         import runner_research_store as store
         outputs,data=self.output_pair()

@@ -25,6 +25,8 @@ SCHEMA = (
 # bounded local artificial progress, never arbitrary SQL, paths or science.
 JOURNAL_SCHEMA = "CREATE TABLE lab_events (seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, raw TEXT NOT NULL, digest TEXT NOT NULL)"
 MAX_EVENTS = 64
+TERMINAL_SCHEMA = "CREATE TABLE lab_terminals (session_id TEXT PRIMARY KEY, raw TEXT NOT NULL, digest TEXT NOT NULL)"
+MAX_TERMINALS = 15
 
 def _history(raw):
     p._inspect_database(raw)
@@ -53,7 +55,10 @@ def _private_path(path):
 def _readback(db, verify_artifacts):
     actual = db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
     base = {("table", sql) for sql in SCHEMA}
-    p._require(set(actual) in (base, base | {("table",JOURNAL_SCHEMA)}), "STORE_SCHEMA")
+    allowed=base | {("table",JOURNAL_SCHEMA),("table",TERMINAL_SCHEMA)}
+    p._require(base <= set(actual) <= allowed, "STORE_SCHEMA")
+    if ("table",TERMINAL_SCHEMA) in actual:
+        _terminals(db)
     if ("table",JOURNAL_SCHEMA) in actual:
         _journal(db)
     p._require(db.execute("SELECT id,phase FROM import_state").fetchall() ==
@@ -313,6 +318,81 @@ def save_progress(path, event, *, authorized):
             p._require(authorized() is True,"LAB_ACCESS_DENIED")
             db.commit()
             return {**_progress(verified),"receipt":"SAVED","operation_seq":len(verified)}
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+    except p.PreflightBlocked:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error,RuntimeError,RecursionError,OverflowError):
+        raise p.PreflightBlocked("LAB_STORE_UNAVAILABLE") from None
+
+
+def _terminal(value):
+    p._require(type(value) is dict and set(value)=={"state","completed_cycles","reason","scope",
+        "computation","scientific_evaluation","independent_review","research_access","holdout"},
+        "LAB_TERMINAL_SCHEMA")
+    p._require(value["scope"]=="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY"
+        and value["computation"]=="SHARED_FIXED_FIXTURE_ONLY"
+        and value["scientific_evaluation"]=="NOT_PERFORMED"
+        and value["independent_review"]=="UNVERIFIED"
+        and value["research_access"]==value["holdout"]=="LOCKED"
+        and type(value["completed_cycles"]) is int and 0<=value["completed_cycles"]<=2
+        and ((value["state"]=="COMPLETE" and value["completed_cycles"]==2 and value["reason"]=="FINITE_CYCLE_BUDGET")
+             or (value["state"]=="STOPPED" and value["reason"]=="EVALUATOR_STOP" and value["completed_cycles"]>=1)
+             or (value["state"]=="STOPPED" and value["reason"] in
+                 ("NO_PROPOSAL","DUPLICATE_QUESTION","REVISION_STOP","REJECTED","STOPPED")
+                 and value["completed_cycles"]<=1)), "LAB_TERMINAL_SCOPE")
+    return value
+
+
+def _terminals(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_terminals'").fetchone():
+        return {}
+    rows=db.execute("SELECT session_id,raw,digest FROM lab_terminals ORDER BY session_id LIMIT ?",(MAX_TERMINALS+1,)).fetchall()
+    p._require(len(rows)<=MAX_TERMINALS,"LAB_TERMINAL_LIMIT")
+    result={}
+    for sid,raw,sha in rows:
+        p._require(type(sid) is str and re.fullmatch(r"[0-9a-f]{32}",sid) is not None
+                   and type(raw) is str and len(raw)<=2048,"LAB_TERMINAL_SCHEMA")
+        value=_terminal(p._json(raw))
+        p._require(_encoded(value)==raw and hashlib.sha256(raw.encode("ascii")).hexdigest()==sha,
+                   "LAB_TERMINAL_CHANGED")
+        result[sid]=value
+    return result
+
+
+def save_terminal(path, session_id, value, *, authorized):
+    """Store a trusted fixed synthetic terminal receipt; no new execution grant."""
+    p._require(authorized() is True,"LAB_ACCESS_DENIED")
+    p._require(type(session_id) is str and re.fullmatch(r"[0-9a-f]{32}",session_id) is not None,"LAB_EVENT_ID")
+    raw=_encoded(_terminal(value))
+    try:
+        path=_private_path(path)
+        p._regular_identity(path.lstat())
+        p._no_sidecars(path)
+        db=sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,isolation_level=None,timeout=2)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            _readback(db,False)
+            p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            saved=_terminals(db)
+            if session_id in saved:
+                p._require(_encoded(saved[session_id])==raw,"LAB_TERMINAL_REBIND")
+                db.rollback()
+                return {"receipt":"REPLAY","saved_terminals":len(saved),"execution":"LOCKED"}
+            p._require(len(saved)<MAX_TERMINALS,"LAB_TERMINAL_LIMIT")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lab_terminals'").fetchone():
+                db.execute(TERMINAL_SCHEMA)
+            db.execute("INSERT INTO lab_terminals VALUES (?,?,?)",
+                       (session_id,raw,hashlib.sha256(raw.encode("ascii")).hexdigest()))
+            verified=_terminals(db)
+            p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            db.commit()
+            return {"receipt":"SAVED","saved_terminals":len(verified),"execution":"LOCKED"}
         except BaseException:
             db.rollback()
             raise

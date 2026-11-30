@@ -78,6 +78,33 @@ class LocalCycleHost:
             authorized=lambda s: s == self.session and self._readable(),
             execution_lock=self.execution_lock, cancel=self.cancel, response=response)
 
+    def persist_lab_terminal(self, store_path, *, storage_allowed):
+        """Trusted local host bridge, NOT an HLT RPC operation.
+        A separate local storage capability is required; no new grant or wire
+        permission is inferred. Only a matching committed terminal receipt.
+        """
+        import runner_research_store as store
+        def allowed():
+            return storage_allowed() is True and self._readable()
+        if not allowed() or not self.mutation_lock.acquire(blocking=False):
+            raise ValueError('LAB_TERMINAL_AUTHORITY_OR_BUSY')
+        try:
+            with self.execution_lock:
+                if not allowed():
+                    raise ValueError('LAB_TERMINAL_AUTHORITY_OR_BUSY')
+                counters=journal.status(self.root,self.pairing_id,self.session_id)
+                last=counters['last_receipt']
+                if counters['pending_claim'] or last is None:
+                    raise ValueError('LAB_TERMINAL_RECEIPT')
+                found=journal.receipt(self.root,self.pairing_id,self.session_id,
+                    last['seq'],last['request_sha256'],can_read=allowed)
+                terminal=_read(self.root/'synthetic_cycle_terminal.local.json')
+                if found['state']!='FOUND' or digest(found['result'])!=digest(terminal):
+                    raise ValueError('LAB_TERMINAL_RECEIPT')
+                return store.save_terminal(store_path,self.session_id,terminal,authorized=allowed)
+        finally:
+            self.mutation_lock.release()
+
     def _revoke(self):
         # Dispatcher latches cancel first. Do not claim a running worker has drained.
         if not self._same_session():
