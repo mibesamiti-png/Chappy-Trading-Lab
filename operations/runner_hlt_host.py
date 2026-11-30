@@ -112,6 +112,29 @@ class LocalCycleHost:
         self.lab_storage=(path,storage_allowed,expected_binding)
         self.lab_storage_state='PENDING'
 
+    def recover_lab_terminal(self):
+        """Restore only a committed receipt under the same still-live consent.
+
+        No kernel tick, new claim, computation, or new session. An incomplete
+        HLT claim or SQLite sidecar remains review-only. Exact DB replay is safe.
+        """
+        if self.lab_storage is None:
+            return 'NOT_BOUND'
+        path,allowed,binding=self.lab_storage
+        if not self._readable() or allowed() is not True:
+            self.lab_storage_state='NEEDS_REVIEW'
+            return self.lab_storage_state
+        if not self.mutation_lock.acquire(blocking=False):
+            return 'BUSY'
+        try:
+            self._persist_lab_terminal_locked(path,storage_allowed=allowed,expected_binding=binding)
+            self.lab_storage_state='SAVED'
+        except Exception:
+            self.lab_storage_state='NEEDS_REVIEW'
+        finally:
+            self.mutation_lock.release()
+        return self.lab_storage_state
+
     def _after_receipt(self, result):
         if self.lab_storage is None or result.get('scope')!=SCOPE or result.get('state') not in ('COMPLETE','STOPPED'):
             return

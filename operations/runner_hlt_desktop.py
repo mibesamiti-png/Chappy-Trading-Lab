@@ -254,7 +254,12 @@ class DesktopLink:
             self.status = self.progress_text(host, snapshot, inactive=inactive)
             if inactive or snapshot['state'] in ('COMPLETE','STOPPED'):
                 if host.lab_storage_state!='NOT_BOUND':
-                    self.status += ' / 研究DB保存要確認'
+                    # One bounded recovery attempt at startup, only for a
+                    # committed terminal under the original live authority.
+                    # No listener restart or automatic new grant.
+                    if not inactive and snapshot['state'] in ('COMPLETE','STOPPED'):
+                        host.recover_lab_terminal()
+                    self.status += ' / 研究DB保存済み' if host.lab_storage_state=='SAVED' else ' / 研究DB保存要確認'
                 return
             lifecycle = ListenerLifecycle(host, port)
             # Exclude the existing desktop jobs and updater for the entire listener lifetime.
