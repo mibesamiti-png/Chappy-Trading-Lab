@@ -3197,7 +3197,7 @@ def lab_execution_readiness(parent, store, dependencies, routes):
             'artifacts':0,'completed_revisions':0,'registered_zips':0,
             'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',
             'parquet_route':'UNVERIFIED','pipeline_route':'UNVERIFIED',
-            'legacy_retirement':'UNVERIFIED','authority':'NONE',
+            'legacy_local_routes':'PAUSED','legacy_retirement':'UNVERIFIED','authority':'NONE',
             'execution':'LOCKED','holdout':'LOCKED','market_member_reads':0}
     try:
         result=store.inspect_store(parent/'research_store.sqlite')
@@ -3228,7 +3228,7 @@ def lab_readiness_text(report):
             '件 / 登録ZIP '+str(report['registered_zips'])+'件（属性のみ） '+report['input_metadata']+
             ' / 基本依存 '+report['base_dependencies']+' / Parquet '+report['parquet_route']+
             ' / 既存処理 '+report['pipeline_route']+
-            ' / 旧実行停止未確認・実行権なし・研究2026ロック中')
+            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')
 
 
 def ctl001_route_text(report):
@@ -3327,6 +3327,8 @@ def resume_do_stage(parent,db_path,stage,live):
 
 def dual_run(parent,db_path,api,notify=lambda *_:None,*,resume_stage=None):
     parent=local_folder(str(parent))
+    if os.path.lexists(parent/'research_store.sqlite'):
+        raise ValueError('LAB_OWNED_LEGACY_ROUTE_PAUSED')
     if resume_stage is not None:
         if resume_next(parent)!=resume_stage:
             raise ValueError('RESUME_ORDER')
@@ -5789,6 +5791,8 @@ def ctl001_status_body(local,deps,grant,version):
 
 def ctl001_status_publish(parent,api,cancel,grant,version,now=lambda:int(time.time())):
     parent=local_folder(str(parent))
+    if os.path.lexists(parent/'research_store.sqlite'):
+        return 'NOT_AUTHORIZED'
     def valid():
         if cancel.is_set() or auto_remote_read(parent,now())!=grant:
             return False
@@ -5854,7 +5858,8 @@ def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
     parent=local_folder(str(parent))
     class Gate:
         def is_set(self):
-            return cancel.is_set() or auto_remote_read(parent,now())!=grant
+            return (cancel.is_set() or os.path.lexists(parent/'research_store.sqlite')
+                    or auto_remote_read(parent,now())!=grant)
     gate=Gate()
     if grant is None or gate.is_set():
         return ('STOPPED',0,'自動待受：許可なし・期限切れ・停止')
@@ -5914,6 +5919,8 @@ def continuation_stop(parent):
 
 def continuation_enable(parent,api,now,approved=False):
     # A single explicit new-scope consent, never an implicit legacy reset.
+    if os.path.lexists(Path(parent)/'research_store.sqlite'):
+        raise ValueError('LAB_OWNED_LEGACY_ROUTE_PAUSED')
     if approved is not True:
         raise ValueError('CONTINUATION_APPROVAL')
     modules=continuation_modules()
@@ -5925,9 +5932,12 @@ def continuation_enable(parent,api,now,approved=False):
 
 
 def continuation_host_tick(parent,api,cancel,lock,authorized,now=lambda:int(time.time())):
+    if os.path.lexists(Path(parent)/'research_store.sqlite'):
+        return 'STOPPED',0,'旧自動待受：Lab専用DB優先・停止'
     modules=continuation_modules()
     state,count=modules['runner_continuation_runtime'].runner_tick(parent,globals(),
-        api=api,cancel=cancel,now=now,authorized=authorized,execution_lock=lock)
+        api=api,cancel=cancel,now=now,
+        authorized=lambda grant:not os.path.lexists(Path(parent)/'research_store.sqlite') and authorized(grant),execution_lock=lock)
     return state,count,'追加人工許可枠：'+state+' / 完了 '+str(count if count is not None else 0)+' / 研究ロック中'
 
 
@@ -6179,6 +6189,9 @@ class DataDesktop(UpdateDesktop):
         if not self.saved_token or self.token.get().strip()!=self.saved_token:
             self.log('自動待受：既存の暗号化トークン保存を先に有効にしてください。')
             return
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.log('旧自動待受：Lab専用DB優先のため新規許可を作成しません。保存済み履歴は保持。')
+            return
         if any((parent/name).exists() for name in ('continuation_grant.json','continuation_revoked.json')):
             self.log('追加許可枠は設定済み・終了・失効・取消のいずれかです。枠の再作成は行いません。')
             return
@@ -6247,6 +6260,10 @@ class DataDesktop(UpdateDesktop):
             if not self.closing:
                 self.root.after(10000,self.auto_remote_poll)
         parent=Path(self.path).parent
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.remote_auto_blocked=True
+            self.auto_remote_btn.configure(text='旧自動待受 停止 / Lab専用DB')
+            return
         try:
             extra=continuation_read(parent,int(time.time()))
             grant=extra if extra is not None else auto_remote_read(parent,int(time.time()))
@@ -6408,6 +6425,9 @@ class DataDesktop(UpdateDesktop):
 
     def open_job_manager(self):
         if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        if os.path.lexists(Path(self.path).parent/'research_store.sqlite'):
+            self.log('旧GitHubジョブ管理：Lab専用DB優先のため停止。既存履歴は保持。')
             return
         token=self.get_token()
         if not token:
@@ -7168,6 +7188,9 @@ class DataDesktop(UpdateDesktop):
             self.log('常駐または既存ジョブを停止してから排他・再開テストを実行してください。')
             return
         parent=Path(self.path).parent
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.log('旧排他試験：Lab専用DB優先のため停止。旧DBを変更しません。')
+            return
         stage=None
         selected=None
         if (parent/DUAL_JOURNAL).exists():

@@ -383,12 +383,27 @@ try:
                 while app.busy and time.monotonic()<deadline:
                     root.update();time.sleep(.01)
                 assert not app.busy
+                # No legacy remote polling, prompts or original DB access even
+                # when an old history exists. The HLT path remains independent.
+                with patch.object(module,'continuation_read',side_effect=AssertionError('old poll')) as old_poll:
+                    app.auto_remote_poll()
+                    app.run_dual_guard()
+                    app.open_job_manager()
+                    old_poll.assert_not_called()
+                assert app.remote_auto_blocked
+                assert '停止' in app.auto_remote_btn.cget('text')
                 legacy.assert_not_called();remote.assert_not_called();token.assert_not_called()
                 assert sum('専用DB PASS' in line and '登録ZIP 1件' in line and '実行権なし' in line for line in logs)==2,logs
             assert dest.read_bytes()==before
             assert fakezip.read_bytes()==b'not an archive'
             report=module.lab_execution_readiness(base,store,deps,routes)
             assert report['market_member_reads']==0 and report['authority']=='NONE'
+            assert report['legacy_local_routes']=='PAUSED' and report['legacy_retirement']=='UNVERIFIED'
+            # A damaged store also must not fall back to old writers.
+            dest.write_bytes(b'incomplete fixture')
+            report=module.lab_execution_readiness(base,store,deps,routes)
+            assert report['store']=='FAIL' and report['legacy_local_routes']=='PAUSED'
+            assert report['authority']=='NONE'
             assert report['execution']==report['holdout']=='LOCKED'
             fakezip.unlink()
             assert module.lab_execution_readiness(base,store,deps,routes)['input_metadata']=='FAIL'
