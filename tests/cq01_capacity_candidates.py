@@ -156,3 +156,122 @@ class CapacityCandidates(unittest.TestCase):
             self.assertTrue(all(x['result']=='SAVED_AND_PROPAGATED' for x in controls),controls)
         self.assertTrue(all(x['result']!='SAVED_AND_PROPAGATED' for x in rows if x['profile']=='B600' and x['length']==1000))
         print('CQ01_LAB_SUMMARY '+json.dumps({'cases':len(rows),'profiles':{p:dict(Counter(x['result'] for x in rows if x['profile']==p)) for p in PROFILES},'real_ai':0,'market':0},sort_keys=True),flush=True)
+
+
+class Utf8WireComparison(unittest.TestCase):
+    """Fixture-only candidate encoding comparison, not a negotiated protocol.
+
+    Reuse real synthetic stage request shapes, without modifying any product
+    codec, validator, journal or grant. The candidate MAC domain and version
+    are experimental identifiers, not a proposed production wire allocation.
+    """
+    def test_utf8_request_vectors(self):
+        import copy
+        import hashlib
+        import hmac
+
+        domain = b'CQ01_UTF8_FIXTURE_ONLY\x00'
+
+        def canonical(obj):
+            return json.dumps(obj, sort_keys=True, ensure_ascii=False,
+                              allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+        def mac(obj):
+            return hmac.new(KEY, domain + canonical(obj), hashlib.sha256).hexdigest()
+
+        def encode(unsigned):
+            return canonical(dict(unsigned, mac=mac(unsigned)))
+
+        def verify(raw):
+            if type(raw) is not bytes or not 0 < len(raw) <= wire.LIMIT:
+                raise ValueError('CQ_UTF8_SIZE')
+            obj = json.loads(raw.decode('utf-8'), object_pairs_hook=wire._object,
+                             parse_constant=wire._invalid_constant)
+            if type(obj) is not dict or set(obj) != wire.FIELDS or obj['v'] != 2:
+                raise ValueError('CQ_UTF8_ENVELOPE')
+            if raw != canonical(obj):
+                raise ValueError('CQ_UTF8_NONCANONICAL')
+            unsigned = dict(obj)
+            tag = unsigned.pop('mac')
+            if type(tag) is not str or not hmac.compare_digest(tag, mac(unsigned)):
+                raise ValueError('CQ_UTF8_AUTH')
+            return unsigned
+
+        # Gather the five actual first-cycle fixture decisions with the old
+        # path untouched. No new execution authority or external data.
+        f = fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+        f.setUp()
+        try:
+            baseline = {}
+            for _ in range(30):
+                out = f.run_tick()
+                if out['state'] != 'NEED_DECISION':
+                    continue
+                q = out['request']
+                answer = f.answer(out)
+                if q['cycle'] == 1:
+                    baseline[q['stage']] = copy.deepcopy(answer)
+                if set(baseline) == set(STAGES):
+                    break
+                f.run_tick(answer)
+            self.assertEqual(set(baseline), set(STAGES))
+            legacy = request(1, baseline['PLAN'])
+            old_raw = wire.canonical(dict(legacy, mac=wire._mac(KEY, legacy)))
+            self.assertEqual(wire.verify_request(old_raw, key=KEY, pairing_id='a'*32,
+                                                session_id='e'*32, now=101), legacy)
+            candidate = dict(legacy, v=2)
+            candidate_raw = encode(candidate)
+            self.assertEqual(verify(candidate_raw), candidate)
+            with self.assertRaises(ValueError):
+                verify(old_raw)
+            with self.assertRaises(ValueError):
+                wire.verify_request(candidate_raw, key=KEY, pairing_id='a'*32,
+                                    session_id='e'*32, now=101)
+            with self.assertRaises(ValueError):
+                verify(encode(dict(candidate, body={'response': None})).replace(
+                    b'"response":null', b'"response":false'))
+            with self.assertRaises(ValueError):
+                verify(candidate_raw + b' ')
+            with self.assertRaises(ValueError):
+                verify(b'{"v":2,"v":2}')
+            with self.assertRaises(UnicodeEncodeError):
+                canonical({'text': '\ud800'})
+            # Preserve normalization distinctions; never silently rewrite text.
+            self.assertNotEqual(canonical({'text': 'é'}), canonical({'text': 'e\u0301'}))
+
+            rows = []
+            for stage in STAGES:
+                for n in (600, 1000):
+                    for alphabet, s in ALPHABETS.items():
+                        answer = copy.deepcopy(baseline[stage])
+                        for obj, k in fields(answer['payload'], stage):
+                            obj[k] = sample(s, n)
+                        old = request(1, answer)
+                        new = dict(old, v=2)
+                        old_bytes = wire.canonical(dict(old, mac=wire._mac(KEY, old)))
+                        new_bytes = encode(new)
+                        if len(new_bytes) <= wire.LIMIT:
+                            self.assertEqual(verify(new_bytes), new)
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'CQ_UTF8_SIZE'):
+                                verify(new_bytes)
+                        row = dict(stage=stage, length=n, alphabet=alphabet,
+                                   ascii_bytes=len(old_bytes), utf8_bytes=len(new_bytes),
+                                   ascii_fits=len(old_bytes)<=wire.LIMIT,
+                                   utf8_fits=len(new_bytes)<=wire.LIMIT)
+                        self.assertLessEqual(row['utf8_bytes'], row['ascii_bytes'])
+                        rows.append(row)
+                        print('CQ01_UTF8_REQUEST '+json.dumps(row, sort_keys=True), flush=True)
+            self.assertEqual(len(rows), 50)
+            self.assertTrue(any(not r['ascii_fits'] and r['utf8_fits'] for r in rows))
+            # Verify the old codec remains byte-for-byte unchanged after the experiment.
+            self.assertEqual(wire.canonical(dict(legacy, mac=wire._mac(KEY, legacy))), old_raw)
+            print('CQ01_UTF8_SUMMARY '+json.dumps(dict(cases=len(rows),
+                  ascii_fits=sum(r['ascii_fits'] for r in rows),
+                  utf8_fits=sum(r['utf8_fits'] for r in rows),
+                  max_ascii=max(r['ascii_bytes'] for r in rows),
+                  max_utf8=max(r['utf8_bytes'] for r in rows),
+                  fixture_only=True, request_only=True, real_ai=0, market=0),
+                  sort_keys=True), flush=True)
+        finally:
+            f.doCleanups()
