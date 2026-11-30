@@ -417,6 +417,108 @@ class PreflightTests(unittest.TestCase):
             p.stage_backup_pair(self.path,outputs,dest,approved=True,
                                 approved_artifacts=list(data))
 
+    def test_reopen_bundle_requires_original_and_explicit_scope(self):
+        outputs, data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path, outputs, dest, approved=True,
+                            approved_artifacts=list(data))
+        before = dest.read_bytes()
+        with self.assertRaisesRegex(p.PreflightBlocked, "FULL_ARTIFACT_SCOPE_REQUIRED"):
+            p.inspect_staged_bundle(self.path, dest)
+        args = ["--work", str(self.path), "--reopen", str(dest), "--verify-registered"]
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            self.assertEqual(p.local_import_main(args), 0)
+        report = json.loads(result.getvalue())
+        self.assertEqual(report["status"], "INERT_BACKUP_BUNDLE_REOPENED")
+        self.assertEqual(report["hash_matches"], 2)
+        self.assertEqual(report["authority"], "NONE")
+        self.assertEqual(report["freshness"], "UNVERIFIED")
+        self.assertEqual(report["execution"], "LOCKED")
+        self.assertEqual(dest.read_bytes(), before)
+        self.mutate_db("UPDATE completed SET revision='other' WHERE task='CTL-002'")
+        self.make()
+        with self.assertRaisesRegex(p.PreflightBlocked, "STAGE_CONTENT_CHANGED"):
+            p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
+
+    def test_reopen_bundle_refuses_tampered_output_or_extra_member(self):
+        outputs, data = self.output_pair()
+        dest = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path, outputs, dest, approved=True,
+                            approved_artifacts=list(data))
+        with zipfile.ZipFile(dest) as z:
+            entries = {name:z.read(name) for name in z.namelist()}
+        for changed, reason in (
+                ({**entries, p.OUTPUT_ROOT+"fixture.json":b"x"*len(data["fixture.json"])},
+                 "OUTPUT_DIGEST_MISMATCH"),
+                ({**entries, "extra.txt":b"fixture"}, "STAGE_CONTENT_CHANGED")):
+            with zipfile.ZipFile(dest, "w") as z:
+                for name, raw in changed.items():
+                    z.writestr(name, raw)
+            with self.assertRaisesRegex(p.PreflightBlocked, reason):
+                p.inspect_staged_bundle(self.path, dest, approved_artifacts=list(data))
+
+    def test_lab_owned_store_direct_pair_no_intermediate(self):
+        import runner_research_store as store
+        outputs,data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        with self.assertRaisesRegex(p.PreflightBlocked,"FULL_ARTIFACT_SCOPE_REQUIRED"):
+            store.import_pair(self.path,outputs,dest,approved=True)
+        self.assertFalse(dest.exists())
+        result=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        self.assertEqual(result,store.inspect_store(dest,verify_artifacts=True))
+        self.assertFalse(list(self.root.glob("*.ctl-bundle")))
+
+    def test_lab_owned_store_import_and_independent_reopen(self):
+        import runner_research_store as store
+        import subprocess
+        outputs,data = self.output_pair()
+        bundle = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path,outputs,bundle,approved=True,approved_artifacts=list(data))
+        dest = self.root / "research_store.sqlite"
+        before = (self.path.read_bytes(),outputs.read_bytes(),bundle.read_bytes())
+        with self.assertRaisesRegex(p.PreflightBlocked,"STORE_APPROVAL_REQUIRED"):
+            store.import_bundle(self.path,bundle,dest,approved_artifacts=list(data))
+        self.assertFalse(dest.exists())
+        result = store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
+        self.assertEqual((result["artifact_count"],result["hash_matches"],result["completion_total"]),(2,2,4))
+        self.assertEqual(result["authority"],"NONE")
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            self.assertEqual(dict(db.execute("SELECT name,raw FROM artifacts")),data)
+            self.assertEqual(db.execute("SELECT count(*) FROM completed").fetchone(),(4,))
+        self.assertEqual((self.path.read_bytes(),outputs.read_bytes(),bundle.read_bytes()),before)
+        self.path.unlink()
+        outputs.unlink()
+        bundle.unlink()
+        script = "import sys,json;sys.path.insert(0,sys.argv[1]);import runner_research_store as s;print(json.dumps(s.inspect_store(sys.argv[2],verify_artifacts=True)))"
+        child = subprocess.run([sys.executable,"-c",script,str(pathlib.Path(store.__file__).parent),str(dest)],
+                               capture_output=True,text=True,timeout=15)
+        self.assertEqual(child.returncode,0,child.stderr)
+        self.assertEqual(json.loads(child.stdout),result)
+        with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ALREADY_EXISTS"):
+            store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
+
+    def test_lab_owned_store_interruption_and_corruption_fail_closed(self):
+        import runner_research_store as store
+        outputs,data = self.output_pair()
+        bundle = self.root / "prepared.ctl-bundle"
+        p.stage_backup_pair(self.path,outputs,bundle,approved=True,approved_artifacts=list(data))
+        dest = self.root / "research_store.sqlite"
+        with patch.object(store,"_readback",side_effect=OSError("artificial interruption")):
+            with self.assertRaisesRegex(p.PreflightBlocked,"STORE_UNAVAILABLE_OR_INCOMPLETE"):
+                store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
+        self.assertTrue(dest.exists())
+        with self.assertRaises(p.PreflightBlocked):
+            store.inspect_store(dest)
+        with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ALREADY_EXISTS"):
+            store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
+        dest.unlink()  # fixture-only cleanup, no product auto-overwrite.
+        store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
+        with contextlib.closing(sqlite3.connect(dest)) as db, db:
+            db.execute("UPDATE artifacts SET raw=zeroblob(size)")
+        with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ARTIFACT_CHANGED"):
+            store.inspect_store(dest,verify_artifacts=True)
+
     def test_local_entry_default_metadata_only_and_explicit_hash(self):
         outputs,data = self.output_pair()
         args = ["--work",str(self.path),"--outputs",str(outputs)]

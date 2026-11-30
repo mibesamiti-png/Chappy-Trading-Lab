@@ -32,12 +32,12 @@ class LayoutTests(unittest.TestCase):
         owner.root=root
         calls=[]
         methods=('configure_folders','run_research_probe','run_ohlcv_probe','configure_parquet',
-                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings','prepare_migration_backup')
+                 'run_market_catalog','open_market_selection','run_synthetic_research','run_footer_probe','toggle_remote_auto','run_batch_adapter_probe','run_control_plane','open_job_manager','run_dual_guard','open_diagnostics','hlt_settings','prepare_migration_backup','manage_research_store')
         for name in methods:
             setattr(owner,name,lambda n=name:calls.append(n))
         scope['install_runner_controls'](owner)
-        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn','migration_btn')
-        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn','migration_btn')
+        names=('folder_btn','probe_btn','ohlcv_btn','parquet_btn','catalog_btn','selection_btn','synthetic_run_btn','footer_probe_btn','auto_remote_btn','batch_adapter_btn','control_plane_btn','job_manager_btn','dual_guard_btn','diag_btn','hlt_btn','migration_btn','research_store_btn')
+        main_names=('folder_btn','catalog_btn','selection_btn','job_manager_btn','control_plane_btn','migration_btn','research_store_btn')
         check_names=('probe_btn','ohlcv_btn','parquet_btn','synthetic_run_btn','footer_probe_btn','batch_adapter_btn','dual_guard_btn','diag_btn')
         common=('auto_remote_btn','hlt_btn','hlt_status_label','research_lock_label')
         self.assertEqual(owner.runner_tabs.select(),str(owner.runner_main_tab))
@@ -284,6 +284,58 @@ finally:
             capture_output=True,text=True,timeout=65)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('MIGRATION_GUI_INERT_PASS',result.stdout)
+
+    def test_packaged_lab_store_direct_import_and_reopen(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,tkinter as tk,time
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+source=Path(sys.argv[1])
+sys.path[:0]=[str(source.parent),str(source.parents[2]/'tests')]
+module=SourceFileLoader("packaged_store_fixture",str(source)).load_module()
+import test_runner_migration_preflight as fixture
+f=fixture.PreflightTests('test_lab_owned_store_import_and_independent_reopen')
+f.setUp()
+try:
+    outputs,data=f.output_pair()
+    before=(f.path.read_bytes(),outputs.read_bytes())
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp).resolve()
+        dest=base/'research_store.sqlite'
+        for restart in (False,True):
+            root=tk.Tk();root.withdraw()
+            try:
+                app=module.DataDesktop(root,base/'existing.sqlite')
+                for callback in root.tk.splitlist(root.tk.call('after','info')):
+                    root.after_cancel(callback)
+                logs=[]
+                with patch.object(app,'log',side_effect=logs.append), \
+                     patch.object(module.filedialog,'askopenfilename',side_effect=[str(f.path),str(outputs)]) as opens, \
+                     patch.object(module.messagebox,'askyesno',return_value=True) as consent:
+                    app.research_store_btn.invoke()
+                    deadline=time.monotonic()+15
+                    while app.busy and time.monotonic()<deadline:
+                        root.update();time.sleep(.01)
+                    assert not app.busy and not app.runner_execution_lock.locked()
+                    assert dest.is_file()
+                    assert opens.call_count==(0 if restart else 2)
+                    assert consent.call_count==(0 if restart else 1)
+                    assert any(('保存済み確認' if restart else '取込完了') in line and '実行権なし' in line for line in logs),logs
+                    assert not list(base.glob('*.ctl-bundle'))
+                    assert app.hlt_modules['runner_research_store'].inspect_store(dest,verify_artifacts=True)['hash_matches']==2
+                    assert 'ロック中' in app.research_lock_label.cget('text')
+            finally:
+                root.destroy()
+        assert (f.path.read_bytes(),outputs.read_bytes())==before
+    print('LAB_STORE_GUI_PASS')
+finally:
+    f.doCleanups()
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=65)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('LAB_STORE_GUI_PASS',result.stdout)
 
 if __name__=='__main__':
     unittest.main()
