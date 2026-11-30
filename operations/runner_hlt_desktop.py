@@ -230,12 +230,14 @@ class DesktopLink:
         if self.attempted or self.blocked or not self.idle():
             return
         self.attempted = True
+        stage='PAIRING'
         try:
             record = pairing.load(self.root, self.vault_factory)
             if record is None:
                 if self.root!=self.base or os.path.lexists(self.root / SETUP):
                     raise ValueError('HLT_SETUP_INCOMPLETE')
                 return
+            stage='AUTH_OR_RECORD'
             session = _read(self.root / cycles.SESSION)
             self.expected_token = o.saved_token
             if not self.live(session):
@@ -245,6 +247,7 @@ class DesktopLink:
                 execution_lock=o.runner_execution_lock, cancel=self.cancel,
                 app_version=self.runtime['VERSION'])
             host, port = restored
+            stage='STORAGE_OR_RECORD'
             marker=self.root/LAB_STORAGE
             if os.path.lexists(marker):
                 record=_read(marker)
@@ -277,11 +280,24 @@ class DesktopLink:
             self.reserved = True
             o.buttons()
             self.lifecycle = lifecycle
+            stage='LISTENER'
             lifecycle.start()
+            stage='RECORD'
             self.status = self.progress_text(host, snapshot)
-        except Exception:
+        except Exception as exc:
+            import errno
             self.blocked = True
-            self.status = '接続設定・認証・保存記録を要確認'
+            if stage=='LISTENER' and isinstance(exc,OSError) and (
+                    exc.errno==errno.EADDRINUSE or getattr(exc,'winerror',None)==10048):
+                self.status='[PORT_BUSY] 接続ポート使用中 / 他の連携を停止して確認 / 自動再作成なし'
+            elif stage=='LISTENER':
+                self.status='[LISTENER] 待受開始失敗 / 接続設定を確認 / 自動再作成なし'
+            elif str(exc)=='HLT_SETUP_INCOMPLETE':
+                self.status='[PARTIAL] 接続設定が不完全 / 記録を確認 / 自動再作成なし'
+            elif str(exc)=='HLT_DESKTOP_AUTHORITY':
+                self.status='[AUTH] 保存済み認証・同意を確認 / 自動再作成なし'
+            else:
+                self.status='[RECORD] 接続設定・認証・保存記録を要確認'
             if self.lifecycle is not None:
                 self.shutdown()
             elif self.reserved:

@@ -186,6 +186,12 @@ class DesktopTests(unittest.TestCase):
         unknown=self.link();unknown.poll()
         self.assertIn('不明',unknown.status)
         side.unlink()
+        terminal_file=self.root/'synthetic_cycle_terminal.local.json'
+        original=terminal_file.read_bytes()
+        terminal_file.write_text(json.dumps(dict(terminal,completed_cycles=1)),encoding='utf-8')
+        mismatch=self.link();mismatch.poll()
+        self.assertIn('不明',mismatch.status)
+        terminal_file.write_bytes(original)
         self.assertEqual(path.read_bytes(),committed)
         self.assertEqual((self.root/journal.NAME).read_bytes(),journal_bytes)
 
@@ -215,6 +221,23 @@ class DesktopTests(unittest.TestCase):
         last=self.link();last.poll()
         self.assertFalse(last.blocks_update())
         self.assertIn('取消',last.status)
+
+    def test_occupied_port_is_reported_without_new_grant_or_retry(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            sock.listen(1)
+            desktop.provision(self.root,self.runtime,self.f.session['queue_record'],
+                self.owner.saved_token,now=100,approved=True,port=sock.getsockname()[1],
+                vault_factory=self.vault)
+            before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+            link=self.link();link.poll()
+            self.assertTrue(link.blocked)
+            self.assertIn('[PORT_BUSY]',link.status)
+            link.poll()
+            self.assertFalse(link.blocks_update())
+            self.assertEqual({p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()},before)
+            self.assertEqual(self.f.computations,0)
 
     def test_changed_auth_or_partial_setup_never_resets(self):
         desktop._once(self.root/desktop.SETUP,{'schema':1,'scope':pairing.SCOPE})
