@@ -3187,6 +3187,50 @@ def ctl001_existing_routes(parent,version):
     return report
 
 
+def lab_execution_readiness(parent, store, dependencies, routes):
+    """Local readiness only; does not authorize, acquire or execute research.
+    Reuse current startup dependency results and existing diagnostics.
+    Never resolve archived Work paths or open market archive contents.
+    """
+    parent=local_folder(str(parent))
+    report={'schema':1,'scope':'LAB_OWNED_READINESS_ONLY','store':'UNVERIFIED',
+            'artifacts':0,'completed_revisions':0,'registered_zips':0,
+            'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',
+            'parquet_route':'UNVERIFIED','pipeline_route':'UNVERIFIED',
+            'legacy_retirement':'UNVERIFIED','authority':'NONE',
+            'execution':'LOCKED','holdout':'LOCKED','market_member_reads':0}
+    try:
+        result=store.inspect_store(parent/'research_store.sqlite')
+        report.update(store='PASS',artifacts=result['artifact_count'],
+                      completed_revisions=result['completion_total'])
+    except Exception:
+        report['store']='FAIL'
+    try:
+        config=read_folders(parent/'research_folders.local.json')
+        paths=zip_paths(config.get('market_zips',[]))
+        report['registered_zips']=len(paths)
+        report['input_metadata']='PRESENT' if paths else 'NOT_CONFIGURED'
+    except Exception:
+        report['input_metadata']='FAIL'
+    checks=dependencies.get('checks',{})
+    if set(checks)==set(CTL001_DEP_KEYS) and all(v in CTL001_DEP_CODES for v in checks.values()):
+        report['base_dependencies']='PASS' if all(v=='PASS' for v in checks.values()) else 'INCOMPLETE'
+    for source,target in (('parquet_route','parquet_route'),('scientific_pipeline_route','pipeline_route')):
+        value=routes.get(source)
+        if value in ('RECORDED_PASS','RECORDED_FAILURE','UNVERIFIED'):
+            report[target]=value
+    return report
+
+
+def lab_readiness_text(report):
+    return ('Lab研究実行準備：専用DB '+report['store']+
+            ' / 成果 '+str(report['artifacts'])+'件 / 完了履歴 '+str(report['completed_revisions'])+
+            '件 / 登録ZIP '+str(report['registered_zips'])+'件（属性のみ） '+report['input_metadata']+
+            ' / 基本依存 '+report['base_dependencies']+' / Parquet '+report['parquet_route']+
+            ' / 既存処理 '+report['pipeline_route']+
+            ' / 旧実行停止未確認・実行権なし・研究2026ロック中')
+
+
 def ctl001_route_text(report):
     return ('CTL-001 既存環境の検査証拠（再計算なし）：専用PyArrow '+report['parquet_route']+
             ' / 保存済みカレンダー索引 '+report['calendar_index_route']+
@@ -6952,7 +6996,8 @@ class DataDesktop(UpdateDesktop):
             self.log('常駐または既存ジョブを停止してから研究実行管理を確認してください。')
             return
         parent=Path(self.path).parent
-        handoff=(parent/DUAL_JOURNAL).exists()
+        lab_owned=os.path.lexists(parent/'research_store.sqlite')
+        handoff=not lab_owned and (parent/DUAL_JOURNAL).exists()
         token=self.get_token() if handoff else None
         if handoff and not token:
             return
@@ -6963,7 +7008,12 @@ class DataDesktop(UpdateDesktop):
         results=queue.Queue()
         def run():
             try:
-                if handoff:
+                if lab_owned:
+                    deps=ctl001_dependency_snapshot(parent)
+                    routes=ctl001_existing_routes(parent,VERSION)
+                    report=lab_execution_readiness(parent,self.hlt_modules['runner_research_store'],deps,routes)
+                    results.put(lab_readiness_text(report))
+                elif handoff:
                     results.put(handoff_text(handoff_summary(parent,lambda endpoint:dual_api(endpoint,token=token))))
                 else:
                     results.put(control_plane_text(control_plane_run(parent)))
@@ -7209,10 +7259,18 @@ class DataDesktop(UpdateDesktop):
         results=queue.Queue()
         def run():
             try:
-                local=ctl001_startup_text(ctl001_startup_save(parent))
-                deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
-                routes=ctl001_route_text(ctl001_existing_routes(parent,VERSION))
-                results.put((True,local+'\n'+deps+'\n'+routes))
+                if os.path.lexists(parent/'research_store.sqlite'):
+                    dependencies=ctl001_dependency_snapshot(parent)
+                    routes=ctl001_existing_routes(parent,VERSION)
+                    report=lab_execution_readiness(parent,self.hlt_modules['runner_research_store'],dependencies,routes)
+                    # Do not mark the legacy CTL001 publisher ready using a
+                    # new Lab-owned store; no original identity claim.
+                    results.put((False,lab_readiness_text(report)))
+                else:
+                    local=ctl001_startup_text(ctl001_startup_save(parent))
+                    deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
+                    routes=ctl001_route_text(ctl001_existing_routes(parent,VERSION))
+                    results.put((True,local+'\n'+deps+'\n'+routes))
             except Exception:
                 results.put((False,'CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中'))
         def poll():
