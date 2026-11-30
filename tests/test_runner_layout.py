@@ -337,5 +337,86 @@ finally:
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('LAB_STORE_GUI_PASS',result.stdout)
 
+    def test_packaged_lab_readiness_uses_owned_store_not_legacy_route(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,tkinter as tk,time,json
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+source=Path(sys.argv[1])
+sys.path[:0]=[str(source.parent),str(source.parents[2]/'tests')]
+module=SourceFileLoader("packaged_readiness_fixture",str(source)).load_module()
+import test_runner_migration_preflight as fixture
+f=fixture.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+f.setUp()
+try:
+    outputs,data=f.output_pair()
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp).resolve()
+        root=tk.Tk();root.withdraw()
+        try:
+            app=module.DataDesktop(root,base/'existing.sqlite')
+            for callback in root.tk.splitlist(root.tk.call('after','info')):
+                root.after_cancel(callback)
+            dest=base/'research_store.sqlite'
+            store=app.hlt_modules['runner_research_store']
+            store.import_pair(f.path,outputs,dest,approved=True,approved_artifacts=list(data))
+            before=dest.read_bytes()
+            fakezip=base/'clean_A.zip';fakezip.write_bytes(b'not an archive')
+            (base/'research_folders.local.json').write_text(json.dumps({'market_zips':[str(fakezip)]}),encoding='utf-8')
+            deps={'checks':dict.fromkeys(module.CTL001_DEP_KEYS,'PASS')}
+            routes={'parquet_route':'RECORDED_PASS','scientific_pipeline_route':'RECORDED_PASS'}
+            logs=[]
+            with patch.object(module,'ctl001_dependency_snapshot',return_value=deps), \
+                 patch.object(module,'ctl001_existing_routes',return_value=routes), \
+                 patch.object(module,'ctl001_startup_save',side_effect=AssertionError('legacy probe')) as legacy, \
+                 patch.object(module,'control_plane_run',side_effect=AssertionError('remote probe')) as remote, \
+                 patch.object(app,'get_token',side_effect=AssertionError('token prompt')) as token, \
+                 patch.object(app,'log',side_effect=logs.append):
+                app.start_ctl001_snapshot()
+                deadline=time.monotonic()+15
+                while app.busy and time.monotonic()<deadline:
+                    root.update();time.sleep(.01)
+                assert not app.busy and not app.ctl001_status_ready
+                app.control_plane_btn.invoke()
+                deadline=time.monotonic()+15
+                while app.busy and time.monotonic()<deadline:
+                    root.update();time.sleep(.01)
+                assert not app.busy
+                # No legacy remote polling, prompts or original DB access even
+                # when an old history exists. The HLT path remains independent.
+                with patch.object(module,'continuation_read',side_effect=AssertionError('old poll')) as old_poll:
+                    app.auto_remote_poll()
+                    app.run_dual_guard()
+                    app.open_job_manager()
+                    old_poll.assert_not_called()
+                assert app.remote_auto_blocked
+                assert '停止' in app.auto_remote_btn.cget('text')
+                legacy.assert_not_called();remote.assert_not_called();token.assert_not_called()
+                assert sum('専用DB PASS' in line and '登録ZIP 1件' in line and '実行権なし' in line for line in logs)==2,logs
+            assert dest.read_bytes()==before
+            assert fakezip.read_bytes()==b'not an archive'
+            report=module.lab_execution_readiness(base,store,deps,routes)
+            assert report['market_member_reads']==0 and report['authority']=='NONE'
+            assert report['legacy_local_routes']=='PAUSED' and report['legacy_retirement']=='UNVERIFIED'
+            # A damaged store also must not fall back to old writers.
+            dest.write_bytes(b'incomplete fixture')
+            report=module.lab_execution_readiness(base,store,deps,routes)
+            assert report['store']=='FAIL' and report['legacy_local_routes']=='PAUSED'
+            assert report['authority']=='NONE'
+            assert report['execution']==report['holdout']=='LOCKED'
+            fakezip.unlink()
+            assert module.lab_execution_readiness(base,store,deps,routes)['input_metadata']=='FAIL'
+        finally:
+            root.destroy()
+    print('LAB_READINESS_PASS')
+finally:
+    f.doCleanups()
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=65)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('LAB_READINESS_PASS',result.stdout)
+
 if __name__=='__main__':
     unittest.main()

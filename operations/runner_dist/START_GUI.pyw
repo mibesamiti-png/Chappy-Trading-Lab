@@ -3187,6 +3187,50 @@ def ctl001_existing_routes(parent,version):
     return report
 
 
+def lab_execution_readiness(parent, store, dependencies, routes):
+    """Local readiness only; does not authorize, acquire or execute research.
+    Reuse current startup dependency results and existing diagnostics.
+    Never resolve archived Work paths or open market archive contents.
+    """
+    parent=local_folder(str(parent))
+    report={'schema':1,'scope':'LAB_OWNED_READINESS_ONLY','store':'UNVERIFIED',
+            'artifacts':0,'completed_revisions':0,'registered_zips':0,
+            'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',
+            'parquet_route':'UNVERIFIED','pipeline_route':'UNVERIFIED',
+            'legacy_local_routes':'PAUSED','legacy_retirement':'UNVERIFIED','authority':'NONE',
+            'execution':'LOCKED','holdout':'LOCKED','market_member_reads':0}
+    try:
+        result=store.inspect_store(parent/'research_store.sqlite')
+        report.update(store='PASS',artifacts=result['artifact_count'],
+                      completed_revisions=result['completion_total'])
+    except Exception:
+        report['store']='FAIL'
+    try:
+        config=read_folders(parent/'research_folders.local.json')
+        paths=zip_paths(config.get('market_zips',[]))
+        report['registered_zips']=len(paths)
+        report['input_metadata']='PRESENT' if paths else 'NOT_CONFIGURED'
+    except Exception:
+        report['input_metadata']='FAIL'
+    checks=dependencies.get('checks',{})
+    if set(checks)==set(CTL001_DEP_KEYS) and all(v in CTL001_DEP_CODES for v in checks.values()):
+        report['base_dependencies']='PASS' if all(v=='PASS' for v in checks.values()) else 'INCOMPLETE'
+    for source,target in (('parquet_route','parquet_route'),('scientific_pipeline_route','pipeline_route')):
+        value=routes.get(source)
+        if value in ('RECORDED_PASS','RECORDED_FAILURE','UNVERIFIED'):
+            report[target]=value
+    return report
+
+
+def lab_readiness_text(report):
+    return ('Lab研究実行準備：専用DB '+report['store']+
+            ' / 成果 '+str(report['artifacts'])+'件 / 完了履歴 '+str(report['completed_revisions'])+
+            '件 / 登録ZIP '+str(report['registered_zips'])+'件（属性のみ） '+report['input_metadata']+
+            ' / 基本依存 '+report['base_dependencies']+' / Parquet '+report['parquet_route']+
+            ' / 既存処理 '+report['pipeline_route']+
+            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')
+
+
 def ctl001_route_text(report):
     return ('CTL-001 既存環境の検査証拠（再計算なし）：専用PyArrow '+report['parquet_route']+
             ' / 保存済みカレンダー索引 '+report['calendar_index_route']+
@@ -3283,6 +3327,8 @@ def resume_do_stage(parent,db_path,stage,live):
 
 def dual_run(parent,db_path,api,notify=lambda *_:None,*,resume_stage=None):
     parent=local_folder(str(parent))
+    if os.path.lexists(parent/'research_store.sqlite'):
+        raise ValueError('LAB_OWNED_LEGACY_ROUTE_PAUSED')
     if resume_stage is not None:
         if resume_next(parent)!=resume_stage:
             raise ValueError('RESUME_ORDER')
@@ -5745,6 +5791,8 @@ def ctl001_status_body(local,deps,grant,version):
 
 def ctl001_status_publish(parent,api,cancel,grant,version,now=lambda:int(time.time())):
     parent=local_folder(str(parent))
+    if os.path.lexists(parent/'research_store.sqlite'):
+        return 'NOT_AUTHORIZED'
     def valid():
         if cancel.is_set() or auto_remote_read(parent,now())!=grant:
             return False
@@ -5810,7 +5858,8 @@ def auto_remote_tick(parent,api,cancel,grant,now=lambda:int(time.time())):
     parent=local_folder(str(parent))
     class Gate:
         def is_set(self):
-            return cancel.is_set() or auto_remote_read(parent,now())!=grant
+            return (cancel.is_set() or os.path.lexists(parent/'research_store.sqlite')
+                    or auto_remote_read(parent,now())!=grant)
     gate=Gate()
     if grant is None or gate.is_set():
         return ('STOPPED',0,'自動待受：許可なし・期限切れ・停止')
@@ -5870,6 +5919,8 @@ def continuation_stop(parent):
 
 def continuation_enable(parent,api,now,approved=False):
     # A single explicit new-scope consent, never an implicit legacy reset.
+    if os.path.lexists(Path(parent)/'research_store.sqlite'):
+        raise ValueError('LAB_OWNED_LEGACY_ROUTE_PAUSED')
     if approved is not True:
         raise ValueError('CONTINUATION_APPROVAL')
     modules=continuation_modules()
@@ -5881,9 +5932,12 @@ def continuation_enable(parent,api,now,approved=False):
 
 
 def continuation_host_tick(parent,api,cancel,lock,authorized,now=lambda:int(time.time())):
+    if os.path.lexists(Path(parent)/'research_store.sqlite'):
+        return 'STOPPED',0,'旧自動待受：Lab専用DB優先・停止'
     modules=continuation_modules()
     state,count=modules['runner_continuation_runtime'].runner_tick(parent,globals(),
-        api=api,cancel=cancel,now=now,authorized=authorized,execution_lock=lock)
+        api=api,cancel=cancel,now=now,
+        authorized=lambda grant:not os.path.lexists(Path(parent)/'research_store.sqlite') and authorized(grant),execution_lock=lock)
     return state,count,'追加人工許可枠：'+state+' / 完了 '+str(count if count is not None else 0)+' / 研究ロック中'
 
 
@@ -6135,6 +6189,9 @@ class DataDesktop(UpdateDesktop):
         if not self.saved_token or self.token.get().strip()!=self.saved_token:
             self.log('自動待受：既存の暗号化トークン保存を先に有効にしてください。')
             return
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.log('旧自動待受：Lab専用DB優先のため新規許可を作成しません。保存済み履歴は保持。')
+            return
         if any((parent/name).exists() for name in ('continuation_grant.json','continuation_revoked.json')):
             self.log('追加許可枠は設定済み・終了・失効・取消のいずれかです。枠の再作成は行いません。')
             return
@@ -6203,6 +6260,10 @@ class DataDesktop(UpdateDesktop):
             if not self.closing:
                 self.root.after(10000,self.auto_remote_poll)
         parent=Path(self.path).parent
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.remote_auto_blocked=True
+            self.auto_remote_btn.configure(text='旧自動待受 停止 / Lab専用DB')
+            return
         try:
             extra=continuation_read(parent,int(time.time()))
             grant=extra if extra is not None else auto_remote_read(parent,int(time.time()))
@@ -6364,6 +6425,9 @@ class DataDesktop(UpdateDesktop):
 
     def open_job_manager(self):
         if self.closing or self.busy or self.resident or self.parquet_busy or self.catalog_busy or self.folder_dialog is not None:
+            return
+        if os.path.lexists(Path(self.path).parent/'research_store.sqlite'):
+            self.log('旧GitHubジョブ管理：Lab専用DB優先のため停止。既存履歴は保持。')
             return
         token=self.get_token()
         if not token:
@@ -6952,7 +7016,8 @@ class DataDesktop(UpdateDesktop):
             self.log('常駐または既存ジョブを停止してから研究実行管理を確認してください。')
             return
         parent=Path(self.path).parent
-        handoff=(parent/DUAL_JOURNAL).exists()
+        lab_owned=os.path.lexists(parent/'research_store.sqlite')
+        handoff=not lab_owned and (parent/DUAL_JOURNAL).exists()
         token=self.get_token() if handoff else None
         if handoff and not token:
             return
@@ -6963,7 +7028,12 @@ class DataDesktop(UpdateDesktop):
         results=queue.Queue()
         def run():
             try:
-                if handoff:
+                if lab_owned:
+                    deps=ctl001_dependency_snapshot(parent)
+                    routes=ctl001_existing_routes(parent,VERSION)
+                    report=lab_execution_readiness(parent,self.hlt_modules['runner_research_store'],deps,routes)
+                    results.put(lab_readiness_text(report))
+                elif handoff:
                     results.put(handoff_text(handoff_summary(parent,lambda endpoint:dual_api(endpoint,token=token))))
                 else:
                     results.put(control_plane_text(control_plane_run(parent)))
@@ -7118,6 +7188,9 @@ class DataDesktop(UpdateDesktop):
             self.log('常駐または既存ジョブを停止してから排他・再開テストを実行してください。')
             return
         parent=Path(self.path).parent
+        if os.path.lexists(parent/'research_store.sqlite'):
+            self.log('旧排他試験：Lab専用DB優先のため停止。旧DBを変更しません。')
+            return
         stage=None
         selected=None
         if (parent/DUAL_JOURNAL).exists():
@@ -7209,10 +7282,18 @@ class DataDesktop(UpdateDesktop):
         results=queue.Queue()
         def run():
             try:
-                local=ctl001_startup_text(ctl001_startup_save(parent))
-                deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
-                routes=ctl001_route_text(ctl001_existing_routes(parent,VERSION))
-                results.put((True,local+'\n'+deps+'\n'+routes))
+                if os.path.lexists(parent/'research_store.sqlite'):
+                    dependencies=ctl001_dependency_snapshot(parent)
+                    routes=ctl001_existing_routes(parent,VERSION)
+                    report=lab_execution_readiness(parent,self.hlt_modules['runner_research_store'],dependencies,routes)
+                    # Do not mark the legacy CTL001 publisher ready using a
+                    # new Lab-owned store; no original identity claim.
+                    results.put((False,lab_readiness_text(report)))
+                else:
+                    local=ctl001_startup_text(ctl001_startup_save(parent))
+                    deps=ctl001_dependency_text(ctl001_dependency_snapshot(parent))
+                    routes=ctl001_route_text(ctl001_existing_routes(parent,VERSION))
+                    results.put((True,local+'\n'+deps+'\n'+routes))
             except Exception:
                 results.put((False,'CTL-001 起動時読取検査：保存または読取失敗 / 研究ロック中'))
         def poll():
