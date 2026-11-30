@@ -389,8 +389,59 @@ class Utf8StagePropagation(unittest.TestCase):
                             next_state=nxt['state'])
                         row['fits'] = max(row[k] for k in ('incoming_bytes','saved_bytes',
                             'next_signed_bytes','next_receipt_bytes')) <= wire.LIMIT
+                        # Continue from the measured next output, rather than
+                        # restarting or losing an outstanding decision.
+                        self.assertTrue(row['fits'], row)
+                        largest = max(row[k] for k in ('incoming_bytes','saved_bytes',
+                            'next_signed_bytes','next_receipt_bytes'))
+                        current = nxt
+                        stages = []
+                        for step in range(30):
+                            probe = dict(request(10+step, None), v=2)
+                            raw = response(probe, current)
+                            receipt = response(dict(probe, op='receipt', seq=None),
+                                dict(state='FOUND', seq=10+step, request_sha256='c'*64,
+                                     result=current))
+                            largest = max(largest,len(raw),len(receipt))
+                            self.assertLessEqual(largest,wire.LIMIT)
+                            if current['state'] in ('COMPLETE','STOPPED'):
+                                break
+                            if current['state']=='NEED_DECISION':
+                                pending = current['request']
+                                answer = f.answer(current)
+                                stages.append((pending['cycle'],pending['stage']))
+                                if pending['cycle']==2 and pending['stage']=='PLAN':
+                                    prior = pending['context']['previous']['response']
+                                    for dest,source in (('question','next_question'),
+                                        ('method','next_method'),
+                                        ('expected_evidence','next_expected_evidence'),
+                                        ('stop_condition','next_stop_condition')):
+                                        answer['payload'][dest]=prior[source]
+                                raw = signed(dict(request(10+step,answer),v=2))
+                                largest=max(largest,len(raw))
+                                self.assertLessEqual(largest,wire.LIMIT)
+                                self.assertEqual(run(answer)['state'],'SAVED')
+                            current=run()
+                        else:
+                            self.fail('finite continuation did not terminate')
+                        self.assertEqual(current['completed_cycles'],2,current)
+                        self.assertEqual(current['reason'],'EVALUATOR_STOP')
+                        self.assertEqual(current['research_access'],'LOCKED')
+                        self.assertEqual(current['holdout'],'LOCKED')
+                        self.assertEqual(f.computations,1)
+                        self.assertIn((2,'ANALYSIS'),stages)
+                        before={p:p.read_bytes() for p in f.root.rglob('*.json')}
+                        f.s['pilot_compare']=lambda:(_ for _ in ()).throw(
+                            AssertionError('no repeated calculation'))
+                        self.assertEqual(run(),current)
+                        self.assertEqual(before,{p:p.read_bytes() for p in f.root.rglob('*.json')})
+                        row.update(full_cycles=current['completed_cycles'],
+                            computations=f.computations,max_full_envelope=largest)
                         rows.append(row)
                         print('CQ01_UTF8_PROPAGATION '+json.dumps(row,sort_keys=True),flush=True)
+                        print('CQ01_UTF8_FULL_CYCLE '+json.dumps(dict(stage=stage,
+                            alphabet=alphabet,cycles=2,computations=1,max_bytes=largest),
+                            sort_keys=True),flush=True)
                         break
                     else:
                         self.fail('stage not reached')
@@ -401,4 +452,5 @@ class Utf8StagePropagation(unittest.TestCase):
         self.assertIs(wire.canonical, original_canonical)
         print('CQ01_UTF8_PROPAGATION_SUMMARY '+json.dumps(dict(cases=len(rows),
             fits=sum(r['fits'] for r in rows), max_receipt=max(r['next_receipt_bytes'] for r in rows),
-            fixture_only=True, next_stage_only=True, real_ai=0, market=0),sort_keys=True),flush=True)
+            fixture_only=True, full_cycle_cases=sum(r['full_cycles']==2 for r in rows),
+            max_full_envelope=max(r['max_full_envelope'] for r in rows), real_ai=0, market=0),sort_keys=True),flush=True)
