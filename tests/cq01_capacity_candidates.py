@@ -496,11 +496,11 @@ class Utf8JournalChain(unittest.TestCase):
                 session_id=req['session_id'],request_id=req['request_id'],
                 request_sha256=digest(req),op=req['op'],seq=req['seq'],body=body))
 
-        def check_capacity(req, result):
+        def check_capacity(req, result, ceiling=wire.LIMIT):
             receipt=dict(state='FOUND',seq=req['seq'],request_sha256=digest(req),result=result)
             sizes=(len(signed(req)),len(canonical(result)),len(envelope(req,result)),
                    len(envelope(dict(req,op='receipt',seq=None),receipt)))
-            if max(sizes)>wire.LIMIT:
+            if max(sizes)>ceiling:
                 raise ValueError('CQ_ENVELOPE_CAPACITY')
             return max(sizes)
 
@@ -534,7 +534,8 @@ class Utf8JournalChain(unittest.TestCase):
         tick=clone(cycles.tick,dict(vars(cycles),json=Utf8Json(),_read=read,_once=once))
         pair='a'*32; sid='e'*32
         rows=[]
-        for alphabet,length in (('jp',600),('supplementary',1000)):
+        for alphabet,length,ceiling,forced_boundary in (('jp',600,wire.LIMIT,False),
+                ('supplementary',1000,wire.LIMIT,False),('jp',600,8192,True)):
             f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
             f.setUp()
             try:
@@ -576,7 +577,7 @@ class Utf8JournalChain(unittest.TestCase):
                     # Isolated dry-run of the exact artificial transition
                     # followed by its next exposed context, BEFORE SQLite claim.
                     try:
-                        if len(signed(req))>wire.LIMIT:raise ValueError('CQ_ENVELOPE_CAPACITY')
+                        if len(signed(req))>ceiling:raise ValueError('CQ_ENVELOPE_CAPACITY')
                         with tempfile.TemporaryDirectory() as td:
                             shadow=Path(td)/'shadow'
                             shutil.copytree(f.root,shadow)
@@ -586,12 +587,12 @@ class Utf8JournalChain(unittest.TestCase):
                                 return original_compute()
                             rt=dict(f.s,pilot_compare=preview_compute)
                             predicted=run(shadow,rt,answer)
-                            cap=check_capacity(req,predicted)
+                            cap=check_capacity(req,predicted,ceiling)
                             follow=predicted
                             for lookahead in range(3):
                                 if follow['state']!='SAVED':break
                                 follow=run(shadow,rt,None)
-                                cap=max(cap,check_capacity(req,follow))
+                                cap=max(cap,check_capacity(req,follow,ceiling))
                             largest=max(largest,cap)
                     except ValueError as exc:
                         if str(exc) not in ('CQ_ENVELOPE_CAPACITY','CQ_STAGE_BYTES','CQ_RECORD_CAPACITY'):
@@ -625,14 +626,47 @@ class Utf8JournalChain(unittest.TestCase):
                     self.assertEqual(jscope['receipt'](f.root,pair,sid,last['seq'],
                         last['request_sha256'],can_read=lambda:False)['state'],'METADATA_ONLY')
                 self.assertFalse(stat['pending_claim'])
-                row=dict(alphabet=alphabet,length=length,status=status,reason=rejected,
+                if forced_boundary:
+                    self.assertEqual(status,'PREFLIGHT_REJECTED')
+                    self.assertEqual(rejected,'CQ_ENVELOPE_CAPACITY')
+                    self.assertGreater(stat['next_seq'],1)
+                    self.assertEqual(f.computations,0)
+                row=dict(alphabet=alphabet,length=length,ceiling=ceiling,
+                    forced_boundary=forced_boundary,status=status,reason=rejected,
                     max_accepted_envelope=largest,committed=stat['next_seq']-1,
                     computations=f.computations,preview_computations=preview_computations)
                 rows.append(row)
                 print('CQ01_UTF8_JOURNAL_CHAIN '+json.dumps(row,sort_keys=True),flush=True)
             finally:
                 f.doCleanups()
-        self.assertEqual(rows[0]['status'],'COMPLETE',rows)
+        self.assertEqual([r['status'] for r in rows],
+            ['COMPLETE','COMPLETE','PREFLIGHT_REJECTED'],rows)
         self.assertIs(journal.canonical,wire.canonical)
         print('CQ01_UTF8_JOURNAL_SUMMARY '+json.dumps(dict(cases=rows,fixture_only=True,
             actual_sqlite=True,production_rpc=False,real_ai=0,market=0),sort_keys=True),flush=True)
+
+
+    def test_committed_claim_without_receipt_blocks_replay(self):
+        import runner_hlt_journal as journal
+        f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+        f.setUp()
+        try:
+            pair='a'*32;sid='e'*32
+            journal.provision(f.root,pair,sid,40)
+            req=request(1,None)
+            self.assertTrue(journal.accept_fresh(f.root,req,now=101))
+            sha=journal.claim(f.root,req,now=101,authorized=lambda:True)
+            # Simulated process loss between durable claim and receipt. Never
+            # invoke kernel or auto-repair the unknown outcome.
+            before={p:p.read_bytes() for p in f.root.rglob('*') if p.is_file()}
+            self.assertTrue(journal.status(f.root,pair,sid)['pending_claim'])
+            self.assertEqual(journal.receipt(f.root,pair,sid,1,sha,
+                can_read=lambda:True)['state'],'NEEDS_REVIEW')
+            self.assertFalse(journal.accept_fresh(f.root,req,now=101))
+            with self.assertRaisesRegex(ValueError,'HLT_NEEDS_REVIEW'):
+                journal.claim(f.root,request(2,None),now=101,authorized=lambda:True)
+            self.assertEqual(before,{p:p.read_bytes() for p in f.root.rglob('*') if p.is_file()})
+            self.assertEqual(f.computations,0)
+            print('CQ01_PENDING_CLAIM_REPLAY_BLOCKED fixture_only legacy_journal',flush=True)
+        finally:
+            f.doCleanups()
