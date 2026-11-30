@@ -28,8 +28,9 @@ def fields(p,stage):
     return [(p,k) for k in ('interpretation','limitations','next_question','next_method','next_expected_evidence','next_stop_condition') if p[k]]
 
 def experiment_scope(limit,byte_limit):
-    # Clone only the existing validator functions into an isolated namespace.
-    # Original source and runtime globals remain unchanged.
+    # Clone the complete existing extracted fixture dependency graph so all
+    # downstream record builders and replay validators use the same namespace.
+    # Change limits in only the six named validators, never product source.
     scope=dict(existing.scope)
     names={'plan_validate','plan_review','critique_evaluate','revision_evaluate','reassess_evaluate','pilot_analysis_evaluate'}
     class Limits(ast.NodeTransformer):
@@ -38,9 +39,21 @@ def experiment_scope(limit,byte_limit):
                 return ast.copy_location(ast.Constant(limit if node.value==300 else 65536),node)
             return node
     tree=ast.parse(existing.SOURCE.read_text(encoding='utf-8'))
-    nodes=[Limits().visit(n) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
-    assert len(nodes)==6
+    nodes=[]
+    changed=set()
+    for node in tree.body:
+        if isinstance(node,ast.FunctionDef) and node.name in existing.names:
+            if node.name in names:
+                changed.add(node.name)
+                node=Limits().visit(node)
+            nodes.append(node)
+        elif isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id in existing.constants for t in node.targets):
+            nodes.append(node)
+    assert changed==names
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),str(existing.SOURCE),'exec'),scope)
+    assert scope['critique_record'].__globals__ is scope
+    assert scope['revision_record'].__globals__ is scope
+    assert scope['reassess_record'].__globals__ is scope
     for name in names-{'plan_review'}:
         original=scope[name]
         def bounded(raw,*a,_fn=original,**kw):
@@ -102,6 +115,7 @@ class CapacityCandidates(unittest.TestCase):
                                     req=request(1,answer)
                                     row['signed_tick_bytes']=len(wire.canonical(dict(req,mac='c'*64)))
                                     before={x:x.read_bytes() for x in f.root.rglob('*.json')}
+                                    row['phase']='BEFORE_SAVE'
                                     try:
                                         if row['signed_tick_bytes']>wire.LIMIT:raise ValueError('CQ_WIRE_BYTES')
                                         result=f.run_tick(answer)
@@ -114,7 +128,9 @@ class CapacityCandidates(unittest.TestCase):
                                                 self.assertTrue(obj[k].startswith('ROOT_CAUSE'))
                                                 self.assertTrue(obj[k].endswith('UNCERTAINTY'))
                                         row['saved_bytes']=path.stat().st_size
+                                        row['phase']='AFTER_SAVE'
                                         nxt=f.run_tick()
+                                        row['phase']='AFTER_RELOAD'
                                         row['next_state']=nxt['state']
                                         response=wire.sign_response(request(2,None),nxt,key=KEY)
                                         receipt_req=dict(request(3,None),op='receipt',seq=None)
@@ -132,4 +148,11 @@ class CapacityCandidates(unittest.TestCase):
         self.assertEqual(len(rows),200)
         self.assertTrue(any(x['result']=='SAVED_AND_PROPAGATED' for x in rows))
         self.assertTrue(any(x['result']!='SAVED_AND_PROPAGATED' for x in rows))
+        # Positive controls prevent a stale validator from masquerading as
+        # a candidate capacity restriction.
+        for p,n in (('B600',600),('B1000',1000),('C16K',1000),('C32K',1000)):
+            controls=[x for x in rows if x['profile']==p and x['length']==n and x['alphabet']=='ascii']
+            self.assertEqual(len(controls),5)
+            self.assertTrue(all(x['result']=='SAVED_AND_PROPAGATED' for x in controls),controls)
+        self.assertTrue(all(x['result']!='SAVED_AND_PROPAGATED' for x in rows if x['profile']=='B600' and x['length']==1000))
         print('CQ01_LAB_SUMMARY '+json.dumps({'cases':len(rows),'profiles':{p:dict(Counter(x['result'] for x in rows if x['profile']==p)) for p in PROFILES},'real_ai':0,'market':0},sort_keys=True),flush=True)
