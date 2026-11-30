@@ -98,6 +98,8 @@ with tempfile.TemporaryDirectory() as tmp:
         logs=[]
         with patch.object(app,'log',side_effect=logs.append):
             app.busy=True
+            app.hlt_ready_btn.invoke()
+            assert '[BUSY]' in logs[-1],logs
             app.hlt_settings()
             assert '[BUSY]' in logs[-1],logs
             app.busy=False
@@ -106,6 +108,21 @@ with tempfile.TemporaryDirectory() as tmp:
             assert '[AUTH]' in logs[-1],logs
             app.hlt_copy_pairing_path()
             assert '[PATH]' in logs[-1],logs
+            app.saved_token='artificial-saved-auth'
+            app.token.set(app.saved_token)
+            with patch.object(module,'job_fetch',side_effect=AssertionError('unexpected fetch')) as fetch:
+                app.hlt_ready_btn.invoke()
+                assert '[LOCAL_READY]' in logs[-1],logs
+                def changed(*a,**k):
+                    app.busy=True
+                    return True
+                with patch.object(module.messagebox,'askyesno',side_effect=changed):
+                    app.hlt_settings()
+                assert '[CHANGED]' in logs[-1],logs
+                assert not app.hlt_setup_prompt
+                app.busy=False
+                fetch.assert_not_called()
+            assert not (base/'hlt_setup_claim.local.json').exists()
             app.hlt_diagnostic('secret-canary-raw-error')
             assert '[UNKNOWN]' in logs[-1] and 'secret-canary' not in logs[-1]
         assert not (base/'hlt_setup_claim.local.json').exists()
@@ -115,7 +132,7 @@ with tempfile.TemporaryDirectory() as tmp:
             root.update()
             for tab in (app.runner_main_tab,app.runner_check_tab):
                 app.runner_tabs.select(tab);root.update_idletasks()
-                for widget in (app.hlt_btn,app.hlt_path_btn,app.auto_remote_btn,app.research_lock_label,app.hlt_status_label,app.runner_tabs):
+                for widget in (app.hlt_btn,app.hlt_path_btn,app.hlt_ready_btn,app.auto_remote_btn,app.research_lock_label,app.hlt_status_label,app.runner_tabs):
                     assert widget.winfo_ismapped(),str(widget)
                     assert widget.winfo_rootx()+widget.winfo_width()<=root.winfo_rootx()+root.winfo_width(),str(widget)
                     assert widget.winfo_rooty()+widget.winfo_height()<=root.winfo_rooty()+root.winfo_height(),str(widget)

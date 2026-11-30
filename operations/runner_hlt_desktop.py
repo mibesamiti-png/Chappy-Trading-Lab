@@ -181,6 +181,8 @@ class DesktopLink:
                 state += ' / 権限終了'
         elif snapshot['state'] in ('COMPLETE', 'STOPPED'):
             state = '終了済み / 保存済み結果保持'
+            if inactive:
+                state += ' / 権限終了'
         elif inactive:
             state = '取消・期限外 / 結果と上限保持'
         else:
