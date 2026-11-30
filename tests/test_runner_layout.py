@@ -126,13 +126,23 @@ with tempfile.TemporaryDirectory() as tmp:
             app.hlt_diagnostic('secret-canary-raw-error')
             assert '[UNKNOWN]' in logs[-1] and 'secret-canary' not in logs[-1]
         assert not (base/'hlt_setup_claim.local.json').exists()
+        # Fixed artificial selection without new consent, network or writes.
+        hlt=app.hlt_modules['runner_hlt_desktop']
+        with patch.object(hlt,'evidence_roots',return_value=[base]), \
+             patch.object(hlt,'capture_final_evidence',return_value=('MISSING',None)) as capture:
+            dialog=app.hlt_evidence_window()
+            assert dialog is not None
+            dialog.update_idletasks()
+            assert capture.call_args.kwargs['read_only'] is True
+            assert capture.call_count==1
+            dialog.destroy()
         app.hlt_status_label.configure(text='Hub連携: '+('研究DB保存要確認 / 権限終了 / 状態変更枠 40/40 / '*3))
         for size in ('850x650','1000x700'):
             root.geometry(size)
             root.update()
             for tab in (app.runner_main_tab,app.runner_check_tab):
                 app.runner_tabs.select(tab);root.update_idletasks()
-                for widget in (app.hlt_btn,app.hlt_path_btn,app.hlt_ready_btn,app.auto_remote_btn,app.research_lock_label,app.hlt_status_label,app.runner_tabs):
+                for widget in (app.hlt_btn,app.hlt_path_btn,app.hlt_ready_btn,app.hlt_evidence_btn,app.auto_remote_btn,app.research_lock_label,app.hlt_status_label,app.runner_tabs):
                     assert widget.winfo_ismapped(),str(widget)
                     assert widget.winfo_rootx()+widget.winfo_width()<=root.winfo_rootx()+root.winfo_width(),str(widget)
                     assert widget.winfo_rooty()+widget.winfo_height()<=root.winfo_rooty()+root.winfo_height(),str(widget)

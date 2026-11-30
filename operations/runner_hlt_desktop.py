@@ -180,7 +180,7 @@ def evidence_summary(report):
         raise ValueError('HLT_EVIDENCE_SCHEMA')
     return {key:report[key] for key in sorted(report)}
 
-def capture_final_evidence(base,root,vault_factory,*,version,now):
+def capture_final_evidence(base,root,vault_factory,*,version,now,read_only=False):
     """Immutable local point-in-time report; source journal/DB stay read-only.
     The caller must have drained the listener and hold the desktop execution lock.
     No new execution authority and no cross-store atomic snapshot claim.
@@ -212,6 +212,8 @@ def capture_final_evidence(base,root,vault_factory,*,version,now):
         return evidence_summary(saved['report'])
     if os.path.lexists(path):
         return 'REPLAY',readback()
+    if read_only:
+        return 'MISSING',None
     def observe():
         revoked=root/cycles.REVOKED
         if os.path.lexists(revoked):
@@ -494,6 +496,7 @@ class DesktopLink:
                     raise
             self.stop()
             previous_closed(self.root,self.vault_factory)
+        self.capture_evidence()
 
     def stop(self):
         # Owner stop is persistent and distinct from a normal application close.

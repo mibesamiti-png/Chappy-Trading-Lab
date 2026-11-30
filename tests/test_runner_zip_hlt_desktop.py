@@ -89,6 +89,29 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('ローカル証拠保存要確認',again.status)
         self.assertEqual(path.read_bytes(),b'not json')
 
+    def test_local_evidence_selected_history_read_only(self):
+        self.setup()
+        first=self.root
+        cycles.revoke(first)
+        state,report=desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=101,read_only=True)
+        self.assertEqual((state,report),('MISSING',None))
+        self.assertFalse((first/desktop.EVIDENCE).exists())
+        state,report=desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'SAVED')
+        saved=(first/desktop.EVIDENCE).read_bytes()
+        second=desktop.provision_next(first,self.runtime,self.f.session['queue_record'],
+            self.owner.saved_token,now=102,approved=True,port=self.port(),vault_factory=self.vault).parent
+        self.assertEqual(desktop.evidence_roots(first),[first,second])
+        self.assertEqual(desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=103,read_only=True),('REPLAY',report))
+        self.assertEqual(desktop.capture_final_evidence(first,second,self.vault,
+            version=self.runtime['VERSION'],now=103,read_only=True),('MISSING',None))
+        self.assertEqual((first/desktop.EVIDENCE).read_bytes(),saved)
+        self.assertFalse((second/desktop.EVIDENCE).exists())
+        self.assertEqual(self.f.computations,0)
+
     def test_local_evidence_write_failure_never_recomputes(self):
         from unittest.mock import patch
         self.setup()
