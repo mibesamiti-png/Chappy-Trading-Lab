@@ -55,6 +55,49 @@ class DesktopTests(unittest.TestCase):
             time.sleep(.02);link.poll()
         self.assertFalse(link.blocks_update())
 
+    def test_opted_in_signed_cycle_automatically_saves_terminal(self):
+        import hashlib,hmac,json,sqlite3,contextlib
+        import runner_hlt_wire as wire
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        source=migration.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+        source.setUp();self.addCleanup(source.doCleanups)
+        outputs,data=source.output_pair()
+        path=self.root/'research_store.sqlite'
+        baseline=store.import_pair(source.path,outputs,path,approved=True,approved_artifacts=list(data))
+        desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+            self.owner.saved_token,now=100,approved=True,port=self.port(),vault_factory=self.vault,
+            storage_approved=True)
+        self.assertTrue((self.root/desktop.LAB_STORAGE).is_file())
+        record=pairing.load(self.root,self.vault)
+        key=bytes.fromhex(record['key_hex'])
+        link=self.link();link.poll();self.addCleanup(lambda:self.drain(link))
+        self.assertTrue(link.blocks_update())
+        host=link.lifecycle.host
+        seq=0
+        def tick(response=None):
+            nonlocal seq
+            seq+=1
+            req=dict(v=1,kind='request',pairing_id=record['pairing_id'],session_id=record['session_id'],
+                request_id='%032x'%seq,issued=101,op='tick',seq=seq,body={'response':response})
+            raw=wire.canonical(dict(req,mac=hmac.new(key,wire.canonical(req),hashlib.sha256).hexdigest()))
+            out=wire.decode(host.rpc(raw))
+            mac=out.pop('mac')
+            self.assertEqual(mac,hmac.new(key,wire.canonical(out),hashlib.sha256).hexdigest())
+            return out['body']
+        self.f.run_tick=tick
+        terminal,_=self.f.drive()
+        self.assertEqual(terminal['completed_cycles'],2)
+        self.assertEqual(self.f.computations,1)
+        self.assertEqual(host.lab_storage_state,'SAVED')
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            rows=db.execute("SELECT raw FROM lab_terminals").fetchall()
+        self.assertEqual([json.loads(x[0]) for x in rows],[terminal])
+        self.assertEqual(store.inspect_store(path,verify_artifacts=True),baseline)
+        link.poll()
+        self.assertIn('研究DB保存済み',link.status)
+        self.drain(link)
+
     def test_no_implicit_grant_explicit_setup_restore_close_and_persistent_stop(self):
         link=self.link();link.poll()
         self.assertEqual(list(self.root.iterdir()),[])

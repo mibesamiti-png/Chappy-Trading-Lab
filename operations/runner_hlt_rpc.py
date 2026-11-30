@@ -13,7 +13,7 @@ SCOPE = 'LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY'
 
 def dispatch(raw, *, root, key, pairing_id, session_id, now, accept_fresh,
              authorized, can_read, snapshot, transition, cancel, revoke,
-             mutation_lock, app_version):
+             mutation_lock, app_version, after_receipt=None):
     req = verify_request(raw, key=key, pairing_id=pairing_id,
                          session_id=session_id, now=now())
     if accept_fresh(req) is not True:
@@ -100,6 +100,8 @@ def dispatch(raw, *, root, key, pairing_id, session_id, now, accept_fresh,
             sign_response(receipt_req, dict(state='FOUND', seq=req['seq'],
                           request_sha256=digest(req), result=result), key=key)
             journal.save_receipt(root, req, result)
+            if after_receipt is not None:
+                after_receipt(result)
             if not readable():
                 return blocked('STOPPED', 'AUTHORITY_INACTIVE',
                                result.get('completed_cycles'))

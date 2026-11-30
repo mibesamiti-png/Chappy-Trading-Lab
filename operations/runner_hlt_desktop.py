@@ -12,6 +12,7 @@ from runner_hlt_lifecycle import ListenerLifecycle
 
 CONSENT = 'hlt_desktop_consent.local.json'
 SETUP = 'hlt_setup_claim.local.json'
+LAB_STORAGE = 'hlt_lab_storage.local.json'
 PORT = 47831
 
 class PairingVault:
@@ -38,14 +39,14 @@ def auth_digest(token):
     return hashlib.sha256(('hlt-desktop-auth-v1\0' + token).encode()).hexdigest()
 
 def provision(root, runtime, queue_record, token, *, now, approved=False, port=PORT,
-              vault_factory=PairingVault):
+              vault_factory=PairingVault, storage_binding=None):
     if approved is not True:
         raise ValueError('HLT_SETUP_APPROVAL')
     root = _directory(root)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('HLT_PORT')
     auth = auth_digest(token)
-    names = (SETUP, CONSENT, cycles.SESSION, cycles.REVOKED, journal.NAME, pairing.NAME)
+    names = (SETUP, CONSENT, cycles.SESSION, cycles.REVOKED, journal.NAME, pairing.NAME, LAB_STORAGE)
     if any(os.path.lexists(root / n) for n in names):
         raise FileExistsError('HLT_SETUP_ALREADY_BOUND')
     # A partial setup is review-only; startup never fills or resets it.
@@ -58,6 +59,8 @@ def provision(root, runtime, queue_record, token, *, now, approved=False, port=P
     pairing.provision(root, vault_factory, record, approved=True)
     _once(root / CONSENT, dict(schema=1, scope=pairing.SCOPE,
           session_sha256=digest(session), auth_sha256=auth))
+    if storage_binding is not None:
+        _once(root / LAB_STORAGE, dict(schema=1,session_sha256=digest(session),baseline=storage_binding))
     return root / pairing.NAME
 
 
@@ -99,16 +102,22 @@ def previous_closed(root, vault_factory):
     return True
 
 def provision_next(base, runtime, queue_record, token, *, now, approved=False, port=PORT,
-                   vault_factory=PairingVault):
+                   vault_factory=PairingVault, storage_approved=False):
     """New independent finite approval. Prior folders, claims, receipts and keys remain untouched.
     Caller owns the existing desktop common execution lock and must have drained all workers.
     """
     if approved is not True:
         raise ValueError('HLT_SETUP_APPROVAL')
     base = _directory(base)
+    if type(storage_approved) is not bool:
+        raise ValueError('HLT_STORAGE_APPROVAL')
+    binding=None
+    if storage_approved:
+        import runner_research_store as store
+        binding=store.store_binding(base/'research_store.sqlite')
     active = current_root(base)
     if active==base and not os.path.lexists(base/SETUP):
-        return provision(base,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory)
+        return provision(base,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory,storage_binding=binding)
     previous_closed(active,vault_factory)
     parent = base/TRIALS
     if active==base:
@@ -121,7 +130,7 @@ def provision_next(base, runtime, queue_record, token, *, now, approved=False, p
     _directory(parent)
     target=parent/('trial-%02d'%index)
     target.mkdir(exist_ok=False)
-    return provision(target,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory)
+    return provision(target,runtime,queue_record,token,now=now,approved=True,port=port,vault_factory=vault_factory,storage_binding=binding)
 
 
 def consent_valid(root, session, token):
@@ -198,6 +207,12 @@ class DesktopLink:
                 inactive = not host._authorized()
                 self.status = self.progress_text(host, snapshot, inactive=inactive)
                 if inactive or snapshot['state'] in ('COMPLETE','STOPPED'):
+                    # The terminal file precedes its receipt and optional DB commit.
+                    # Do not cancel an authorized worker merely because Tk observed it.
+                    if not inactive and host.mutation_lock.locked():
+                        return
+                    if host.lab_storage_state!='NOT_BOUND':
+                        self.status += ' / 研究DB保存済み' if host.lab_storage_state=='SAVED' else ' / 研究DB保存要確認'
                     self.shutdown()
             except Exception:
                 self.blocked = True
@@ -222,10 +237,24 @@ class DesktopLink:
                 execution_lock=o.runner_execution_lock, cancel=self.cancel,
                 app_version=self.runtime['VERSION'])
             host, port = restored
+            marker=self.root/LAB_STORAGE
+            if os.path.lexists(marker):
+                record=_read(marker)
+                import re
+                if (type(record) is not dict or set(record)!={'schema','session_sha256','baseline'}
+                    or type(record['schema']) is not int or record['schema']!=1
+                    or record['session_sha256']!=digest(session)
+                    or type(record['baseline']) is not str or re.fullmatch('[0-9a-f]{64}',record['baseline']) is None):
+                    raise ValueError('HLT_STORAGE_CONSENT')
+                host.bind_lab_storage(self.base/'research_store.sqlite',
+                    storage_allowed=lambda: self.live(session) and _read(marker)==record,
+                    expected_binding=record['baseline'])
             snapshot = host._snapshot()
             inactive = not host._authorized()
             self.status = self.progress_text(host, snapshot, inactive=inactive)
             if inactive or snapshot['state'] in ('COMPLETE','STOPPED'):
+                if host.lab_storage_state!='NOT_BOUND':
+                    self.status += ' / 研究DB保存要確認'
                 return
             lifecycle = ListenerLifecycle(host, port)
             # Exclude the existing desktop jobs and updater for the entire listener lifetime.

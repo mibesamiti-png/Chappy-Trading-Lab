@@ -342,7 +342,7 @@ def _terminal(value):
         and ((value["state"]=="COMPLETE" and value["completed_cycles"]==2 and value["reason"]=="FINITE_CYCLE_BUDGET")
              or (value["state"]=="STOPPED" and value["reason"]=="EVALUATOR_STOP" and value["completed_cycles"]>=1)
              or (value["state"]=="STOPPED" and value["reason"] in
-                 ("NO_PROPOSAL","DUPLICATE_QUESTION","REVISION_STOP","REJECTED","STOPPED")
+                 ("NO_PROPOSAL","DUPLICATE_QUESTION","REVISION_STOP","FINAL_STOP_FAILED","FINAL_STOP_UNCERTAIN")
                  and value["completed_cycles"]<=1)), "LAB_TERMINAL_SCOPE")
     return value
 
@@ -363,7 +363,28 @@ def _terminals(db):
     return result
 
 
-def save_terminal(path, session_id, value, *, authorized):
+def _baseline_binding(db):
+    return p._canonical_digest([(name,hashlib.sha256(raw).hexdigest())
+        for name,raw in db.execute("SELECT name,raw FROM metadata ORDER BY name")])
+
+
+def store_binding(path):
+    """Local private identity of the immutable imported baseline."""
+    path=_private_path(path)
+    p._regular_identity(path.lstat())
+    p._no_sidecars(path)
+    db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        _readback(db,False)
+        return _baseline_binding(db)
+    finally:
+        db.close()
+
+
+def save_terminal(path, session_id, value, *, authorized, expected_binding=None):
     """Store a trusted fixed synthetic terminal receipt; no new execution grant."""
     p._require(authorized() is True,"LAB_ACCESS_DENIED")
     p._require(type(session_id) is str and re.fullmatch(r"[0-9a-f]{32}",session_id) is not None,"LAB_EVENT_ID")
@@ -379,6 +400,7 @@ def save_terminal(path, session_id, value, *, authorized):
             db.execute("BEGIN IMMEDIATE")
             _readback(db,False)
             p._require(authorized() is True,"LAB_ACCESS_DENIED")
+            p._require(expected_binding is None or _baseline_binding(db)==expected_binding,"LAB_STORE_BINDING_CHANGED")
             saved=_terminals(db)
             if session_id in saved:
                 p._require(_encoded(saved[session_id])==raw,"LAB_TERMINAL_REBIND")
