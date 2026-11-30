@@ -454,3 +454,185 @@ class Utf8StagePropagation(unittest.TestCase):
             fits=sum(r['fits'] for r in rows), max_receipt=max(r['next_receipt_bytes'] for r in rows),
             fixture_only=True, full_cycle_cases=sum(r['full_cycles']==2 for r in rows),
             max_full_envelope=max(r['max_full_envelope'] for r in rows), real_ai=0, market=0),sort_keys=True),flush=True)
+
+
+class Utf8JournalChain(unittest.TestCase):
+    """Bounded artificial chain using the existing SQLite journal, isolated
+    candidate codec and disposable kernel previews. No production RPC wiring.
+    Previews may repeat ONLY the artificial fixture computation; this is not
+    a proposal to execute scientific work twice or copy live private data.
+    """
+    def test_chained_journal_and_capacity_preflight(self):
+        import hashlib
+        import hmac
+        import shutil
+        import tempfile
+        import types
+        import runner_hlt_journal as journal
+
+        def canonical(obj):
+            return json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                allow_nan=False, separators=(',', ':')).encode('utf-8')
+
+        def digest(obj):
+            return hashlib.sha256(canonical(obj)).hexdigest()
+
+        def decode(raw):
+            if type(raw) is not bytes or not 0 < len(raw) <= wire.LIMIT:
+                raise ValueError('CQ_UTF8_SIZE')
+            obj = json.loads(raw.decode('utf-8'), object_pairs_hook=wire._object,
+                             parse_constant=wire._invalid_constant)
+            if type(obj) is not dict or canonical(obj)!=raw:
+                raise ValueError('CQ_UTF8_CANONICAL')
+            return obj
+
+        def signed(obj):
+            mac=hmac.new(KEY,b'CQ01_UTF8_FIXTURE_ONLY\x00'+canonical(obj),
+                         hashlib.sha256).hexdigest()
+            return canonical(dict(obj,mac=mac))
+
+        def envelope(req, body):
+            return signed(dict(v=2,kind='response',pairing_id=req['pairing_id'],
+                session_id=req['session_id'],request_id=req['request_id'],
+                request_sha256=digest(req),op=req['op'],seq=req['seq'],body=body))
+
+        def check_capacity(req, result):
+            receipt=dict(state='FOUND',seq=req['seq'],request_sha256=digest(req),result=result)
+            sizes=(len(signed(req)),len(canonical(result)),len(envelope(req,result)),
+                   len(envelope(dict(req,op='receipt',seq=None),receipt)))
+            if max(sizes)>wire.LIMIT:
+                raise ValueError('CQ_ENVELOPE_CAPACITY')
+            return max(sizes)
+
+        def clone(fn, scope):
+            out=types.FunctionType(fn.__code__,scope,fn.__name__,fn.__defaults__,fn.__closure__)
+            out.__kwdefaults__=fn.__kwdefaults__
+            return out
+
+        # Actual SQLite transaction/ledger functions with only the candidate
+        # codec rebound. Keep all original module globals unchanged.
+        jscope=dict(vars(journal),canonical=canonical,digest=digest,decode=decode)
+        for name in ('_inspect','claim','save_receipt','status','receipt','accept_fresh'):
+            jscope[name]=clone(getattr(journal,name),jscope)
+
+        class Utf8Json:
+            def dumps(self,obj,**kw):
+                kw.setdefault('ensure_ascii',False)
+                return json.dumps(obj,**kw)
+            def __getattr__(self,name):
+                return getattr(json,name)
+
+        def read(path):
+            return decode(path.read_bytes())
+
+        def once(path,value):
+            raw=canonical(value)
+            if len(raw)>wire.LIMIT:raise ValueError('CQ_RECORD_CAPACITY')
+            with path.open('xb') as stream:
+                stream.write(raw);stream.flush();os.fsync(stream.fileno())
+
+        tick=clone(cycles.tick,dict(vars(cycles),json=Utf8Json(),_read=read,_once=once))
+        pair='a'*32; sid='e'*32
+        rows=[]
+        for alphabet,length in (('jp',600),('supplementary',1000)):
+            f=fixture.SyntheticCycleTests('test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute')
+            f.setUp()
+            try:
+                # Rewrite only the disposable fixture session in candidate
+                # encoding; its contents and legacy context digest stay equal.
+                (f.root/cycles.SESSION).write_bytes(canonical(f.session))
+                f.s=experiment_scope(65536,32768,canonical=canonical)
+                original_compute=f.s['pilot_compare']
+                def compute():
+                    f.computations+=1
+                    return original_compute()
+                f.s['pilot_compare']=compute
+                journal.provision(f.root,pair,sid,40)
+                def run(root,runtime,answer):
+                    return tick(root,f.session,runtime,now=lambda:f.now,
+                        authorized=lambda _:f.allow,execution_lock=f.lock,response=answer)
+                def snapshot():
+                    return {str(p.relative_to(f.root)):p.read_bytes()
+                            for p in f.root.rglob('*') if p.is_file()}
+                def decision(out):
+                    ans=f.answer(out);q=out['request'];p=ans['payload']
+                    if q['cycle']==2 and q['stage']=='PLAN':
+                        prior=q['context']['previous']['response']
+                        for dest,src in (('question','next_question'),('method','next_method'),
+                            ('expected_evidence','next_expected_evidence'),('stop_condition','next_stop_condition')):
+                            p[dest]=prior[src]
+                        return ans
+                    for obj,k in fields(p,q['stage']):
+                        # Distinct stage/cycle/key prefixes preserve changed
+                        # revision fields and a different second question.
+                        marker=f"{q['cycle']}:{q['stage']}:{k}:"
+                        obj[k]=marker+sample(ALPHABETS[alphabet],length-len(marker))
+                    return ans
+                answer=None;largest=0;preview_computations=0;out=None
+                status='FINITE_LIMIT';rejected=''
+                for seq in range(1,31):
+                    req=dict(request(seq,answer),v=2)
+                    before=snapshot()
+                    # Isolated dry-run of the exact artificial transition
+                    # followed by its next exposed context, BEFORE SQLite claim.
+                    try:
+                        if len(signed(req))>wire.LIMIT:raise ValueError('CQ_ENVELOPE_CAPACITY')
+                        with tempfile.TemporaryDirectory() as td:
+                            shadow=Path(td)/'shadow'
+                            shutil.copytree(f.root,shadow)
+                            def preview_compute():
+                                nonlocal preview_computations
+                                preview_computations+=1
+                                return original_compute()
+                            rt=dict(f.s,pilot_compare=preview_compute)
+                            predicted=run(shadow,rt,answer)
+                            cap=check_capacity(req,predicted)
+                            follow=predicted
+                            for lookahead in range(3):
+                                if follow['state']!='SAVED':break
+                                follow=run(shadow,rt,None)
+                                cap=max(cap,check_capacity(req,follow))
+                            largest=max(largest,cap)
+                    except ValueError as exc:
+                        if str(exc) not in ('CQ_ENVELOPE_CAPACITY','CQ_STAGE_BYTES','CQ_RECORD_CAPACITY'):
+                            raise
+                        self.assertEqual(before,snapshot())
+                        self.assertFalse(jscope['status'](f.root,pair,sid)['pending_claim'])
+                        status='PREFLIGHT_REJECTED';rejected=str(exc)
+                        break
+                    self.assertEqual(before,snapshot())
+                    self.assertTrue(jscope['accept_fresh'](f.root,req,now=101))
+                    self.assertEqual(jscope['claim'](f.root,req,now=101,authorized=lambda:True),digest(req))
+                    out=run(f.root,f.s,answer)
+                    self.assertEqual(out,predicted)
+                    jscope['save_receipt'](f.root,req,out)
+                    self.assertEqual(jscope['receipt'](f.root,pair,sid,seq,digest(req),
+                                     can_read=lambda:True)['result'],out)
+                    self.assertFalse(jscope['status'](f.root,pair,sid)['pending_claim'])
+                    if out['state'] in ('COMPLETE','STOPPED'):
+                        self.assertEqual(out['completed_cycles'],2)
+                        self.assertEqual(f.computations,1)
+                        status='COMPLETE';break
+                    answer=decision(out) if out['state']=='NEED_DECISION' else None
+                self.assertNotEqual(status,'FINITE_LIMIT')
+                self.assertLessEqual(f.computations,1)
+                stat=jscope['status'](f.root,pair,sid)
+                if stat['last_receipt']:
+                    last=stat['last_receipt']
+                    restored=jscope['receipt'](f.root,pair,sid,last['seq'],
+                        last['request_sha256'],can_read=lambda:True)
+                    self.assertEqual(restored['result'],out)
+                    self.assertEqual(jscope['receipt'](f.root,pair,sid,last['seq'],
+                        last['request_sha256'],can_read=lambda:False)['state'],'METADATA_ONLY')
+                self.assertFalse(stat['pending_claim'])
+                row=dict(alphabet=alphabet,length=length,status=status,reason=rejected,
+                    max_accepted_envelope=largest,committed=stat['next_seq']-1,
+                    computations=f.computations,preview_computations=preview_computations)
+                rows.append(row)
+                print('CQ01_UTF8_JOURNAL_CHAIN '+json.dumps(row,sort_keys=True),flush=True)
+            finally:
+                f.doCleanups()
+        self.assertEqual(rows[0]['status'],'COMPLETE',rows)
+        self.assertIs(journal.canonical,wire.canonical)
+        print('CQ01_UTF8_JOURNAL_SUMMARY '+json.dumps(dict(cases=rows,fixture_only=True,
+            actual_sqlite=True,production_rpc=False,real_ai=0,market=0),sort_keys=True),flush=True)
