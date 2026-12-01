@@ -35,6 +35,11 @@ def provision(root,pairing,session,ceiling,*,profile):
     with _connection(root,write=True) as db:
         db.execute("CREATE TABLE identity (pairing TEXT, session TEXT, profile TEXT, ceiling INTEGER, last_clock INTEGER)")
         db.execute("INSERT INTO identity VALUES (?,?,?,?,0)",(pairing,session,profile,ceiling))
+        db.execute("CREATE TABLE seen_request (request_id TEXT PRIMARY KEY, issued INTEGER NOT NULL)")
+        db.execute("CREATE TABLE replay_clock (last_clock INTEGER NOT NULL)")
+        db.execute("INSERT INTO replay_clock VALUES (0)")
+        db.execute("CREATE TABLE control (stopped INTEGER NOT NULL)")
+        db.execute("INSERT INTO control VALUES (0)")
         db.execute("CREATE TABLE mutation (seq INTEGER PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, request_sha TEXT NOT NULL, snapshot_sha TEXT NOT NULL, expected_result_sha TEXT NOT NULL, receipt BLOB, receipt_sha TEXT)")
 
 
@@ -75,6 +80,7 @@ def claim(root,req,plan,*,snapshot,now,authorized):
     sha=codec.request_digest(req)
     with _connection(root,write=True) as db:
         ceiling,clock,rows=_inspect(db,*_binding(req))
+        if _stop_value(db):raise ValueError("UNAUTHORIZED:STOPPED")
         if now<clock:raise ValueError("STALE:CLOCK")
         if rows and rows[-1][5] is None:raise ValueError("UNCERTAIN_COMMIT:PENDING")
         if req["seq"]!=len(rows)+1 or req["seq"]>ceiling or any(r[1]==req["request_id"] for r in rows):
@@ -126,3 +132,36 @@ def receipt(root,pairing,session,profile,seq,sha,*,can_read):
         else:
             out["state"]="METADATA_ONLY"
         return out
+
+
+def accept_fresh(root,req,*,now):
+    """Reuse legacy durable freshness semantics in the separate v2 DB.
+    This records only authenticated security metadata, not research progress.
+    """
+    if req["profile_sha256"]!=codec.PROFILE:raise ValueError("PROFILE_MISMATCH")
+    scope=dict(vars(old),_connection=_connection,
+               _inspect=lambda db,pair,sid:_inspect(db,pair,sid,codec.PROFILE))
+    original=old.accept_fresh
+    fn=types.FunctionType(original.__code__,scope,original.__name__,
+                          original.__defaults__,original.__closure__)
+    fn.__kwdefaults__=original.__kwdefaults__
+    return fn(root,req,now=now)
+
+
+def _stop_value(db):
+    rows=db.execute("SELECT stopped FROM control").fetchall()
+    if rows not in ([(0,)],[(1,)]):raise ValueError("UNCERTAIN_COMMIT:CONTROL")
+    return bool(rows[0][0])
+
+
+def stopped(root,pairing,session,profile):
+    with _connection(root) as db:
+        _inspect(db,pairing,session,profile)
+        return _stop_value(db)
+
+
+def latch_stop(root,pairing,session,profile):
+    with _connection(root,write=True) as db:
+        _inspect(db,pairing,session,profile)
+        _stop_value(db)
+        db.execute("UPDATE control SET stopped=1")
