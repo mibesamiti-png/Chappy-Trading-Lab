@@ -2,7 +2,7 @@ name: CQ02 G0 independent manifest review
 on:
   push:
     branches: ['chat/ai-communication-quality-audit-20261130']
-    paths: ['.github/workflows/cq02-g0-review.yml']
+    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py']
 permissions:
   contents: read
 jobs:
@@ -245,3 +245,8 @@ jobs:
               else: rejected(lambda:codec.sign(candidate,"response",key=key))
           print("CQ02_G1_CODEC_CANDIDATE PASS outer_binding legacy_isolation boundary_controls fixture_only not_activated")
           PY
+      - name: G2 pure projection
+        shell: bash
+        working-directory: lab
+        run: |
+          python -m unittest discover -s tests -p cq02_g2_plan_test.py -v
