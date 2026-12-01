@@ -25,3 +25,32 @@ G3: Hub prompt projection + durable reservation, supported/unsupported capabilit
 G4: one jointly owned end-to-end artificial integration gate: authenticated negotiation, durable pin/reopen on both sides, same fixed profile/digest, bounded chain, existing consent and stop semantics, actual RPC/journal, old compatibility and regression CI. Separate release/live trial only after explicit acceptance. No market/2026/PR47/lease/cutover/real AI/new grant/schedule/privately held data disclosure here.
 
 Do not open further exploratory matrices absent a concrete acceptance failure. Fix actual gaps, then advance to next gate. Request Hub to publish frozen G0 schema/vector candidate for Lab review; no user transcription.
+
+
+## Lab candidate acceptance freeze — 2026-12-01 JST
+
+Decision: **PASS for Lab packaged-source artificial acceptance; NOT a release or live acceptance.** Freeze the implementation at product source bf20b5584a9be90604d3a72a57c2c0a71b90f429, test head 0979403c5d5cfc14937494766d3b69150d9a38c2, draft version 0.8.62. The official update channel remains unchanged.
+
+| Gate | Evidence | Decision |
+|---|---|---|
+| G0/G1 frozen profile and independent codec | CI 46451422998 / 46568304040; profile 3867576122e5775d84b4084f80399326696ca36e25f59a8250ca1111d285a22a | PASS |
+| G2 pure projection and committed SQLite | CI 46581087825 / 46592798594; 18 steps, 2 cycles, 1 actual artificial computation, 0 preview computations | PASS |
+| G4 bilateral contract and host | CI 46629906193 / 46632701530; independent negotiation, actual loopback, durable binding and drain | PASS |
+| Product bundle and desktop consent | CI 46643443192 / 46644628152 / 46645653006; explicit setup, separate execution approval, original consent restore, local persistent stop | PASS |
+| Storage, evidence, GUI routing and recovery | CI 46646574719 / 46647751516 / 46648174404 / 46648713692; separate storage opt-in, exact committed terminal, baseline preservation, no duplicate computation or DB write, manual evidence deferral | PASS |
+| Final Lab packaged-source integration | CI 46649509969; Windows and Linux 148/148 unittest each, independent vectors, raw committed manifest hash and embedded-module identity, actual loopback and full artificial cycle/storage/reopen chain | PASS |
+| G3 strict real-provider capacity | Hub a6a3e27f: exact full input and enforceable output bound not established for installed routes | BLOCKED |
+| Full installed Windows GUI launch, joint production consent/real AI acceptance | Not executed | NOT_RUN |
+| Official release/activation | Not authorized or executed | NOT_RUN |
+
+Final candidate manifest binds START_GUI.pyw SHA256 1644140ba5b6b98e08ca3593b735afb6813b78671e1d31e3dd4ae6248bc92dde. Final test pins Hub 3b8a6cadd73e5d0ed0550ff6accf93c4a1c514ff; Windows checkout CRLF discrepancy fixed by reusing raw Git blob verifier and parsing the very same verified bytes (no product modification). Linux and Windows both printed CQ02_INSTALLED_LAB PASS. This is embedded product-source acceptance, not a launched Tk GUI, an actual installed user PC, production provider proof, or a scientific evaluation.
+
+Hub independent joint consent-bound artificial integration CI46648934442 both OS PASS: 18 ticks, 2 cycles, 8 decisions and settled reservations, 200 fixture tokens, 14 typed comparisons, 7 facts, 1 computation, 12 control + 43 data HTTP, 39 long fields. Packaging CI46648997508 both OS PASS. Hub report a6a3e27f explicitly leaves installed execution host wiring and strict provider policy unresolved. The fixture budget is not evidence of actual provider capacity.
+
+### Next finite gate
+- Reuse accepted components; no new exploratory transport/codec matrices or arbitrary progress increments.
+- Hub owns installed execution eligibility, provider-specific proof, and any explicit owner decision to change budget semantics. Keep strict fail-closed mode; a repeated development continuation instruction is not authorization to replace hard bounds with estimated/post-measured usage.
+- Joint installed smoke/acceptance may use isolated artificial data, no fresh actual grant or provider call. Verify exact candidate identities, owner approval boundary, unchanged official channel, stop/update/restore, and persisted evidence. Do not conflate this with actual user-PC acceptance.
+- Formal release only after the applicable joint gates and explicit authorization. Preserve old v1, existing private DB/assets, scientific/holdout locks, PR47/lease/cutover restrictions and UX-01. No market, 2026, real AI, new real grants, public private evidence, schedules, or user DB writes.
+
+Reference: https://github.com/mibesamiti-png/Chappy-Trading-Lab/actions/runs/46649509969 ; https://github.com/mibesamiti-png/Chappy-Hub/actions/runs/46648934442 ; https://github.com/mibesamiti-png/Chappy-Hub/actions/runs/46648997508 .
