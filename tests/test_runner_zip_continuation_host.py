@@ -36,8 +36,13 @@ class ContinuationHostTests(unittest.TestCase):
             self.assertEqual(source,(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8'))
         before=dict(sys.modules)
         modules=self.h['continuation_modules']()
-        self.assertEqual(set(modules),set(self.h['CONTINUATION_SOURCES']))
-        for name in modules:
+        expected=set(self.h['CONTINUATION_SOURCES'])
+        legacy={name for name in expected if not name.startswith('runner_hlt_v2_')}
+        self.assertEqual(set(modules),legacy)
+        self.assertTrue(expected-legacy)
+        v2=self.h['continuation_modules'](include_v2=True)
+        self.assertEqual(set(v2),expected)
+        for name in expected:
             self.assertIs(sys.modules.get(name),before.get(name))
         result=subprocess.run([sys.executable,str(ROOT/'scripts/bundle_runner_continuation.py'),'--check'],
                               capture_output=True,text=True,timeout=10)
