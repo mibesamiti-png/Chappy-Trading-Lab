@@ -191,3 +191,55 @@ class ControlHost:
         self._check()
         return LoopbackServer(port,self.dispatch,fixture_ephemeral=self.fixture_ephemeral,
                               handler=ControlHandler)
+
+
+class CombinedHandler(Handler):
+    """Exact paths only. Each route retains its original independent ceiling."""
+    def _route(self):
+        if self.path==PATH:
+            return PATH,LIMIT,self.server.control_dispatch
+        return self.route,self.ceiling,self.server.dispatch
+
+
+class CombinedHost:
+    """One listener, two independently authorized routes.
+
+    The desktop owns explicit setup and execution consent, and must hold
+    its existing all-writer exclusion for this listener lifetime.
+    Attaching a previously provisioned data host never creates authority.
+    No v1 fallback; local owner stop remains a separate desktop operation.
+    """
+    def __init__(self,control):
+        from runner_hlt_v2_host import Host
+        if not isinstance(control,ControlHost):
+            raise ValueError("MALFORMED:CONTROL_HOST")
+        self.control=control
+        self._data=None
+        self._lock=threading.Lock()
+
+    def attach(self,host,*,approved=False):
+        from runner_hlt_v2_host import Host
+        _require(approved is True and isinstance(host,Host),"UNAUTHORIZED:DATA_ATTACH")
+        with self._lock:
+            _require(self._data is None,"STALE:DATA_ALREADY_BOUND")
+            _require(host._args["root"]==self.control.root
+                and host._args["key"]==self.control.key
+                and host._args["pin"]()==self.control.read_binding()
+                and host._args["authorized"]() is True,"UNAUTHORIZED:DATA_BINDING")
+            # Same live proof reader is required, not a cached binding.
+            _require(host._pin==self.control.read_binding,"PROFILE_MISMATCH:DATA_PIN_READER")
+            self._data=host
+
+    def dispatch(self,raw):
+        with self._lock:host=self._data
+        _require(host is not None,"UNAUTHORIZED:DATA_NOT_BOUND")
+        # Do not hold attachment lock across a tick or stop.
+        _require(host.read_binding()==self.control.read_binding(),"PROFILE_MISMATCH:DATA_PIN")
+        return host.dispatch(raw)
+
+    def listener(self,port):
+        self.control._check()
+        server=LoopbackServer(port,self.dispatch,fixture_ephemeral=self.control.fixture_ephemeral,
+                              handler=CombinedHandler)
+        server.control_dispatch=self.control.dispatch
+        return server

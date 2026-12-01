@@ -21,24 +21,28 @@ class Handler(legacy._Handler):
     route=PATH
     ceiling=codec.LIMIT
 
+    def _route(self):
+        return self.route,self.ceiling,self.server.dispatch
+
     def do_POST(self):
         self.close_connection=True
+        route,ceiling,dispatch=self._route()
         expected_host="127.0.0.1:%d"%self.server.server_port
         headers=self.headers
         lengths=headers.get_all("Content-Length",[])
-        if (self.requestline.split()[1:2]!=[self.route] or self.path!=self.route
+        if (self.requestline.split()[1:2]!=[route] or self.path!=route
                 or headers.get_all("Host",[])!=[expected_host]
                 or headers.get_all("Content-Type",[])!=["application/json"]
                 or any(headers.get_all(name,[]) for name in
                     ("Origin","Transfer-Encoding","Expect","Content-Encoding"))
                 or len(lengths)!=1 or re.fullmatch("[0-9]{1,6}",lengths[0]) is None
-                or not 0<int(lengths[0])<=self.ceiling):
+                or not 0<int(lengths[0])<=ceiling):
             self.send_error(400);return
         try:
             raw=self.rfile.read(int(lengths[0]))
             if len(raw)!=int(lengths[0]):raise ValueError("MALFORMED:LENGTH")
-            reply=self.server.dispatch(raw)
-            if type(reply) is not bytes or not 0<len(reply)<=self.ceiling:
+            reply=dispatch(raw)
+            if type(reply) is not bytes or not 0<len(reply)<=ceiling:
                 raise ValueError("CAPACITY:RESPONSE")
         except (ValueError,OSError,RecursionError):
             self.send_error(400);return

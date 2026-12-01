@@ -232,3 +232,67 @@ class ContractInterop(unittest.TestCase):
             finally:
                 life.begin_drain();life._drain.join(timeout=15)
                 self.assertTrue(life.drained())
+
+
+    def test_combined_listener_explicit_data_binding(self):
+        import threading
+        import runner_hlt_v2_control as control
+        import runner_hlt_v2_host as data
+        import runner_hlt_v2_wire as wire
+        import runner_hlt_v2_journal as journal
+        from runner_hlt_lifecycle import ListenerLifecycle
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            control.provision(root,pair,sid,approved=True)
+            setup=True;execution=False
+            peer=control.ControlHost(root,key,pair,sid,allowed=lambda:setup,now=lambda:101,fixture_ephemeral=True)
+            combined=control.CombinedHost(peer)
+            life=ListenerLifecycle(combined,0);life.start()
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                hs=Store(FileFixtureVault(root/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(root)}))
+                c=hub.ControlClient(hs,p,transport=client.control_post,allowed=lambda:setup,now=lambda:101)
+                binding=c.setup("fixture")
+                def request(op,rid):
+                    return dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                        session_id=sid,request_id=rid*32,issued=101,op=op,seq=None,body={})
+                req=request("status","1")
+                raw=wire.sign(req,"request",key=key)
+                with self.assertRaises(hub_codec.CodecError):client.loopback_post(p.port,raw)
+                self.assertFalse((root/journal.NAME).exists())
+                # Explicit artificial provisioning only, never triggered by HTTP.
+                journal.provision(root,pair,sid,40,profile=wire.PROFILE,contract_sha256=binding["contract_sha256"])
+                cancel=threading.Event();lock=threading.Lock()
+                def forbidden(*args):raise AssertionError("no research execution")
+                host=data.Host(root=root,key=key,pairing=pair,session=dict(session_id=sid,issued=100,expires=700),
+                    runtime={},now=lambda:101,pin=peer.read_binding,
+                    authorized=lambda:execution,can_read=lambda:execution,snapshot=forbidden,
+                    transition=forbidden,mutation_lock=lock,cancel=cancel,revoke=lambda:True,
+                    public_status=lambda:dict(state="WAITING",reason=None,completed_cycles=0),
+                    app_version="CQ2_FIXTURE")
+                with self.assertRaises(ValueError):combined.attach(host)
+                with self.assertRaises(ValueError):combined.attach(host,approved=True)
+                execution=True
+                combined.attach(host,approved=True)
+                with self.assertRaises(ValueError):combined.attach(host,approved=True)
+                status=client.validate_response(client.loopback_post(p.port,raw),key,req)
+                self.assertTrue(status["authorized"])
+                self.assertEqual(status["next_seq"],1)
+                self.assertEqual(c.reconnect(),binding)
+                execution=False
+                req=request("status","2")
+                status=client.validate_response(client.loopback_post(p.port,wire.sign(req,"request",key=key)),key,req)
+                self.assertFalse(status["authorized"])
+                self.assertEqual(status["state"],"STOPPED")
+                self.assertEqual(journal.status(root,pair,sid,wire.PROFILE,
+                    contract_sha256=binding["contract_sha256"])["next_seq"],1)
+                self.assertEqual(c.reconnect(),binding)
+                self.assertFalse(cancel.is_set())
+                self.assertTrue(life.blocks_update())
+                print("CQ02_G4_COMBINED PASS same_port explicit_attach authority_separate reconnect no_kernel",flush=True)
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
