@@ -1,0 +1,122 @@
+"""RCV-01 proposed offline manifest codec. Not an installed authorization path.
+
+Only compare independently verified local evidence and finite candidate consent.
+No I/O, cryptographic authentication, durable claim, grant, import or execution.
+"""
+import hashlib
+import runner_hlt_v2_wire as wire
+
+def require(ok, reason):
+    if not ok:raise ValueError(reason)
+
+def exact(value, fields):
+    return type(value) is dict and set(value)==set(fields.split())
+
+def integer(value,low,high):
+    return type(value) is int and low<=value<=high
+
+def digest(domain, value):
+    return hashlib.sha256(domain.encode("ascii")+b"\x00"+wire.canonical(value)).hexdigest()
+
+def identity(value):
+    require(exact(value,"profile_sha256 pairing_id session_id contract_sha256")
+        and value["profile_sha256"]==wire.PROFILE
+        and wire._hex(value["pairing_id"],32) and wire._hex(value["session_id"],32)
+        and wire._hex(value["contract_sha256"],64),"RCV_MANIFEST_IDENTITY")
+    return dict(value)
+
+def parent_identity(checkpoint):
+    return identity({k:checkpoint[k] for k in
+        ("profile_sha256","pairing_id","session_id","contract_sha256")})
+
+def parent_use_id(parent):
+    # Stable for this exact parent, independent of proposed child, consent,
+    # remaining quotas, evidence digest or attempt. Durable use registry TBD.
+    return digest("RCV01-PARENT-CONSUMPTION-V1",identity(parent))
+
+def quota(value):
+    require(exact(value,"policy issued expires mutations_limit judgments_limit tokens_limit mutations_used judgments_used tokens_used unknown_liability")
+        and value["policy"] in ("STRICT_PRE_SEND_TOTAL","REPORTED_USAGE_STOP")
+        and integer(value["issued"],1,2**63-1)
+        and integer(value["expires"],value["issued"]+1,min(value["issued"]+1800,2**63-1))
+        and integer(value["mutations_limit"],1,40)
+        and integer(value["judgments_limit"],1,10)
+        and integer(value["tokens_limit"],1,30000)
+        and integer(value["mutations_used"],0,value["mutations_limit"])
+        and integer(value["judgments_used"],0,value["judgments_limit"])
+        and integer(value["tokens_used"],0,2**63-1)
+        and type(value["unknown_liability"]) is bool,"RCV_MANIFEST_QUOTA")
+    require(not value["unknown_liability"],"RCV_MANIFEST_UNKNOWN_LIABILITY")
+    # Reported threshold may have been exceeded by the final response.
+    return {name:max(0,value[name+"_limit"]-value[name+"_used"])
+            for name in ("mutations","judgments","tokens")}
+
+def checkpoint_evidence(checkpoint, *, common, provider_lineage_sha256,
+                        kernel_sha256, storage_binding_sha256, budget):
+    """Proposed immutable evidence; caller independently verifies local inputs.
+    First-generation child only until ancestry audit/claim design is approved.
+    """
+    require(type(checkpoint) is dict and checkpoint.get("schema")==1
+        and checkpoint.get("kind")=="LOCAL_CHECKPOINT_CANDIDATE"
+        and checkpoint.get("authority")=="NOT_ESTABLISHED","RCV_MANIFEST_CHECKPOINT")
+    p=parent_identity(checkpoint)
+    require(exact(common,"schema committed common_prefix_sha256")
+        and type(common["schema"]) is int and common["schema"]==1
+        and integer(common["committed"],1,40)
+        and common["committed"]==checkpoint["committed"]
+        and wire._hex(common["common_prefix_sha256"],64)
+        and common["common_prefix_sha256"]==checkpoint["common_prefix_sha256"],
+        "RCV_MANIFEST_PREFIX")
+    require(wire._hex(provider_lineage_sha256,64) and wire._hex(kernel_sha256,64)
+        and (storage_binding_sha256 is None or wire._hex(storage_binding_sha256,64)),
+        "RCV_MANIFEST_EVIDENCE")
+    remaining=quota(budget)
+    require(budget["mutations_used"]==common["committed"]
+        and budget["mutations_limit"]==checkpoint["original_mutation_limit"]
+        and budget["judgments_used"]>=checkpoint["saved_decisions"],
+        "RCV_MANIFEST_CUMULATIVE")
+    result=dict(schema=1,purpose="RCV01_FIXED_SYNTHETIC_CHECKPOINT",
+        parent=p,parent_use_sha256=parent_use_id(p),
+        checkpoint_sha256=digest("RCV01-LOCAL-CHECKPOINT-V1",checkpoint),
+        common=dict(common),kernel_sha256=kernel_sha256,
+        storage_binding_sha256=storage_binding_sha256,
+        provider_lineage_sha256=provider_lineage_sha256,
+        budget=dict(budget),remaining=remaining)
+    return result
+
+def child_authorization(evidence, child, *, consent_sha256, issued, expires,
+                        allowances, now, consumed_parent_ids):
+    """Pure comparison fixture only; no claims or authorization created.
+
+    Registry snapshot is hypothetical trusted local state. A production
+    durable atomic claim and independent authenticated evidence are required.
+    """
+    require(exact(evidence,"schema purpose parent parent_use_sha256 checkpoint_sha256 common kernel_sha256 storage_binding_sha256 provider_lineage_sha256 budget remaining")
+        and type(evidence["schema"]) is int and evidence["schema"]==1
+        and evidence["purpose"]=="RCV01_FIXED_SYNTHETIC_CHECKPOINT",
+        "RCV_MANIFEST_EVIDENCE_SHAPE")
+    p=identity(evidence["parent"]);c=identity(child)
+    require(all(c[k]!=p[k] for k in ("pairing_id","session_id","contract_sha256")),
+        "RCV_MANIFEST_FRESH_CHILD")
+    require(evidence["parent_use_sha256"]==parent_use_id(p),"RCV_MANIFEST_PARENT_USE")
+    require(type(consumed_parent_ids) is frozenset and all(wire._hex(x,64) for x in consumed_parent_ids),
+        "RCV_MANIFEST_CLAIMS")
+    require(evidence["parent_use_sha256"] not in consumed_parent_ids,
+        "RCV_MANIFEST_PARENT_CONSUMED")
+    remain=quota(evidence["budget"])
+    require(evidence["remaining"]==remain,"RCV_MANIFEST_REMAINING")
+    require(wire._hex(consent_sha256,64)
+        and integer(now,1,2**63-1)
+        and integer(issued,evidence["budget"]["issued"],now)
+        and integer(expires,now+1,evidence["budget"]["expires"]),
+        "RCV_MANIFEST_EXPIRED_OR_CONSENT")
+    # Conservative initial scope: no new dispatch if any quota is exhausted.
+    # Closure-only operations are separately authorized; not covered here.
+    require(exact(allowances,"mutations judgments tokens")
+        and all(integer(allowances[k],1,remain[k]) for k in remain),
+        "RCV_MANIFEST_EXHAUSTED_OR_EXPANDED")
+    return dict(schema=1,purpose="RCV01_CHILD_AUTHORIZATION_CANDIDATE",
+        parent_use_sha256=evidence["parent_use_sha256"],
+        checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V1",evidence),
+        child=c,consent_sha256=consent_sha256,issued=issued,expires=expires,
+        allowances=dict(allowances),authority="NOT_ESTABLISHED")

@@ -1,0 +1,60 @@
+"""Offline manifest proposal fixtures, no provider, file import or grant."""
+import unittest
+import runner_rcv01_manifest as manifest
+import runner_hlt_v2_wire as wire
+
+class RcvManifest(unittest.TestCase):
+    def setUp(self):
+        self.parent=dict(profile_sha256=wire.PROFILE,pairing_id="a"*32,
+            session_id="b"*32,contract_sha256="c"*64)
+        self.child=dict(profile_sha256=wire.PROFILE,pairing_id="d"*32,
+            session_id="e"*32,contract_sha256="f"*64)
+        self.common=dict(schema=1,committed=9,common_prefix_sha256="1"*64)
+        self.cp=dict(self.parent,schema=1,kind="LOCAL_CHECKPOINT_CANDIDATE",
+            authority="NOT_ESTABLISHED",committed=9,common_prefix_sha256="1"*64,
+            original_mutation_limit=40,saved_decisions=4,
+            next_step=dict(kind="NEED_DECISION",cycle=1,stage="ANALYSIS",context_sha256="2"*64))
+        self.budget=dict(policy="REPORTED_USAGE_STOP",issued=100,expires=1900,
+            mutations_limit=40,judgments_limit=10,tokens_limit=30000,
+            mutations_used=9,judgments_used=4,tokens_used=100,unknown_liability=False)
+    def evidence(self,**changes):
+        return manifest.checkpoint_evidence(self.cp,common=self.common,
+            provider_lineage_sha256="3"*64,kernel_sha256="4"*64,
+            storage_binding_sha256=None,budget=dict(self.budget,**changes))
+    def child_auth(self,e=None,**changes):
+        params=dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900),consumed_parent_ids=frozenset())
+        params.update(changes)
+        return manifest.child_authorization(e or self.evidence(),self.child,**params)
+    def test_separate_evidence_and_consent_binding(self):
+        e=self.evidence()
+        a=self.child_auth(e)
+        self.assertEqual(a["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(e["remaining"],dict(mutations=31,judgments=6,tokens=29900))
+        self.assertNotEqual(a,self.child_auth(e,consent_sha256="6"*64))
+        self.assertEqual(a["parent_use_sha256"],e["parent_use_sha256"])
+        self.assertNotEqual(a["checkpoint_evidence_sha256"],e["checkpoint_sha256"])
+    def test_competing_child_cannot_change_consumption_identity(self):
+        e=self.evidence()
+        a=self.child_auth(e)
+        self.child=dict(self.child,session_id="9"*32)
+        self.assertEqual(self.child_auth(e)["parent_use_sha256"],a["parent_use_sha256"])
+        with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_PARENT_CONSUMED"):
+            self.child_auth(e,consumed_parent_ids=frozenset({e["parent_use_sha256"]}))
+        self.child=dict(self.child,pairing_id=self.parent["pairing_id"])
+        with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_FRESH_CHILD"):self.child_auth(e)
+    def test_unknown_and_expanded_or_expired_budget_refused(self):
+        with self.assertRaisesRegex(ValueError,"UNKNOWN_LIABILITY"):self.evidence(unknown_liability=True)
+        for params in (dict(expires=1901),dict(now=1900),dict(allowances=dict(mutations=32,judgments=6,tokens=29900))):
+            with self.assertRaises(ValueError):self.child_auth(**params)
+        for used in (30000,30001):
+            e=self.evidence(tokens_used=used)
+            with self.assertRaisesRegex(ValueError,"EXHAUSTED_OR_EXPANDED"):self.child_auth(e)
+        with self.assertRaisesRegex(ValueError,"CUMULATIVE"):self.evidence(mutations_used=8)
+        with self.assertRaisesRegex(ValueError,"CUMULATIVE"):self.evidence(judgments_used=3)
+    def test_checkpoint_and_common_digest_mismatch(self):
+        e=self.evidence()
+        self.cp=dict(self.cp,next_step=dict(self.cp["next_step"],stage="PLAN"))
+        self.assertNotEqual(self.evidence()["checkpoint_sha256"],e["checkpoint_sha256"])
+        self.common=dict(self.common,committed=8)
+        with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_PREFIX"):self.evidence()
