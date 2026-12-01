@@ -54,7 +54,7 @@ class Rcv01Audit(unittest.TestCase):
         return audit.audit_prefix(self.root,self.runtime,pairing_id=self.pair,
             session_id=self.sid,contract_sha256=self.contract)
     def bytes(self):
-        return {str(p.relative_to(self.root)):p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        return {p.relative_to(self.root).as_posix():p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
     def test_committed_fixture_reused_and_remote_stop_classified(self):
         self.drive(stop_at_fixture=True)
         self.assertEqual(self.f.computations,1)
