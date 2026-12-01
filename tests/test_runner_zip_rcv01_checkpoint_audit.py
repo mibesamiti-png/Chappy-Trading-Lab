@@ -311,3 +311,65 @@ class Rcv01Audit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"RCV_CHECKPOINT_PARENT"):self.descriptor()
         self.assertEqual(self.bytes(),before)
         self.assertEqual(self.f.computations,1)
+
+    def test_pure_continuation_at_every_nonterminal_boundary_matches_reference(self):
+        """Feasibility only: new in-memory identity, no import, grant or journal.
+        Use the same existing pure planner for uninterrupted and resumed paths.
+        A synthetic answer is supplied only for the next unresolved question;
+        provider delivery/accounting still require independent Hub proof.
+        """
+        import hashlib
+        original=self.bytes()
+        def run_projection(snapshot,session,pair,answer,seq):
+            req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                session_id=session["session_id"],request_id="%032x"%seq,
+                issued=101,op="tick",seq=seq,body={"response":answer})
+            projection=plan.project(snapshot,session,self.runtime,req,now=101,
+                authorized=True,key=b"x"*32,fixed_result_bound=self.runtime["pilot_expected"]())
+            return projection,dict(snapshot,**dict(projection["writes"]))
+        def logical(snapshot):
+            return {k:v for k,v in snapshot.items() if k not in (cycles.SESSION,cycles.REVOKED)}
+        states=[self.io.snapshot()]
+        results=[]
+        compute_counts=[0]
+        answer=None
+        for seq in range(1,41):
+            step,snapshot=run_projection(states[-1],self.f.session,self.pair,answer,seq)
+            result=step["result"]
+            states.append(snapshot)
+            results.append(result)
+            compute_counts.append(compute_counts[-1]+len(step["compute_intents"]))
+            if result["state"] in ("COMPLETE","STOPPED"):break
+            answer=self.f.answer(result) if result["state"]=="NEED_DECISION" else None
+        self.assertEqual(results[-1]["completed_cycles"],2)
+        self.assertEqual(len(results),18)
+        self.assertEqual(compute_counts[-1],1)
+        child=dict(self.f.session,session_id="d"*32)
+        self.assertNotEqual(child["session_id"],self.sid)
+        # Fresh transport sequence starts at one. Logical decisions and
+        # fixed artifact provenance stay at the parent's committed position.
+        for cut in range(1,len(results)):
+            with self.subTest(committed=cut):
+                inherited=logical(states[cut])
+                frozen={n:hashlib.sha256(raw).hexdigest() for n,raw in inherited.items()}
+                memory=dict(inherited,**{cycles.SESSION:wire.canonical(child)})
+                prior=results[cut-1]
+                answer=self.f.answer(prior) if prior["state"]=="NEED_DECISION" else None
+                resumed=[]
+                intents=0
+                for child_seq in range(1,40-cut+1):
+                    step,memory=run_projection(memory,child,"c"*32,answer,child_seq)
+                    result=step["result"]
+                    resumed.append(result)
+                    intents+=len(step["compute_intents"])
+                    if result["state"] in ("COMPLETE","STOPPED"):break
+                    answer=self.f.answer(result) if result["state"]=="NEED_DECISION" else None
+                self.assertEqual(resumed,results[cut:])
+                self.assertEqual(logical(memory),logical(states[-1]))
+                self.assertEqual(compute_counts[cut]+intents,1)
+                self.assertLessEqual(cut+len(resumed),40)
+                self.assertEqual(frozen,{n:hashlib.sha256(memory[n]).hexdigest() for n in inherited})
+                self.assertNotIn(cycles.REVOKED,memory)
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual(self.bytes(),original)
+        print("RCV01_PURE_CONTINUATION PASS 17 boundaries logical equality single projected compute no real compute no writes",flush=True)
