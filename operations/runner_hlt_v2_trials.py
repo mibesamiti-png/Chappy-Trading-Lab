@@ -1,6 +1,5 @@
 """Append-only v2 trial selection and closure validation (Issue #97).
 
-This candidate is intentionally not wired into the distributed GUI yet.
 All callers that allocate a root must hold the common execution lock and
 prove every previous listener has drained. No credentials or grants are
 created here. Original hlt_v2 stays at its released path.

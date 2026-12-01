@@ -37,7 +37,7 @@ class ContinuationHostTests(unittest.TestCase):
         before=dict(sys.modules)
         sources=set(self.h['CONTINUATION_SOURCES'])
         v2={name for name in sources if name.startswith('runner_hlt_v2_')}
-        self.assertEqual(len(v2),13)
+        self.assertEqual(len(v2),14)
         modules=self.h['continuation_modules']()
         self.assertEqual(set(modules),sources-v2)
         for name in sources:
@@ -212,6 +212,23 @@ class V2FreshTrialRootTests(unittest.TestCase):
             self.allocate(approved=True,drained=True)
         self.assertFalse((self.base/self.t.TRIALS).exists())
         self.assertEqual(self.snapshot(root),before)
+
+    def test_v2_fresh_setup_creates_distinct_pairing_without_execution(self):
+        root=self.setup_closed()
+        before=self.snapshot(root)
+        old=self.t.pairing.load(root,crypto=self.crypto)
+        self.owner.hlt_link=SimpleNamespace(root=root,blocks_update=lambda:False,idle=lambda:True)
+        path=self.t.desktop.prepare_setup(self.owner,approved=True,crypto=self.crypto,fresh=True)
+        self.assertEqual(path.parent,self.base/self.t.TRIALS/'trial-01')
+        new=self.t.pairing.load(path.parent,crypto=self.crypto)
+        for key in ('pairing_id','session_id','key_hex'):
+            self.assertNotEqual(old[key],new[key])
+        self.assertEqual(self.snapshot(root),before)
+        self.assertFalse((path.parent/self.t.desktop.EXECUTION_CONSENT).exists())
+        self.assertFalse((path.parent/self.t.cycles.SESSION).exists())
+        self.assertEqual(self.t.current_root(self.base),path.parent)
+        self.assertEqual(self.t.evidence.capture(self.base,version='0.8.62',now=100,
+            read_only=True,crypto=self.crypto,trial_root=root),('NOT_FINAL',None))
 
     def test_v2_gap_in_trial_index_never_falls_back(self):
         self.setup_closed()
