@@ -524,17 +524,64 @@ class ContractInterop(unittest.TestCase):
                 self.assertEqual(out["completed_cycles"],2)
                 self.assertEqual(f.computations,1)
                 self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"NOT_SAVED")
+                # Close at the durable receipt / before DB save boundary.
+                # Do not finalize an opted-in terminal as permanently unsaved
+                # while its original execution consent can still recover.
+                import runner_hlt_v2_journal as journal
+                import runner_synthetic_cycles as cycles
+                names=(desk.EXECUTION_CLAIM,desk.EXECUTION_CONSENT,evidence.STORAGE,
+                       cycles.SESSION,journal.NAME)
+                preserved={n:(root/n).read_bytes() for n in names}
+                prior_db=db.read_bytes()
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update())
+                self.assertFalse((root/evidence.NAME).exists())
+                self.assertEqual(db.read_bytes(),prior_db)
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                    crypto=crypto,auto_restore=True)
                 link.poll()
+                self.assertTrue(link.blocks_update())
+                self.assertIsNone(link.host)
+                self.assertEqual(db.read_bytes(),prior_db)
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                # Fresh proof only: no new execution or storage approval.
+                restored=hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),
+                    Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:102)
+                restored.reconnect()
+                link.poll()
+                self.assertIsNotNone(link.host)
                 self.assertEqual(link.storage_state,"SAVED")
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                self.assertEqual(f.computations,1)
+                print("CQ02_G4_STORAGE_RESTORE PASS committed_receipt fresh_proof original_consent no_recompute",flush=True)
                 self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"SAVED")
                 saved=db.read_bytes()
                 link.poll();self.assertEqual(db.read_bytes(),saved)
                 self.assertEqual(store.inspect_store(db,verify_artifacts=True),original)
+                # Reopen after DB commit as well; the saved row is verified,
+                # not inserted again. The immutable final evidence is replayed.
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertEqual(link.evidence_state,"SAVED")
+                prior_evidence=(root/evidence.NAME).read_bytes()
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:103,
+                    crypto=crypto,auto_restore=True)
+                link.poll()
+                self.assertIsNone(link.host)
+                hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),
+                    Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:103).reconnect()
+                link.poll()
+                self.assertEqual(link.storage_state,"SAVED")
+                self.assertEqual(db.read_bytes(),saved)
+                self.assertEqual((root/evidence.NAME).read_bytes(),prior_evidence)
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                self.assertEqual(f.computations,1)
             finally:
                 link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
             self.assertFalse(link.blocks_update())
-            self.assertEqual(link.evidence_state,"SAVED")
-            state,report=evidence.capture(base,version="0.8.62",now=102,read_only=True,crypto=crypto)
+            self.assertEqual(link.evidence_state,"REPLAY")
+            state,report=evidence.capture(base,version="0.8.62",now=104,read_only=True,crypto=crypto)
             self.assertEqual((state,report["kind"],report["db_save"],report["completed_cycles"]),
                              ("REPLAY","TERMINAL","SAVED",2))
             self.assertEqual(db.read_bytes(),saved)
