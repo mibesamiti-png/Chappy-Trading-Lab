@@ -15,6 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: lab
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: hub
           repository: mibesamiti-png/Chappy-Hub
           ref: 4b64d9d3b2c73cf7e7a3eba09d8918410c3ce054
           persist-credentials: false
@@ -23,6 +28,7 @@ jobs:
           python-version: '3.13'
       - name: Independent outer-envelope and manifest vectors
         shell: bash
+        working-directory: hub
         run: |
           python - <<'PY'
           import hashlib, hmac, json
@@ -174,4 +180,68 @@ jobs:
           print("CQ02_G0_LAB_REVIEW "+json.dumps(dict(profile_sha256=profile_sha,
               canonical_bytes=len(raw),outer_vectors="PASS",journal_vector="PASS",additional_unicode="PASS",missing=missing,
               fixture_only=True,product_semantics=False,activated=False),sort_keys=True))
+          PY
+      - name: G1 isolated codec candidate
+        shell: bash
+        working-directory: lab
+        run: |
+          python - <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          sys.path[:0]=["tests","operations"]
+          import cq02_g1_codec_candidate as codec
+          import runner_hlt_wire as old
+          vectors=json.loads(Path("../hub/docs/CQ02_P1_G0_VECTORS.json").read_text(encoding="utf-8"))
+          key=bytes.fromhex(vectors["fixture_key_hex"])
+          req=vectors["request"]["unsigned"]
+          args=dict(key=key,pairing_id=req["pairing_id"],session_id=req["session_id"])
+          raw=codec.sign(req,"request",key=key)
+          assert raw.hex()==vectors["request"]["canonical_signed_utf8_hex"]
+          assert codec.verify_request(raw,now=101,**args)==req
+          rsp=vectors["response"]["unsigned"]
+          reply=codec.sign(rsp,"response",key=key)
+          assert reply.hex()==vectors["response"]["canonical_signed_utf8_hex"]
+          assert codec.verify_response(reply,req,**args)==rsp
+          assert codec.request_digest(req)==vectors["request"]["request_binding_sha256"]
+          assert codec.journal_result_digest(vectors["journal_result"]["value"])==vectors["journal_result"]["sha256"]
+          def rejected(fn):
+              try: fn()
+              except ValueError: return
+              raise AssertionError("unexpected acceptance")
+          for change in (dict(v=1),dict(v=True),dict(issued=True),dict(issued=40),
+                         dict(profile_sha256="0"*64),dict(op="other"),
+                         dict(seq=1),dict(body={"unexpected":True})):
+              rejected(lambda:codec.verify_request(codec.sign(dict(req,**change),"request",key=key),
+                                                    now=101,**args))
+          for change in (dict(request_id="f"*32),dict(request_sha256="0"*64),dict(seq=True)):
+              rejected(lambda:codec.verify_response(codec.sign(dict(rsp,**change),"response",key=key),
+                                                     req,**args))
+          legacy=dict(req,v=1)
+          del legacy["profile_sha256"]
+          old_raw=old.canonical(dict(legacy,mac=old._mac(key,legacy)))
+          assert old.verify_request(old_raw,now=101,**args)==legacy
+          rejected(lambda:codec.verify_request(old_raw,now=101,**args))
+          rejected(lambda:old.verify_request(raw,now=101,**args))
+          assert old.canonical(dict(legacy,mac=old._mac(key,legacy)))==old_raw
+          # Exact payload boundary on a legacy-typed tick envelope.
+          # Text content is artificial; stage semantic validation belongs to G2.
+          for n in (32767,32768,32769):
+              payload={"text":"a"*(n-len(codec.canonical({"text":""})))}
+              decision=dict(cycle=1,stage="PLAN",request_sha256="a"*64,payload=payload)
+              tick=dict(req,op="tick",seq=1,body={"response":decision})
+              frame=codec.sign(tick,"request",key=key)
+              assert len(codec.canonical(payload))==n
+              if n<=32768: assert codec.verify_request(frame,now=101,**args)==tick
+              else: rejected(lambda:codec.verify_request(frame,now=101,**args))
+          # Frame boundary uses the fixture response body, not product semantic proof.
+          base=dict(rsp,body={"text":""})
+          overhead=len(codec.sign(base,"response",key=key))
+          for n in (65535,65536,65537):
+              candidate=dict(base,body={"text":"a"*(n-overhead)})
+              if n<=65536:
+                  encoded=codec.sign(candidate,"response",key=key)
+                  assert len(encoded)==n
+                  assert codec.verify_response(encoded,req,**args)==candidate
+              else: rejected(lambda:codec.sign(candidate,"response",key=key))
+          print("CQ02_G1_CODEC_CANDIDATE PASS outer_binding legacy_isolation boundary_controls fixture_only not_activated")
           PY
