@@ -38,14 +38,11 @@ class Projection(unittest.TestCase):
                 if len(raw)>codec.LIMIT:raise ValueError("CAPACITY:RECORD")
                 with path.open("xb") as stream:
                     stream.write(raw);stream.flush();os.fsync(stream.fileno())
-            class Json:
-                def dumps(self,obj,**kwargs):
-                    kwargs.setdefault("ensure_ascii",False)
-                    return json.dumps(obj,**kwargs)
-            tick=types.FunctionType(cycles.tick.__code__,
-                dict(vars(cycles),_read=read,_once=once,json=Json()),cycles.tick.__name__,
-                cycles.tick.__defaults__)
-            tick.__kwdefaults__=cycles.tick.__kwdefaults__
+            io=types.SimpleNamespace(directory=cycles._directory,read=read,once=once,
+                exists=os.path.lexists,mkdir=lambda path:path.mkdir(exist_ok=True),
+                encode_decision=lambda obj:json.dumps(obj,ensure_ascii=False))
+            def tick(*args,**kwargs):
+                return cycles.tick(*args,**kwargs,record_io=io)
             key=capacity.KEY
             pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
             legacy_journal.provision(f.root,pair,sid,40)

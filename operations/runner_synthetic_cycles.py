@@ -42,7 +42,7 @@ def revoke(root):
         if _read(root/REVOKED)!=value:raise ValueError('CYCLE_REVOKE_CHANGED')
 
 
-def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
+def tick(root,session,runtime,*,now,authorized,execution_lock,response=None,record_io=None):
     """One bounded transition; return NEED_DECISION, SAVED, STOPPED or COMPLETE.
 
     No-decision ticks do not invoke an AI. Decisions are bound to exact cycle,
@@ -50,21 +50,33 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
     never silently reinterpreted as the next stage. The host must hold valid
     local scope and project access; scientific/remote scope is never inferred.
     """
+    # Trusted host-only adapter; default v1 behavior remains identical.
+    # Resolve defaults at call time for existing regression harnesses.
+    if record_io is None:
+        directory,read,once,exists=_directory,_read,_once,os.path.lexists
+        mkdir=lambda path:path.mkdir(exist_ok=True)
+        fixture_exists=lambda path:path.exists()
+        encode_decision=json.dumps
+    else:
+        directory,read,once,exists=(record_io.directory,record_io.read,
+                                    record_io.once,record_io.exists)
+        mkdir,encode_decision=record_io.mkdir,record_io.encode_decision
+        fixture_exists=record_io.exists
     with execution_lock:
-        root=_directory(root)
-        if _read(root/SESSION)!=session:
+        root=directory(root)
+        if read(root/SESSION)!=session:
             raise ValueError('CYCLE_SESSION_CHANGED')
         def live():
             moment=now()
-            return (not os.path.lexists(root/REVOKED) and type(moment) is int and
+            return (not exists(root/REVOKED) and type(moment) is int and
                     session['issued']<=moment<session['expires'] and
-                    _read(root/SESSION)==session and authorized(session) is True)
+                    read(root/SESSION)==session and authorized(session) is True)
         if not live():
             # Expiry stops execution; it must not erase recorded progress.
             terminal=root/'synthetic_cycle_terminal.local.json'
             completed=None
-            if os.path.lexists(terminal):
-                saved=_read(terminal)
+            if exists(terminal):
+                saved=read(terminal)
                 completed=saved.get('completed_cycles')
                 if (type(completed) is not int or not 0<=completed<=2 or
                         saved.get('scope')!=session.get('scope')):
@@ -85,15 +97,15 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
                         scientific_evaluation='NOT_PERFORMED',independent_review='UNVERIFIED',
                         research_access='LOCKED',holdout='LOCKED')
             path=root/'synthetic_cycle_terminal.local.json'
-            try:_once(path,result)
+            try:once(path,result)
             except FileExistsError:
-                if _read(path)!=result:raise ValueError('CYCLE_TERMINAL_CHANGED')
+                if read(path)!=result:raise ValueError('CYCLE_TERMINAL_CHANGED')
             return result
 
         def decision(folder,cycle,stage,context,validate):
             path=folder/(stage.lower()+'.local.json')
-            if os.path.lexists(path):
-                saved=_read(path)
+            if exists(path):
+                saved=read(path)
                 if (set(saved)!={'request_sha256','value'} or saved['request_sha256']!=_digest(context) or
                         validate(saved['value'])!=saved['value']):
                     raise ValueError('CYCLE_SAVED_CHANGED')
@@ -106,14 +118,14 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
                 raise ValueError('CYCLE_RESPONSE_IDENTITY')
             value=validate(response['payload'])
             if not live():return None,dict(state='STOPPED',completed_cycles=cycle-1)
-            _once(path,dict(request_sha256=request['request_sha256'],value=value))
+            once(path,dict(request_sha256=request['request_sha256'],value=value))
             return None,dict(state='SAVED',cycle=cycle,stage=stage,completed_cycles=cycle-1)
 
         for cycle in (1,2):
             folder=root/('synthetic_cycle_%02d'%cycle)
-            folder.mkdir(exist_ok=True);_directory(folder)
+            mkdir(folder);directory(folder)
             def validate_plan(value):
-                obj=runtime['plan_validate'](json.dumps(value),pr)
+                obj=runtime['plan_validate'](encode_decision(value),pr)
                 if obj['kind'] not in ('synthetic_method','no_proposal') or obj['data_scope']!='NONE':
                     raise ValueError('CYCLE_SYNTHETIC_ONLY')
                 if previous is not None and obj['kind']!='no_proposal':
@@ -134,9 +146,9 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
             effective_plan=plan
             cr=runtime['critique_record'](pr,saved)
             def critique(value):
-                return runtime['critique_evaluate'](json.dumps(value['response']),cr,saved)
+                return runtime['critique_evaluate'](encode_decision(value['response']),cr,saved)
             def critique_response(payload):
-                return runtime['critique_evaluate'](json.dumps(payload),cr,saved)
+                return runtime['critique_evaluate'](encode_decision(payload),cr,saved)
             # Saved evaluated values are revalidated with their raw response.
             def critique_value(value):
                 return critique(value) if type(value) is dict and 'response' in value else critique_response(value)
@@ -147,7 +159,7 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
                 rv=runtime['revision_record'](pr,saved,crit)
                 def revision_value(value):
                     raw=value['response'] if type(value) is dict and 'response' in value else value
-                    return runtime['revision_evaluate'](json.dumps(raw),rv,pr,saved,crit)
+                    return runtime['revision_evaluate'](encode_decision(raw),rv,pr,saved,crit)
                 revised,out=decision(folder,cycle,'REVISION',dict(record=rv,proposal=plan,critique=crit),revision_value)
                 if out is not None:return out
                 if revised['state']!='REASSESSMENT_REQUIRED':
@@ -155,7 +167,7 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
                 rr=runtime['reassess_record'](pr,saved,crit,rv,revised)
                 def reassess_value(value):
                     raw=value['response'] if type(value) is dict and 'response' in value else value
-                    return runtime['reassess_evaluate'](json.dumps(raw),rr,revised)
+                    return runtime['reassess_evaluate'](encode_decision(raw),rr,revised)
                 final,out=decision(folder,cycle,'REASSESS',dict(record=rr,revision=revised),reassess_value)
                 if out is not None:return out
                 if final['state']!='READY_FOR_OWNER_CONSIDERATION':
@@ -164,26 +176,26 @@ def tick(root,session,runtime,*,now,authorized,execution_lock,response=None):
             fixture=root/'synthetic_cycle_fixture.local.json'
             claim=root/'synthetic_cycle_fixture_claim.local.json'
             expected=runtime['pilot_expected']()
-            if fixture.exists():
-                measurements=_read(fixture)
-                if measurements!=expected or _read(claim)!={'protocol':runtime['PLAN_PILOT_PROTOCOL']}:
+            if fixture_exists(fixture):
+                measurements=read(fixture)
+                if measurements!=expected or read(claim)!={'protocol':runtime['PLAN_PILOT_PROTOCOL']}:
                     raise ValueError('CYCLE_FIXTURE_CHANGED')
             else:
                 if response is not None:
                     raise ValueError('CYCLE_RESPONSE_ALREADY_USED')
                 if not live():return dict(state='STOPPED',completed_cycles=cycle-1)
-                try:_once(claim,{'protocol':runtime['PLAN_PILOT_PROTOCOL']})
+                try:once(claim,{'protocol':runtime['PLAN_PILOT_PROTOCOL']})
                 except FileExistsError:raise ValueError('CYCLE_COMPUTE_UNCERTAIN')
                 measurements=runtime['pilot_compare']()
                 if measurements!=expected:raise ValueError('CYCLE_FIXTURE_MISMATCH')
-                _once(fixture,measurements)
+                once(fixture,measurements)
                 return dict(state='SAVED',cycle=cycle,stage='FIXED_COMPUTATION',completed_cycles=cycle-1)
             record=dict(protocol=runtime['PLAN_PILOT_PROTOCOL'],proposal_sha256=_digest(effective_plan))
             receipt=runtime['pilot_receipt'](record,measurements)
             ar=runtime['pilot_analysis_record'](pr,(record,),receipt)
             def analysis_value(value):
                 raw=value['response'] if type(value) is dict and 'response' in value else value
-                return runtime['pilot_analysis_evaluate'](json.dumps(raw),ar)
+                return runtime['pilot_analysis_evaluate'](encode_decision(raw),ar)
             analysis,out=decision(folder,cycle,'ANALYSIS',dict(record=ar,receipt=receipt,review=final),analysis_value)
             if out is not None:return out
             if analysis['state']=='CYCLE_STOPPED':

@@ -2,7 +2,7 @@ name: CQ02 G0 independent manifest review
 on:
   push:
     branches: ['chat/ai-communication-quality-audit-20261130']
-    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py', 'operations/runner_hlt_v2_*.py']
+    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py', 'operations/runner_hlt_v2_*.py', 'operations/runner_synthetic_cycles.py']
 permissions:
   contents: read
 jobs:
@@ -258,3 +258,7 @@ jobs:
         env:
           CQ_HUB_ROOT: ${{ github.workspace }}/hub
         run: python -m unittest discover -s tests -p cq02_g4_contract_test.py -v
+      - name: Existing synthetic cycle regression
+        shell: bash
+        working-directory: lab
+        run: python -m unittest discover -s tests -p test_runner_zip_synthetic_cycles.py -v
