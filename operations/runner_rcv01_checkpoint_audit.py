@@ -45,7 +45,61 @@ def common_prefix_proof(*, pairing_id, session_id, contract_sha256, entries):
     return dict(schema=1,committed=len(entries),common_prefix_sha256=digest)
 
 
-def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256):
+def _local_checkpoint(rebuilt, rows, session, runtime, *, pairing_id, session_id,
+                      contract_sha256, ceiling, common):
+    """Local-only candidate descriptor from a verified nonterminal prefix.
+
+    Pure projection of the next no-response transition. No actual compute,
+    import, session creation, or assertion about Hub budget/AI delivery.
+    """
+    require(0<len(rows)<ceiling, "RCV_CHECKPOINT_LIMIT")
+    last=wire.decode(rows[-1][5])
+    require(last["state"] in ("SAVED","NEED_DECISION"), "RCV_CHECKPOINT_TERMINAL")
+    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pairing_id,
+        session_id=session_id,request_id="0"*32,issued=session["issued"],
+        op="tick",seq=len(rows)+1,body={"response":None})
+    next_result=plan.project(rebuilt,session,runtime,req,now=session["issued"],
+        authorized=True,key=b"\x00"*32,fixed_result_bound=runtime["pilot_expected"]())["result"]
+    if next_result["state"]=="NEED_DECISION":
+        question=next_result["request"]
+        next_step=dict(kind="NEED_DECISION",cycle=question["cycle"],stage=question["stage"],
+            context_sha256=question["request_sha256"])
+    elif next_result["state"]=="SAVED" and next_result.get("stage")=="FIXED_COMPUTATION":
+        next_step=dict(kind="FIXED_COMPUTATION",cycle=next_result["cycle"],
+            stage="FIXED_COMPUTATION",context_sha256=None)
+    elif next_result["state"] in ("COMPLETE","STOPPED"):
+        next_step=dict(kind="TERMINAL_FINALIZATION",cycle=None,stage=None,context_sha256=None)
+    else:
+        raise ValueError("RCV_CHECKPOINT_NEXT_STEP")
+    inherited={name:hashlib.sha256(raw).hexdigest() for name,raw in sorted(rebuilt.items())
+               if name not in (cycles.SESSION,cycles.REVOKED,"synthetic_cycle_terminal.local.json")}
+    claim="synthetic_cycle_fixture_claim.local.json"
+    fixed="synthetic_cycle_fixture.local.json"
+    compute=[row for row in rows if wire.decode(row[5]).get("state")=="SAVED"
+             and wire.decode(row[5]).get("stage")=="FIXED_COMPUTATION"]
+    require((claim in inherited)==(fixed in inherited) and len(compute)==int(fixed in inherited),
+            "RCV_CHECKPOINT_FIXED")
+    fixed_proof=None
+    if compute:
+        row=compute[0]
+        fixed_proof=dict(claim_sha256=inherited[claim],result_record_sha256=inherited[fixed],
+            receipt=dict(seq=row[0],request_sha256=row[2],result_sha256=row[6]))
+    decisions=[name for name in inherited if name.startswith("synthetic_cycle_")]
+    decisions=[name for name in decisions if "/" in name]
+    return dict(schema=1,kind="LOCAL_CHECKPOINT_CANDIDATE",authority="NOT_ESTABLISHED",
+        profile_sha256=wire.PROFILE,pairing_id=pairing_id,session_id=session_id,
+        contract_sha256=contract_sha256,session_record_sha256=hashlib.sha256(rebuilt[cycles.SESSION]).hexdigest(),
+        queue_record_sha256=hashlib.sha256(wire.canonical(session["queue_record"])).hexdigest(),
+        common_prefix_sha256=common["common_prefix_sha256"],committed=len(rows),
+        snapshot_sha256=plan.snapshot_digest(rebuilt),original_mutation_limit=ceiling,
+        saved_decisions=len(decisions),saved_analyses=sum(name.endswith("/analysis.local.json") for name in decisions),
+        next_step=next_step,inheritable_records=inherited,fixed_result=fixed_proof,
+        peer_verification="REQUIRED",kernel_compatibility="REQUIRED",
+        storage_binding_verification="REQUIRED",budget_verification="REQUIRED",
+        execution_approval="REQUIRED")
+
+
+def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256, describe=False):
     """Audit the committed Lab projection only, using no actual computation.
 
     The caller verifies protected local pairing, pin, consent and exclusivity
@@ -130,12 +184,19 @@ def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256):
     common=common_prefix_proof(pairing_id=pairing_id,session_id=session_id,
         contract_sha256=contract_sha256,entries=[
             dict(seq=row[0],request_sha256=row[2],result_sha256=row[6]) for row in rows])
-    return dict(base, state="PREFIX_VERIFIED_LOCAL_ONLY", reason=None,
+    result=dict(base, state="PREFIX_VERIFIED_LOCAL_ONLY", reason=None,
         common_prefix_sha256=common["common_prefix_sha256"],
         last_state=logical, terminal=terminal, fixed_result_present=fixed,
         snapshot_sha256=plan.snapshot_digest(rebuilt),
         prefix_sha256=hashlib.sha256(wire.canonical(
             [[row[0],row[2],row[3],row[6]] for row in rows])).hexdigest())
+    require(type(describe) is bool, "RCV_CHECKPOINT_MODE")
+    if describe:
+        require(revoked and not terminal, "RCV_CHECKPOINT_PARENT")
+        result["checkpoint"]=_local_checkpoint(rebuilt,rows,session,runtime,
+            pairing_id=pairing_id,session_id=session_id,contract_sha256=contract_sha256,
+            ceiling=ceiling,common=common)
+    return result
 
 def classify_closure(root, audit, *, setup_stop_verified, listener_drained):
     """Pure diagnostic for already verified local identity; no latch creation.

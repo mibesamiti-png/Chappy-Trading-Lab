@@ -258,3 +258,56 @@ class Rcv01Audit(unittest.TestCase):
     def test_pending_audit_never_emits_common_prefix_proof(self):
         self.tick(claim_only=True)
         self.assertNotIn("common_prefix_sha256",self.read())
+
+    def revoke_for_descriptor(self):
+        journal.latch_stop(self.root,self.pair,self.sid,wire.PROFILE,contract_sha256=self.contract)
+        self.io.once(self.root/cycles.REVOKED,{"session_sha256":audit._digest(self.f.session)})
+    def descriptor(self):
+        return audit.audit_prefix(self.root,self.runtime,pairing_id=self.pair,
+            session_id=self.sid,contract_sha256=self.contract,describe=True)
+    def test_checkpoint_after_fixed_result_binds_original_receipt_and_next_stage(self):
+        import hashlib
+        self.drive(stop_at_fixture=True)
+        self.revoke_for_descriptor()
+        before=self.bytes()
+        cp=self.descriptor()["checkpoint"]
+        self.assertEqual(cp["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(cp["next_step"]["stage"],"ANALYSIS")
+        self.assertEqual(cp["next_step"]["cycle"],1)
+        self.assertEqual(cp["saved_decisions"],4)
+        self.assertEqual(cp["saved_analyses"],0)
+        self.assertEqual(cp["fixed_result"]["receipt"]["seq"],self.seq)
+        rows,_=self.effects()
+        self.assertEqual(cp["fixed_result"]["receipt"]["result_sha256"],rows[-1][6])
+        for name,digest in cp["inheritable_records"].items():
+            self.assertEqual(digest,hashlib.sha256(before[name]).hexdigest())
+        self.assertNotIn(cycles.SESSION,cp["inheritable_records"])
+        self.assertNotIn(cycles.REVOKED,cp["inheritable_records"])
+        self.assertEqual(cp["budget_verification"],"REQUIRED")
+        self.assertEqual(self.descriptor()["checkpoint"],cp)
+        self.assertEqual(self.f.computations,1)
+        self.assertEqual(self.bytes(),before)
+    def test_checkpoint_before_compute_is_not_a_completed_result(self):
+        for _ in range(8):
+            out=self.tick()
+            if out["state"]=="NEED_DECISION":
+                self.tick(self.f.answer(out))
+                if out["request"]["stage"]=="REASSESS":break
+        self.revoke_for_descriptor()
+        before=self.bytes()
+        cp=self.descriptor()["checkpoint"]
+        self.assertEqual(cp["next_step"]["kind"],"FIXED_COMPUTATION")
+        self.assertIsNone(cp["fixed_result"])
+        self.assertEqual(self.f.computations,0)
+        self.assertEqual(self.bytes(),before)
+    def test_checkpoint_requires_revoked_nonterminal_parent(self):
+        self.tick()
+        before=self.bytes()
+        with self.assertRaisesRegex(ValueError,"RCV_CHECKPOINT_PARENT"):self.descriptor()
+        self.assertEqual(self.bytes(),before)
+        self.drive()
+        self.revoke_for_descriptor()
+        before=self.bytes()
+        with self.assertRaisesRegex(ValueError,"RCV_CHECKPOINT_PARENT"):self.descriptor()
+        self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,1)
