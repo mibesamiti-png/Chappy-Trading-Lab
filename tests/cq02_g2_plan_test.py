@@ -234,3 +234,71 @@ class Projection(unittest.TestCase):
                 self.assertEqual(f.computations,0)
             finally:f.doCleanups()
         print("CQ02_G2_RECEIVER PASS contention effect_mismatch authority_loss normal fixture_only",flush=True)
+
+
+    def test_dispatch_durable_replay_receipt_stop(self):
+        import threading
+        import cq02_g2_dispatch_candidate as dispatcher
+        f=fixture.SyntheticCycleTests(
+            "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp()
+        try:
+            rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+            (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
+            pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
+            journal.provision(f.root,pair,sid,40,profile=profile)
+            def snapshot():
+                return {name:(f.root/name).read_bytes() for name in planner.FILES
+                        if (f.root/name).exists()}
+            req=dict(capacity.request(1,None),v=2,profile_sha256=profile)
+            plan=planner.project(snapshot(),f.session,rt,req,now=101,
+                authorized=True,key=capacity.KEY)
+            lock=threading.Lock();cancel=threading.Event()
+            calls=[];revokes=[]
+            def transition(answer):
+                calls.append(answer)
+                return plan["result"]
+            def revoke():
+                revokes.append(True)
+                return True
+            args=dict(root=f.root,key=capacity.KEY,pairing=pair,session=f.session,
+                runtime=rt,now=lambda:101,pin=lambda:profile,authorized=lambda:True,
+                can_read=lambda:True,snapshot=snapshot,transition=transition,
+                mutation_lock=lock,cancel=cancel,revoke=revoke,
+                public_status=lambda:dict(state="NEED_DECISION",reason=None,completed_cycles=0),
+                app_version="CQ2_FIXTURE")
+            def exchange(request):
+                raw=codec.sign(request,"request",key=capacity.KEY)
+                reply=dispatcher.dispatch(raw,**args)
+                return codec.verify_response(reply,request,key=capacity.KEY,
+                    pairing_id=pair,session_id=sid)["body"]
+            self.assertEqual(exchange(req),plan["result"])
+            self.assertEqual(len(calls),1)
+            # All reads reopen SQLite. Duplicate IDs are rejected across
+            # a fresh process-local cancellation/dispatcher state.
+            args["cancel"]=threading.Event()
+            with self.assertRaisesRegex(ValueError,"STALE:REPLAY"):
+                exchange(req)
+            receipt=dict(req,op="receipt",seq=None,request_id="2"*32,
+                body=dict(seq=1,request_sha256=codec.request_digest(req)))
+            self.assertEqual(exchange(receipt)["result"],plan["result"])
+            status=dict(req,op="status",seq=None,request_id="3"*32,body={})
+            self.assertEqual(exchange(status)["next_seq"],2)
+            before=snapshot()
+            stop=dict(req,op="stop",seq=None,request_id="4"*32,body={})
+            with lock:
+                self.assertEqual(exchange(stop)["state"],"STOPPED")
+                self.assertTrue(args["cancel"].is_set())
+            self.assertEqual(len(revokes),1)
+            self.assertEqual(exchange(stop)["reason"],"STOP_REPLAY")
+            self.assertEqual(len(revokes),1)
+            args["cancel"]=threading.Event()
+            self.assertTrue(journal.stopped(f.root,pair,sid,profile))
+            self.assertEqual(exchange(dict(receipt,request_id="5"*32))["state"],"METADATA_ONLY")
+            self.assertEqual(exchange(dict(status,request_id="6"*32))["state"],"STOPPED")
+            self.assertEqual(exchange(dict(req,seq=2,request_id="7"*32))["state"],"STOPPED")
+            self.assertEqual(len(calls),1)
+            self.assertEqual(snapshot(),before)
+            self.assertEqual(f.computations,0)
+            print("CQ02_G4_DISPATCH PASS durable_replay receipt_metadata stop_busy_lock restart_latch fixture_only",flush=True)
+        finally:f.doCleanups()
