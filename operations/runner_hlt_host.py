@@ -112,6 +112,24 @@ class LocalCycleHost:
         self.lab_storage=(path,storage_allowed,expected_binding)
         self.lab_storage_state='PENDING'
 
+    def inspect_saved_lab_terminal(self):
+        """Local display only, even after expiry/revoke. No live authority grant."""
+        if self.lab_storage is None:
+            return "NOT_BOUND"
+        self.lab_storage_state="UNKNOWN"
+        try:
+            import runner_research_store as store
+            path,_,binding=self.lab_storage
+            if self.pairing_valid() is not True or not self._same_session():
+                return self.lab_storage_state
+            terminal=_read(self.root/'synthetic_cycle_terminal.local.json')
+            if not journal.local_terminal_matches(self.root,self.pairing_id,self.session_id,digest(terminal)):
+                return self.lab_storage_state
+            self.lab_storage_state=store.saved_terminal_status(path,self.session_id,terminal,expected_binding=binding)
+        except Exception:
+            pass
+        return self.lab_storage_state
+
     def recover_lab_terminal(self):
         """Restore only a committed receipt under the same still-live consent.
 

@@ -47,7 +47,12 @@ def provision(root, pairing_id, session_id, max_ticks):
 
 @contextmanager
 def _connection(root, *, write=False):
-    path = _path(root)
+    with _connection_path(_path(root),write=write) as db:
+        yield db
+
+
+@contextmanager
+def _connection_path(path, *, write=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or path.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
         raise ValueError('HLT_JOURNAL_FILE')
@@ -159,6 +164,38 @@ def status(root, pairing_id, session_id):
                     dict(seq=saved[-1][0], request_sha256=saved[-1][2]))
 
 
+def local_evidence_counts(root, pairing_id, session_id, terminal_digest=None):
+    """One bounded read-only journal observation, no receipt bodies returned."""
+    path=_path(root)
+    def clean():
+        return not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal"))
+    if not clean():
+        raise ValueError("HLT_EVIDENCE_JOURNAL_BUSY")
+    with _connection(root) as db:
+        ceiling,_,ledger=_inspect(db,pairing_id,session_id)
+        pending=bool(ledger and ledger[-1][3] is None)
+        result=dict(max_ticks=ceiling,mutations=len(ledger),
+                    committed=len(ledger)-int(pending),pending=pending,
+                    terminal_match=bool(ledger and not pending and terminal_digest is not None
+                        and ledger[-1][4]==terminal_digest))
+        if not clean():
+            raise ValueError("HLT_EVIDENCE_JOURNAL_BUSY")
+        return result
+
+
+def local_terminal_matches(root, pairing_id, session_id, terminal_digest):
+    """Local display verification only; no receipt disclosure or mutation."""
+    path=_path(root)
+    def no_sidecars():
+        return not any(os.path.lexists(str(path)+suffix) for suffix in ("-wal","-shm","-journal"))
+    if not _hex(terminal_digest,64) or not no_sidecars():
+        return False
+    with _connection(root) as db:
+        _,_,ledger=_inspect(db,pairing_id,session_id)
+        return bool(ledger and ledger[-1][3] is not None
+                    and ledger[-1][4]==terminal_digest and no_sidecars())
+
+
 def receipt(root, pairing_id, session_id, seq, request_sha256, *, can_read):
     """Read-only; exact binding, no result disclosure without current consent."""
     if not _count(seq) or not _hex(request_sha256, 64):
@@ -195,8 +232,18 @@ def accept_fresh(root, request, *, now):
             type(issued) is not int or not 1 <= issued <= 2**63-1 or
             abs(now-issued) > 60):
         return False
-    with _connection(root, write=True) as db:
-        _inspect(db, request['pairing_id'], request['session_id'])
+    return _reserve_fresh(root,request,now=now,connection=_connection,inspect=_inspect)
+
+
+def _reserve_fresh(root,request,*,now,connection,inspect):
+    # Trusted callers validate the signed envelope before reserving an ID.
+    # Keep validation here too so both versions use exactly the same rules.
+    rid,issued=request['request_id'],request['issued']
+    if (not _hex(rid,32) or type(now) is not int or now<1 or
+            type(issued) is not int or not 1<=issued<=2**63-1 or abs(now-issued)>60):
+        return False
+    with connection(root, write=True) as db:
+        inspect(db, request['pairing_id'], request['session_id'])
         rows = db.execute('SELECT last_clock FROM replay_clock').fetchall()
         if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] < 0:
             raise ValueError('HLT_REPLAY_CLOCK')
