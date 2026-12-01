@@ -335,6 +335,20 @@ class DesktopTests(unittest.TestCase):
         modules=ns['continuation_modules']()
         self.assertIn('runner_hlt_desktop',modules)
         self.assertIn('runner_hlt_pairing',modules)
+        self.assertFalse(any(name.startswith('runner_hlt_v2_') for name in modules))
+        with self.assertRaises(ValueError):ns['continuation_modules'](include_v2=1)
+        # Run with embedded modules, not imports from the checkout. No setup,
+        # file creation, socket bind or execution at load time.
+        with tempfile.TemporaryDirectory() as tmp:
+            before=list(Path(tmp).iterdir())
+            v2=ns['continuation_modules'](include_v2=True)
+            self.assertEqual(list(Path(tmp).iterdir()),before)
+        self.assertIs(v2['runner_hlt_v2_desktop'].pairing,v2['runner_hlt_v2_pairing'])
+        self.assertIs(v2['runner_hlt_v2_journal'].old,v2['runner_hlt_journal'])
+        self.assertIs(v2['runner_hlt_v2_host'].codec,v2['runner_hlt_v2_wire'])
+        self.assertIs(v2['runner_hlt_v2_control'].contract,v2['runner_hlt_v2_contract'])
+        self.assertIs(v2['runner_hlt_v2_records'].wire,v2['runner_hlt_v2_wire'])
+        self.assertEqual(set(v2),set(ns['CONTINUATION_SOURCES']))
         for name,raw in ns['CONTINUATION_SOURCES'].items():
             expected=source.parents[1]/(name+'.py')
             self.assertEqual(raw,expected.read_text(encoding='utf-8'))
