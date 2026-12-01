@@ -296,3 +296,69 @@ class ContractInterop(unittest.TestCase):
             finally:
                 life.begin_drain();life._drain.join(timeout=15)
                 self.assertTrue(life.drained())
+
+
+    def test_desktop_existing_consent_and_local_stop(self):
+        import threading
+        from types import SimpleNamespace
+        import runner_hlt_v2_desktop as desk
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_control as control
+        import runner_hlt_v2_journal as journal
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        from runner_job_controller import _once
+        from app import hlt_v2_client as client
+        import test_runner_zip_synthetic_cycles as fixture
+        import socket
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();root=base/desk.FOLDER;root.mkdir()
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            pair="a"*32;sid="b"*32;key=b"x"*32;token="fixture-owner"
+            record=dict(schema=2,app="Chappy-Trading-Lab",scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",
+                port=port,pairing_id=pair,session_id=sid,key_hex=key.hex(),profile_sha256=wire.PROFILE)
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            pairing.provision(root,record,approved=True,crypto=crypto)
+            control.provision(root,pair,sid,approved=True)
+            _once(root/desk.SETUP_CONSENT,desk.setup_record(record,token))
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,parquet_busy=False,
+                catalog_busy=False,folder_dialog=None,closing=False,saved_token=token,
+                token=SimpleNamespace(get=lambda:token),runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
+            with self.assertRaises(ValueError):link.start()
+            link.start(approved=True)
+            try:
+                self.assertTrue(link.blocks_update());self.assertTrue(owner.busy and owner.parquet_busy)
+                hs=Store(FileFixtureVault(base/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                p=Pairing(port,pair,sid,key)
+                c=hub.ControlClient(hs,p,transport=client.control_post,allowed=lambda:True,now=lambda:101)
+                b=c.setup("fixture")
+                with self.assertRaises((ValueError,OSError)):link.attach_existing(approved=True)
+                self.assertFalse((root/cycles.SESSION).exists())
+                self.assertFalse((root/journal.NAME).exists())
+                # Trusted artificial saved session and journal, not provisioned by the link.
+                session=dict(f.session,session_id=sid)
+                (root/cycles.SESSION).write_bytes(wire.canonical(session))
+                journal.provision(root,pair,sid,40,profile=wire.PROFILE,contract_sha256=b["contract_sha256"])
+                with self.assertRaises(ValueError):link.attach_existing(approved=True)
+                _once(root/desk.EXECUTION_CONSENT,desk.execution_record(record,session,b,token))
+                link.attach_existing(approved=True)
+                self.assertTrue(link.execution_allowed())
+                req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                    session_id=sid,request_id="1"*32,issued=101,op="tick",seq=1,body={"response":None})
+                result=client.validate_response(client.loopback_post(port,wire.sign(req,"request",key=key)),key,req)
+                self.assertEqual(result["state"],"NEED_DECISION")
+                self.assertEqual(f.computations,0)
+                link.control.connection.invalidate()
+                link.stop(approved=True)
+                self.assertTrue((root/cycles.REVOKED).exists())
+                self.assertFalse(link.execution_allowed())
+                print("CQ02_G4_DESKTOP_BINDING PASS existing_consent owner_gate real_tick local_stop_without_pin",flush=True)
+            finally:
+                link.shutdown()
+                link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update());self.assertFalse(owner.busy or owner.parquet_busy)
