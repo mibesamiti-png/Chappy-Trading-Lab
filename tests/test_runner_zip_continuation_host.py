@@ -35,10 +35,19 @@ class ContinuationHostTests(unittest.TestCase):
         for name,source in self.h['CONTINUATION_SOURCES'].items():
             self.assertEqual(source,(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8'))
         before=dict(sys.modules)
+        sources=set(self.h['CONTINUATION_SOURCES'])
+        v2={name for name in sources if name.startswith('runner_hlt_v2_')}
+        self.assertEqual(len(v2),13)
         modules=self.h['continuation_modules']()
-        self.assertEqual(set(modules),set(self.h['CONTINUATION_SOURCES']))
-        for name in modules:
+        self.assertEqual(set(modules),sources-v2)
+        for name in sources:
             self.assertIs(sys.modules.get(name),before.get(name))
+        full=self.h['continuation_modules'](include_v2=True)
+        self.assertEqual(set(full),sources)
+        for name in sources:
+            self.assertIs(sys.modules.get(name),before.get(name))
+        with self.assertRaisesRegex(ValueError,'HLT_VERSION_SELECTION'):
+            self.h['continuation_modules'](include_v2=1)
         result=subprocess.run([sys.executable,str(ROOT/'scripts/bundle_runner_continuation.py'),'--check'],
                               capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)

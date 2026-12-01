@@ -55,6 +55,100 @@ class DesktopTests(unittest.TestCase):
             time.sleep(.02);link.poll()
         self.assertFalse(link.blocks_update())
 
+    def test_local_evidence_partial_stop_is_immutable_and_safe(self):
+        import runner_hlt_journal as journal
+        from unittest.mock import patch
+        self.setup()
+        self.assertEqual(desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101),('NOT_FINAL',None))
+        record=pairing.load(self.root,self.vault)
+        req=dict(op='tick',seq=1,request_id='c'*32,pairing_id=record['pairing_id'],session_id=record['session_id'])
+        journal.claim(self.root,req,now=101,authorized=lambda:True)
+        cycles.revoke(self.root)
+        before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        link=self.link();link.poll()
+        self.assertFalse(link.blocks_update())
+        self.assertIn('ローカル証拠保存済み',link.status)
+        path=self.root/desktop.EVIDENCE
+        saved=path.read_bytes()
+        state,report=desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'REPLAY')
+        self.assertEqual((report['kind'],report['receipt'],report['runtime']),('PARTIAL_STOP','PENDING','UNKNOWN'))
+        self.assertIsNone(report['completed_cycles'])
+        self.assertNotIn(record['session_id'],str(report))
+        self.assertNotIn(record['key_hex'],str(report))
+        self.assertEqual(path.read_bytes(),saved)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file() and p.name in before})
+        self.assertEqual(self.f.computations,0)
+        with self.assertRaises(ValueError):
+            desktop.evidence_summary(dict(report,raw='secret-canary'))
+        # Corrupt evidence is never overwritten or silently repaired.
+        path.write_bytes(b'not json')
+        again=self.link();again.poll()
+        self.assertIn('ローカル証拠保存要確認',again.status)
+        self.assertEqual(path.read_bytes(),b'not json')
+
+    def test_local_evidence_selected_history_read_only(self):
+        self.setup()
+        first=self.root
+        cycles.revoke(first)
+        state,report=desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=101,read_only=True)
+        self.assertEqual((state,report),('MISSING',None))
+        self.assertFalse((first/desktop.EVIDENCE).exists())
+        state,report=desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'SAVED')
+        saved=(first/desktop.EVIDENCE).read_bytes()
+        second=desktop.provision_next(first,self.runtime,self.f.session['queue_record'],
+            self.owner.saved_token,now=102,approved=True,port=self.port(),vault_factory=self.vault).parent
+        self.assertEqual(desktop.evidence_roots(first),[first,second])
+        self.assertEqual(desktop.capture_final_evidence(first,first,self.vault,
+            version=self.runtime['VERSION'],now=103,read_only=True),('REPLAY',report))
+        self.assertEqual(desktop.capture_final_evidence(first,second,self.vault,
+            version=self.runtime['VERSION'],now=103,read_only=True),('MISSING',None))
+        self.assertEqual((first/desktop.EVIDENCE).read_bytes(),saved)
+        self.assertFalse((second/desktop.EVIDENCE).exists())
+        self.assertEqual(self.f.computations,0)
+
+    def test_local_evidence_write_failure_never_recomputes(self):
+        from unittest.mock import patch
+        self.setup()
+        cycles.revoke(self.root)
+        before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        with patch.object(desktop,'_once',side_effect=OSError('secret-canary')):
+            link=self.link();link.poll()
+            self.assertIn('ローカル証拠保存要確認',link.status)
+            self.assertNotIn('secret-canary',link.status)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()})
+        self.assertEqual(self.f.computations,0)
+
+    def test_lab_storage_capacity_refused_before_new_grant(self):
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        source=migration.PreflightTests('test_lab_owned_store_direct_pair_no_intermediate')
+        source.setUp();self.addCleanup(source.doCleanups)
+        outputs,data=source.output_pair()
+        path=self.root/'research_store.sqlite'
+        store.import_pair(source.path,outputs,path,approved=True,approved_artifacts=list(data))
+        terminal=dict(state='COMPLETE',completed_cycles=2,reason='FINITE_CYCLE_BUDGET',
+            scope=pairing.SCOPE,computation='SHARED_FIXED_FIXTURE_ONLY',
+            scientific_evaluation='NOT_PERFORMED',independent_review='UNVERIFIED',
+            research_access='LOCKED',holdout='LOCKED')
+        for i in range(14):
+            store.save_terminal(path,'%032x'%i,terminal,authorized=lambda:True)
+        self.assertEqual(store.store_binding(path,require_capacity=True),store.store_binding(path))
+        store.save_terminal(path,'%032x'%14,terminal,authorized=lambda:True)
+        before=path.read_bytes()
+        names=set(self.root.iterdir())
+        with self.assertRaisesRegex(Exception,'LAB_TERMINAL_LIMIT'):
+            desktop.provision_next(self.root,self.runtime,self.f.session['queue_record'],
+                self.owner.saved_token,now=100,approved=True,port=self.port(),
+                vault_factory=self.vault,storage_approved=True)
+        self.assertEqual(set(self.root.iterdir()),names)
+        self.assertEqual(path.read_bytes(),before)
+
     def test_opted_in_signed_cycle_automatically_saves_terminal(self):
         import hashlib,hmac,json,sqlite3,contextlib
         import runner_hlt_wire as wire
@@ -97,6 +191,10 @@ class DesktopTests(unittest.TestCase):
         link.poll()
         self.assertIn('研究DB保存済み',link.status)
         self.drain(link)
+        state,report=desktop.capture_final_evidence(self.root,self.root,self.vault,
+            version=self.runtime['VERSION'],now=101)
+        self.assertEqual(state,'REPLAY')
+        self.assertEqual((report['kind'],report['db_save'],report['completed_cycles']),('TERMINAL','SAVED',2))
 
     def test_terminal_restart_recovers_only_committed_receipt_without_tick(self):
         import contextlib,json,sqlite3
@@ -147,6 +245,28 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(),committed)
         self.assertEqual(self.f.computations,0)
         self.assertEqual(store.inspect_store(path,verify_artifacts=True),baseline)
+        # Revocation never turns an independently verified saved row into an unknown result.
+        restored.revoke_inactive(approved=True)
+        journal_bytes=(self.root/journal.NAME).read_bytes()
+        revoked=self.link();revoked.poll()
+        self.assertFalse(revoked.blocks_update())
+        self.assertIn('研究DB保存済み',revoked.status)
+        self.assertEqual(path.read_bytes(),committed)
+        self.assertEqual((self.root/journal.NAME).read_bytes(),journal_bytes)
+        self.assertEqual(self.f.computations,0)
+        # Sidecar or inconsistent terminal is unknown; no repair or replay.
+        side=Path(str(path)+'-journal');side.write_bytes(b'fixture')
+        unknown=self.link();unknown.poll()
+        self.assertIn('不明',unknown.status)
+        side.unlink()
+        terminal_file=self.root/'synthetic_cycle_terminal.local.json'
+        original=terminal_file.read_bytes()
+        terminal_file.write_text(json.dumps(dict(terminal,completed_cycles=1)),encoding='utf-8')
+        mismatch=self.link();mismatch.poll()
+        self.assertIn('不明',mismatch.status)
+        terminal_file.write_bytes(original)
+        self.assertEqual(path.read_bytes(),committed)
+        self.assertEqual((self.root/journal.NAME).read_bytes(),journal_bytes)
 
     def test_no_implicit_grant_explicit_setup_restore_close_and_persistent_stop(self):
         link=self.link();link.poll()
@@ -175,6 +295,23 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(last.blocks_update())
         self.assertIn('取消',last.status)
 
+    def test_occupied_port_is_reported_without_new_grant_or_retry(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            sock.listen(1)
+            desktop.provision(self.root,self.runtime,self.f.session['queue_record'],
+                self.owner.saved_token,now=100,approved=True,port=sock.getsockname()[1],
+                vault_factory=self.vault)
+            before={p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+            link=self.link();link.poll()
+            self.assertTrue(link.blocked)
+            self.assertIn('[PORT_BUSY]',link.status)
+            link.poll()
+            self.assertFalse(link.blocks_update())
+            self.assertEqual({p.name:p.read_bytes() for p in self.root.iterdir() if p.is_file()},before)
+            self.assertEqual(self.f.computations,0)
+
     def test_changed_auth_or_partial_setup_never_resets(self):
         desktop._once(self.root/desktop.SETUP,{'schema':1,'scope':pairing.SCOPE})
         link=self.link();link.poll()
@@ -198,6 +335,20 @@ class DesktopTests(unittest.TestCase):
         modules=ns['continuation_modules']()
         self.assertIn('runner_hlt_desktop',modules)
         self.assertIn('runner_hlt_pairing',modules)
+        self.assertFalse(any(name.startswith('runner_hlt_v2_') for name in modules))
+        with self.assertRaises(ValueError):ns['continuation_modules'](include_v2=1)
+        # Run with embedded modules, not imports from the checkout. No setup,
+        # file creation, socket bind or execution at load time.
+        with tempfile.TemporaryDirectory() as tmp:
+            before=list(Path(tmp).iterdir())
+            v2=ns['continuation_modules'](include_v2=True)
+            self.assertEqual(list(Path(tmp).iterdir()),before)
+        self.assertIs(v2['runner_hlt_v2_desktop'].pairing,v2['runner_hlt_v2_pairing'])
+        self.assertIs(v2['runner_hlt_v2_journal'].old,v2['runner_hlt_journal'])
+        self.assertIs(v2['runner_hlt_v2_host'].codec,v2['runner_hlt_v2_wire'])
+        self.assertIs(v2['runner_hlt_v2_control'].contract,v2['runner_hlt_v2_contract'])
+        self.assertIs(v2['runner_hlt_v2_records'].wire,v2['runner_hlt_v2_wire'])
+        self.assertEqual(set(v2),set(ns['CONTINUATION_SOURCES']))
         for name,raw in ns['CONTINUATION_SOURCES'].items():
             expected=source.parents[1]/(name+'.py')
             self.assertEqual(raw,expected.read_text(encoding='utf-8'))
@@ -559,3 +710,91 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.assertEqual((root/desktop.CONSENT).read_bytes(),consent)
         self.assertTrue((root/cycles.REVOKED).exists())
         self.assertEqual(journal.status(root,record['pairing_id'],record['session_id'])['next_seq'],3)
+
+
+class V2GuiActionTests(unittest.TestCase):
+    """Execute actual GUI methods with deterministic Tk/worker stand-ins."""
+    def test_late_queue_reply_after_stop_never_creates_consent(self):
+        import queue
+        source=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
+        tree=ast.parse(source.read_text(encoding='utf-8'))
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='DataDesktop')
+        methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in
+                 ('hlt_v2_settings','hlt_poll','update_tick','stop','close')]
+        callbacks=[];workers=[];calls=[]
+        class Worker:
+            def __init__(self,target,daemon):self.target=target
+            def start(self):workers.append(self.target)
+        ns=dict(os=os,Path=Path,queue=queue,threading=SimpleNamespace(Thread=Worker),
+            messagebox=SimpleNamespace(askyesnocancel=lambda *a,**k:True),
+            dual_api=lambda *a,**k:None,job_fetch=lambda api:{},plan_record=lambda q:{})
+        exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+        with tempfile.TemporaryDirectory() as tmp:
+            cancel=threading.Event()
+            state={'drained':False}
+            link=SimpleNamespace(root=Path(tmp),host=None,reserved=True,cancel=cancel,
+                control=SimpleNamespace(read_binding=lambda:{}),setup_allowed=lambda:not cancel.is_set(),
+                lifecycle=SimpleNamespace(drained=lambda:state['drained']),
+                blocks_update=lambda:True,authorize_execution=lambda *a,**k:calls.append('GRANT'),
+                attach_existing=lambda **k:calls.append('ATTACH'),status='fixture',
+                poll=lambda:calls.append('POLL'))
+            def stop(**kw):cancel.set();state['drained']=True
+            link.stop=stop
+            owner=SimpleNamespace(path=str(Path(tmp)/'existing.sqlite'),hlt_link=link,hlt_v2_selected=True,closing=False,
+                saved_token='fixture',token=SimpleNamespace(get=lambda:'fixture'),
+                hlt_modules={'runner_hlt_v2_desktop':SimpleNamespace(EXECUTION_CONSENT='consent.json')},
+                hlt_setup_prompt=False,root=SimpleNamespace(after=lambda _,cb:callbacks.append(cb)),
+                hlt_diagnostic=lambda code:calls.append(code),log=lambda s:None,
+                hlt_poll=lambda:None)
+            ns['hlt_v2_settings'](owner)
+            self.assertTrue(owner.hlt_v2_queue_pending)
+            self.assertTrue(owner.hlt_setup_prompt)
+            self.assertEqual(len(workers),1)
+            ns['stop'](owner)
+            ns['hlt_poll'](owner)
+            self.assertNotIn('POLL',calls)
+            self.assertFalse(ns['update_tick'](owner))
+            workers[0]()
+            callbacks[0]()
+            self.assertFalse(owner.hlt_v2_queue_pending)
+            self.assertFalse(owner.hlt_setup_prompt)
+            self.assertEqual(calls,['CHANGED'])
+            self.assertFalse((Path(tmp)/'consent.json').exists())
+            # A stopped setup cannot acquire consent even if the modal returns Yes.
+            ns['hlt_v2_settings'](owner)
+            self.assertEqual(len(workers),1)
+            self.assertFalse(owner.hlt_setup_prompt)
+            print('CQ02_G4_GUI_ACTION PASS late_queue_stop update_gate no_grant',flush=True)
+
+
+    def test_evidence_routes_explicit_version_no_activation(self):
+        source=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
+        tree=ast.parse(source.read_text(encoding='utf-8'))
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='DataDesktop')
+        methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in
+                 ('hlt_evidence_sources','hlt_evidence_read')]
+        calls=[]
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            old=SimpleNamespace(evidence_roots=lambda b:(b,),PairingVault=object(),
+                capture_final_evidence=lambda b,r,v,**kw:calls.append(('v1',kw['read_only'])) or ('REPLAY',{}))
+            new=SimpleNamespace(capture=lambda b,**kw:calls.append(('v2',kw['read_only'])) or ('REPLAY',{}))
+            ns=dict(Path=Path,os=os,time=time,VERSION='0.8.62',
+                continuation_modules=lambda **kw:calls.append(('load',kw)) or {'runner_hlt_v2_evidence':new})
+            exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+            owner=SimpleNamespace(path=str(base/'existing.sqlite'),hlt_modules={'runner_hlt_desktop':old},
+                hlt_v2_selected=False)
+            owner.hlt_evidence_sources=lambda:ns['hlt_evidence_sources'](owner)
+            self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v1',base)),('REPLAY',{}))
+            self.assertEqual(calls,[('v1',True)])
+            (base/'hlt_v2').mkdir()
+            self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),('v2',base/'hlt_v2')))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v2',base/'hlt_v2')),('REPLAY',{}))
+            self.assertEqual(calls[-2:],[('load',{'include_v2':True}),('v2',True)])
+            self.assertFalse(owner.hlt_v2_selected)
+            self.assertEqual(set(owner.hlt_modules),{'runner_hlt_desktop'})
+            self.assertEqual(list((base/'hlt_v2').iterdir()),[])
+            with self.assertRaises(ValueError):
+                ns['hlt_evidence_read'](owner,('v2',base/'other'))
+            print('CQ02_G4_EVIDENCE_GUI PASS explicit_version readonly_default no_activation',flush=True)
