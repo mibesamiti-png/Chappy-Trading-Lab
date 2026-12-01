@@ -401,3 +401,55 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("CQ02_G4_DESKTOP_RESTORE PASS same_port fresh_proof persisted_consent tick_preserved durable_stop no_regrant",flush=True)
+
+
+    def test_inactive_owner_stop_without_current_token(self):
+        import threading
+        from types import SimpleNamespace
+        import runner_hlt_v2_desktop as desk
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_journal as journal
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        import test_runner_zip_synthetic_cycles as fixture
+        from runner_job_controller import _once
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();root=base/desk.FOLDER
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,
+                parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+                saved_token="fixture-owner",token=SimpleNamespace(get=lambda:owner.saved_token),
+                runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            desk.prepare_setup(owner,approved=True,crypto=crypto)
+            record=pairing.load(root,crypto=crypto)
+            session=dict(f.session,session_id=record["session_id"])
+            # Artificial pre-existing local session; no listener or peer proof.
+            (root/cycles.SESSION).write_bytes(wire.canonical(session))
+            source=(root/cycles.SESSION).read_bytes()
+            owner.saved_token=""
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,
+                crypto=crypto,auto_restore=True)
+            with self.assertRaises(ValueError):link.revoke_inactive()
+            self.assertFalse((root/desk.SETUP_STOP).exists())
+            owner.busy=True
+            with self.assertRaises(ValueError):link.revoke_inactive(approved=True)
+            owner.busy=False
+            link.revoke_inactive(approved=True)
+            self.assertTrue((root/desk.SETUP_STOP).exists())
+            self.assertTrue((root/cycles.REVOKED).exists())
+            self.assertEqual((root/cycles.SESSION).read_bytes(),source)
+            self.assertFalse((root/journal.NAME).exists())
+            self.assertFalse((root/desk.EXECUTION_CONSENT).exists())
+            before={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            link.revoke_inactive(approved=True)
+            owner.saved_token="fixture-owner"
+            reopened=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                crypto=crypto,auto_restore=True)
+            reopened.poll()
+            self.assertIsNone(reopened.lifecycle)
+            self.assertTrue(reopened.blocked)
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("CQ02_G4_INACTIVE_STOP PASS no_current_token no_listener immutable_session no_regrant",flush=True)

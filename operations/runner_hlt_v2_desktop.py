@@ -259,6 +259,44 @@ class DesktopBinding:
         except FileExistsError:require(self.io.read(path)==value,"UNCERTAIN_COMMIT:REVOCATION")
         return self.host is None or not self.host._args["mutation_lock"].locked()
 
+    def revoke_inactive(self,*,approved=False):
+        """Owner-only permanent stop without a listener or fresh peer proof.
+
+        Revocation reduces authority; a changed GitHub token must not prevent
+        it. Verify protected identity and immutable setup binding, not a new
+        token. Never provision or repair a partial setup.
+        """
+        require(approved is True and self.idle() and not self.blocks_update(),
+                "UNAUTHORIZED:DESKTOP_STOP")
+        lock=self.owner.runner_execution_lock
+        require(lock.acquire(blocking=False),"STALE:DESKTOP_BUSY")
+        try:
+            require(self.idle() and not self.blocks_update(),"STALE:DESKTOP_BUSY")
+            self.cancel.set();self.blocked=True
+            root=_directory(self.root)
+            record=pairing.load(root,crypto=self.crypto)
+            require(record is not None,"STALE:DESKTOP_SETUP")
+            saved=_read(root/SETUP_CONSENT)
+            expected=setup_record(record,"revocation-check-only")
+            expected["auth_sha256"]=saved.get("auth_sha256")
+            require(wire._hex(expected["auth_sha256"],64) and saved==expected,
+                    "PROFILE_MISMATCH:SETUP_CONSENT")
+            value=dict(schema=2,pairing_id=record["pairing_id"],session_id=record["session_id"])
+            # Latch setup stop first. Even if the session is damaged, no
+            # subsequent startup may reactivate it.
+            try:_once(root/SETUP_STOP,value)
+            except FileExistsError:require(_read(root/SETUP_STOP)==value,"UNCERTAIN_COMMIT:SETUP_STOP")
+            self.record=record
+            if os.path.lexists(root/cycles.SESSION):
+                self.io=RecordIO(root)
+                self.session=self.io.read(root/cycles.SESSION)
+                require(self.session.get("session_id")==record["session_id"]
+                    and self.session.get("scope")==pairing.legacy.SCOPE,
+                    "PROFILE_MISMATCH:DESKTOP_SESSION")
+                self.revoke()
+            self.status='v2 取消済み / 保存結果保持'
+        finally:lock.release()
+
     def stop(self,*,approved=False):
         require(approved is True,"UNAUTHORIZED:DESKTOP_STOP")
         self.cancel.set()
