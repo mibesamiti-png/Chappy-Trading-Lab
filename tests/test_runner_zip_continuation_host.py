@@ -138,3 +138,86 @@ class ContinuationHostTests(unittest.TestCase):
         owner.saved_token='restored';owner.busy=True
         owner.auto_remote_poll()
         self.assertEqual(len(self.f.comments),27)
+
+
+class V2FreshTrialRootTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base=Path(self.tmp.name).resolve()
+        sys.path.insert(0,str(ROOT/'operations'))
+        self.addCleanup(sys.path.remove,str(ROOT/'operations'))
+        import runner_hlt_v2_trials as trials
+        self.t=trials
+        self.crypto=lambda data,protect:data
+        self.owner=SimpleNamespace(path=str(self.base/'jobs.sqlite3'),busy=False,resident=False,
+            parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+            saved_token='artificial-auth',token=SimpleNamespace(get=lambda:'artificial-auth'),
+            runner_execution_lock=threading.Lock())
+
+    def setup_closed(self):
+        t=self.t
+        root=t.desktop.prepare_setup(self.owner,approved=True,crypto=self.crypto).parent
+        rec=t.pairing.load(root,crypto=self.crypto)
+        from runner_job_controller import _once
+        _once(root/t.desktop.SETUP_STOP,dict(schema=2,pairing_id=rec['pairing_id'],
+            session_id=rec['session_id']))
+        return root
+
+    def allocate(self,**kw):
+        with self.owner.runner_execution_lock:
+            return self.t.allocate_next(self.base,crypto=self.crypto,**kw)
+
+    def snapshot(self,root):
+        return {str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+    def test_v2_canceled_setup_reserves_fresh_root_without_old_writes(self):
+        root=self.setup_closed()
+        before=self.snapshot(root)
+        self.assertEqual(self.t.previous_closed(root,crypto=self.crypto),'SETUP_ONLY_CLOSED')
+        new=self.allocate(approved=True,drained=True)
+        self.assertEqual(new,self.base/self.t.TRIALS/'trial-01')
+        self.assertEqual(self.t.current_root(self.base),new)
+        self.assertEqual(self.t.roots(self.base),(root,new))
+        self.assertEqual(self.snapshot(root),before)
+        self.assertEqual(list(new.iterdir()),[])
+        with self.assertRaises((ValueError,OSError)):
+            self.allocate(approved=True,drained=True)
+        self.assertEqual(self.snapshot(root),before)
+
+    def test_v2_no_implicit_approval_or_undrained_allocation(self):
+        root=self.setup_closed()
+        before=self.snapshot(root)
+        for kwargs in (dict(approved=False,drained=True),dict(approved=True,drained=False)):
+            with self.assertRaisesRegex(ValueError,'V2_TRIAL_APPROVAL'):
+                self.allocate(**kwargs)
+        self.assertFalse((self.base/self.t.TRIALS).exists())
+        self.assertEqual(self.snapshot(root),before)
+
+    def test_v2_active_corrupt_stop_and_partial_execution_refused(self):
+        root=self.setup_closed()
+        stop=root/self.t.desktop.SETUP_STOP
+        saved=stop.read_bytes()
+        stop.unlink()
+        with self.assertRaises((ValueError,OSError)):
+            self.allocate(approved=True,drained=True)
+        stop.write_bytes(b'{}')
+        with self.assertRaises(ValueError):
+            self.allocate(approved=True,drained=True)
+        stop.write_bytes(saved)
+        (root/self.t.desktop.EXECUTION_CLAIM).write_bytes(b'{}')
+        before=self.snapshot(root)
+        with self.assertRaisesRegex(ValueError,'V2_PREVIOUS_PARTIAL_EXECUTION'):
+            self.allocate(approved=True,drained=True)
+        self.assertFalse((self.base/self.t.TRIALS).exists())
+        self.assertEqual(self.snapshot(root),before)
+
+    def test_v2_gap_in_trial_index_never_falls_back(self):
+        self.setup_closed()
+        parent=self.base/self.t.TRIALS
+        parent.mkdir()
+        (parent/'trial-02').mkdir()
+        with self.assertRaisesRegex(ValueError,'V2_TRIAL_INDEX'):
+            self.t.current_root(self.base)
+
