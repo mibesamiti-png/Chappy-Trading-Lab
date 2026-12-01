@@ -190,6 +190,103 @@ print("HLT_DESKTOP_START_PASS")
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('HLT_DESKTOP_START_PASS',result.stdout)
 
+    def test_packaged_v2_canceled_setup_fresh_trial_and_restart(self):
+        import subprocess,sys
+        code=r'''import sys,tempfile,os,tkinter as tk
+from pathlib import Path
+from importlib.machinery import SourceFileLoader
+from unittest.mock import patch
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+module=SourceFileLoader("packaged_v2_fresh",sys.argv[1]).load_module()
+# Windows exercises real DPAPI; Linux uses an artificial identity codec only.
+def fixture_crypto(data,protect):
+    return data
+real_modules=module.continuation_modules
+def load_modules(*,include_v2=False):
+    mods=real_modules(include_v2=include_v2)
+    if include_v2 and os.name!='nt':
+        desk=mods['runner_hlt_v2_desktop']
+        prepare=desk.prepare_setup
+        bind=desk.DesktopBinding
+        capture=mods['runner_hlt_v2_evidence'].capture
+        def setup(*a,**kw):
+            kw.setdefault('crypto',fixture_crypto)
+            return prepare(*a,**kw)
+        def binding(*a,**kw):
+            kw.setdefault('crypto',fixture_crypto)
+            return bind(*a,**kw)
+        def evidence(*a,**kw):
+            kw.setdefault('crypto',fixture_crypto)
+            return capture(*a,**kw)
+        desk.prepare_setup=setup
+        desk.DesktopBinding=binding
+        mods['runner_hlt_v2_evidence'].capture=evidence
+    return mods
+module.continuation_modules=load_modules
+
+def snapshot(root):
+    return {str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()}
+def launch(base):
+    root=tk.Tk();root.withdraw()
+    app=module.DataDesktop(root,base/'jobs.sqlite3')
+    for cb in root.tk.splitlist(root.tk.call('after','info')):
+        root.after_cancel(cb)
+    return root,app
+
+with tempfile.TemporaryDirectory() as tmp:
+    base=Path(tmp).resolve()
+    root,app=launch(base)
+    token='artificial-v2-setup'
+    app.saved_token=token;app.token.set(token)
+    with patch.object(module.messagebox,'askyesnocancel',return_value=True) as ask:
+        app.hlt_settings()
+        assert ask.call_args.args[0]=='Hub通信方式'
+    assert app.hlt_v2_selected
+    desk=app.hlt_modules['runner_hlt_v2_desktop']
+    pairing=app.hlt_modules['runner_hlt_v2_pairing']
+    kwargs={} if os.name=='nt' else {'crypto':fixture_crypto}
+    first=app.hlt_link.root
+    original=pairing.load(first,**kwargs)
+    assert first==base/'hlt_v2' and not app.hlt_link.blocks_update()
+    with patch.object(module.messagebox,'askyesno',return_value=True) as ask:
+        app.hlt_settings()
+        assert ask.call_args.args[0]=='Hub v2 保存済み許可の取消'
+    assert (first/desk.SETUP_STOP).exists()
+    before=snapshot(first)
+    with patch.object(module.messagebox,'askyesno',return_value=False) as ask:
+        app.hlt_settings()
+        assert ask.call_args.args[0]=='Hub v2 新規接続試行'
+    assert app.hlt_link.root==first and snapshot(first)==before
+    assert not (base/'hlt_v2_trials').exists()
+    with patch.object(module.messagebox,'askyesno',return_value=True) as ask:
+        app.hlt_settings()
+        assert ask.call_args.args[0]=='Hub v2 新規接続試行'
+    second=app.hlt_link.root
+    assert second==base/'hlt_v2_trials'/'trial-01',app.hlt_link.status
+    new=pairing.load(second,**kwargs)
+    assert all(new[k]!=original[k] for k in ('pairing_id','session_id','key_hex'))
+    assert not (second/desk.EXECUTION_CONSENT).exists()
+    assert not (second/desk.cycles.SESSION).exists()
+    assert not app.hlt_link.blocks_update()
+    assert snapshot(first)==before
+    assert app.hlt_evidence_sources()==(('v2',first),('v2',second))
+    assert app.hlt_evidence_read(('v2',first))==('NOT_FINAL',None)
+    app.hlt_copy_pairing_path()
+    assert root.clipboard_get()==str(second/pairing.NAME)
+    root.destroy()
+    root,app=launch(base)
+    assert app.hlt_v2_selected and app.hlt_link.root==second
+    assert app.hlt_evidence_sources()==(('v2',first),('v2',second))
+    assert snapshot(first)==before and not app.hlt_link.blocks_update()
+    assert not (second/desk.EXECUTION_CONSENT).exists()
+    root.destroy()
+print('V2_GUI_FRESH_TRIAL_PASS')
+'''
+        result=subprocess.run([sys.executable,'-c',code,str(SOURCE)],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('V2_GUI_FRESH_TRIAL_PASS',result.stdout)
+
     def test_packaged_hlt_update_and_close_boundary(self):
         import subprocess,sys
         code=r'''import sys,tempfile,tkinter as tk,threading,time,json
