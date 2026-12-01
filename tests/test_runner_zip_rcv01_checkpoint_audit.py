@@ -370,6 +370,43 @@ class Rcv01Audit(unittest.TestCase):
                 self.assertLessEqual(cut+len(resumed),40)
                 self.assertEqual(frozen,{n:hashlib.sha256(memory[n]).hexdigest() for n in inherited})
                 self.assertNotIn(cycles.REVOKED,memory)
+        # The released Hub work loop begins from its own empty journal.
+        # At NEED_DECISION boundaries it first requests the same question
+        # with no response. This creates one extra transport mutation but
+        # no new logical effect or AI decision. Account for the extra tick.
+        repeated_questions=0
+        for cut in range(1,len(results)):
+            if results[cut-1]["state"]!="NEED_DECISION":continue
+            with self.subTest(fresh_question_at=cut):
+                repeated_questions+=1
+                memory=dict(logical(states[cut]),**{cycles.SESSION:wire.canonical(child)})
+                step,after=run_projection(memory,child,"c"*32,None,1)
+                self.assertEqual(step["result"],results[cut-1])
+                self.assertEqual(step["writes"],())
+                self.assertEqual(step["compute_intents"],())
+                self.assertEqual(after,memory)
+                remaining_exact=len(results)-cut
+                # Original exact remaining allowance is insufficient for
+                # an additional question acquisition; do not hide the cost.
+                answer=self.f.answer(step["result"])
+                resumed=[]
+                intents=0
+                for child_seq in range(2,40-cut+1):
+                    step,memory=run_projection(memory,child,"c"*32,answer,child_seq)
+                    result=step["result"]
+                    resumed.append(result)
+                    intents+=len(step["compute_intents"])
+                    if result["state"] in ("COMPLETE","STOPPED"):break
+                    answer=self.f.answer(result) if result["state"]=="NEED_DECISION" else None
+                self.assertEqual(resumed,results[cut:])
+                self.assertEqual(logical(memory),logical(states[-1]))
+                self.assertEqual(compute_counts[cut]+intents,1)
+                actual_child_ticks=1+len(resumed)
+                self.assertEqual(actual_child_ticks,remaining_exact+1)
+                self.assertGreater(actual_child_ticks,remaining_exact)
+                self.assertLessEqual(cut+actual_child_ticks,40)
+        self.assertEqual(repeated_questions,8)
+        print("RCV01_FRESH_QUESTION PASS 8 boundaries one additional charged tick no duplicate logical effect",flush=True)
         self.assertEqual(self.f.computations,0)
         self.assertEqual(self.bytes(),original)
         print("RCV01_PURE_CONTINUATION PASS 17 boundaries logical equality single projected compute no real compute no writes",flush=True)
