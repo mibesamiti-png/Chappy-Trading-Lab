@@ -25,7 +25,8 @@ def dispatch(raw,*,root,key,pairing,session,runtime,now,pin,authorized,
         # touching SQLite or the research mutation lock. No research grant.
         cancel.set()
         try:
-            fresh=journal.accept_fresh(root,req,now=now())
+            if not journal.accept_fresh(root,req,now=now()):
+                return signed(dict(state="STOP_PENDING",reason="STOP_REPLAY"))
             journal.latch_stop(root,pairing,sid,profile)
             done=revoke() is True
             return signed(dict(state="STOPPED" if done else "STOP_PENDING",
