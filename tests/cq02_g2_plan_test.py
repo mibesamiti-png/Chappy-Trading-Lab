@@ -29,19 +29,9 @@ class Projection(unittest.TestCase):
                 return original_compute()
             f.s["pilot_compare"]=compute
             (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
-            def snapshot():
-                return {name:(f.root/name).read_bytes() for name in planner.FILES
-                        if (f.root/name).exists()}
-            def read(path):
-                return codec.decode(path.read_bytes())
-            def once(path,value):
-                raw=codec.canonical(value)
-                if len(raw)>codec.LIMIT:raise ValueError("CAPACITY:RECORD")
-                with path.open("xb") as stream:
-                    stream.write(raw);stream.flush();os.fsync(stream.fileno())
-            io=types.SimpleNamespace(directory=cycles._directory,read=read,once=once,
-                exists=os.path.lexists,mkdir=lambda path:path.mkdir(exist_ok=True),
-                encode_decision=lambda obj:json.dumps(obj,ensure_ascii=False))
+            from runner_hlt_v2_records import RecordIO
+            io=RecordIO(f.root)
+            snapshot=io.snapshot
             def tick(*args,**kwargs):
                 return cycles.tick(*args,**kwargs,record_io=io)
             key=capacity.KEY

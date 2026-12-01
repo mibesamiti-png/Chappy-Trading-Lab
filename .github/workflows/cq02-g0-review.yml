@@ -22,7 +22,7 @@ jobs:
         with:
           path: hub
           repository: mibesamiti-png/Chappy-Hub
-          ref: 410dfe0358bb5d7a14535b07f85d537bda899bff
+          ref: 98e36acef50e319633c9c4251a7816edf5d70e2d
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:

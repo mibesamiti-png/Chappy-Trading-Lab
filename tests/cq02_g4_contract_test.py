@@ -133,3 +133,45 @@ class ContractInterop(unittest.TestCase):
                 self.assertFalse(lifecycle.blocks_update())
             self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256='c'*64))
             print('CQ02_G4_LIFECYCLE PASS existing_drain update_gate durable_stop fixture_only',flush=True)
+
+
+    def test_protected_pairing_format_and_record_paths(self):
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_records as records
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            value=dict(schema=2,app="Chappy-Trading-Lab",scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",
+                port=47831,pairing_id="a"*32,session_id="b"*32,key_hex="78"*32,profile_sha256=wire.PROFILE)
+            # Reversible test double only, never a production encryption fallback.
+            def crypto(data,protect):
+                if protect:return b"FIXTURE:"+data[::-1]
+                if not data.startswith(b"FIXTURE:"):raise ValueError()
+                return data[8:][::-1]
+            with self.assertRaisesRegex(ValueError,"UNAUTHORIZED"):
+                pairing.provision(root,value,crypto=crypto)
+            self.assertEqual(list(root.iterdir()),[])
+            path=pairing.provision(root,value,approved=True,crypto=crypto)
+            self.assertEqual(path.name,client.PAIRING_FILENAME)
+            result=client.import_protected_pairing(path,unprotect=lambda raw:crypto(raw,False))
+            self.assertEqual((result.pairing_id,result.session_id,result.key),
+                             (value["pairing_id"],value["session_id"],b"x"*32))
+            self.assertEqual(pairing.load(root,crypto=crypto),value)
+            self.assertEqual(list(root.iterdir()),[path])
+            before=path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                pairing.provision(root,value,approved=True,crypto=crypto)
+            self.assertEqual(path.read_bytes(),before)
+            io=records.RecordIO(root)
+            self.assertEqual(io.snapshot(),{})
+            with self.assertRaises(ValueError):io.once(root/"arbitrary.json",{})
+            with self.assertRaises(ValueError):io.read(root/".."/cycles.SESSION)
+            io.once(root/cycles.SESSION,dict(text="判"*1000))
+            self.assertEqual(io.read(root/cycles.SESSION),dict(text="判"*1000))
+            with self.assertRaises(FileExistsError):io.once(root/cycles.SESSION,{})
+            with self.assertRaises(ValueError):io.once(root/cycles.REVOKED,dict(text="a"*65536))
+            self.assertFalse((root/cycles.REVOKED).exists())
+            self.assertEqual(io.snapshot()[cycles.SESSION],wire.canonical(dict(text="判"*1000)))
+            print("CQ02_G4_RECORD_PAIRING PASS bounded_immutable_records hub_schema2 fixture_crypto no_grant",flush=True)
