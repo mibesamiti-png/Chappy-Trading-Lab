@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0,os.environ["CQ_HUB_ROOT"])
+sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"operations"), os.environ["CQ_HUB_ROOT"]]
 import cq02_g4_contract_candidate as lab
 from app import hlt_v2_contract as hub
 from app import hlt_v2_codec as hub_codec
