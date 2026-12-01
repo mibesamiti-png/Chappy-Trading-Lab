@@ -13,6 +13,8 @@ on:
       - 'tests/test_runner_zip_synthetic_cycles.py'
       - 'scripts/bundle_runner_continuation.py'
       - 'tests/test_runner_zip_continuation_host.py'
+      - 'operations/runner_rcv01_checkpoint_audit.py'
+      - 'tests/test_runner_zip_rcv01_checkpoint_audit.py'
       - 'tests/test_runner_zip_continuation_runtime.py'
       - 'operations/runner_dist/START_GUI.pyw'
       - 'tests/test_runner_zip_registration.py'
