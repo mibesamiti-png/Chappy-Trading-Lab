@@ -473,11 +473,38 @@ class ContractInterop(unittest.TestCase):
         import threading
         import socket
         from types import SimpleNamespace
-        import runner_hlt_v2_desktop as desk
-        import runner_hlt_v2_pairing as pairing
-        import runner_hlt_v2_wire as wire
-        import runner_hlt_v2_evidence as evidence
-        import runner_research_store as store
+        import ast
+        import hashlib
+        import json
+        # Use the actual reviewed source embedded in the distributed file.
+        # No imported development adapter may stand in for the installed code.
+        root_dir=Path(__file__).resolve().parents[1]
+        source=root_dir/"operations/runner_dist/START_GUI.pyw"
+        manifest=json.loads((root_dir/"operations/runner_release.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),manifest["files"]["START_GUI.pyw"])
+        tree=ast.parse(source.read_text(encoding="utf-8"))
+        nodes=[n for n in tree.body if
+            (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules") or
+            (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
+                t.id=="CONTINUATION_SOURCES" for t in n.targets))]
+        ns={}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),"exec"),ns)
+        modules=ns["continuation_modules"](include_v2=True)
+        desk=modules["runner_hlt_v2_desktop"]
+        pairing=modules["runner_hlt_v2_pairing"]
+        wire=modules["runner_hlt_v2_wire"]
+        evidence=modules["runner_hlt_v2_evidence"]
+        store=modules["runner_research_store"]
+        journal=modules["runner_hlt_v2_journal"]
+        cycles=modules["runner_synthetic_cycles"]
+        self.assertIs(evidence.desktop,desk)
+        self.assertIs(evidence.journal,journal)
+        self.assertIs(evidence.store,store)
+        self.assertIs(desk.cycles,cycles)
+        self.assertIs(desk.pairing,pairing)
+        self.assertIs(desk.wire,wire)
+        self.assertIsNot(desk,sys.modules.get("runner_hlt_v2_desktop"))
+        self.assertIsNot(store,sys.modules.get("runner_research_store"))
         import test_runner_migration_preflight as migration
         import test_runner_zip_synthetic_cycles as fixture
         from app import hlt_v2_client as client
@@ -527,8 +554,6 @@ class ContractInterop(unittest.TestCase):
                 # Close at the durable receipt / before DB save boundary.
                 # Do not finalize an opted-in terminal as permanently unsaved
                 # while its original execution consent can still recover.
-                import runner_hlt_v2_journal as journal
-                import runner_synthetic_cycles as cycles
                 names=(desk.EXECUTION_CLAIM,desk.EXECUTION_CONSENT,evidence.STORAGE,
                        cycles.SESSION,journal.NAME)
                 preserved={n:(root/n).read_bytes() for n in names}
@@ -592,3 +617,4 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(db.read_bytes(),saved)
             self.assertEqual(f.computations,1)
             print("CQ02_G4_DESKTOP_STORAGE PASS opt_in actual_http terminal auto_save drained_evidence no_recompute",flush=True)
+            print("CQ02_INSTALLED_LAB PASS manifest_bound embedded_desktop embedded_evidence embedded_db actual_http 2cycles restart_no_regrant",flush=True)
