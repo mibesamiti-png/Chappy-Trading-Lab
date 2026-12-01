@@ -134,6 +134,11 @@ def capture(base,*,version,now,read_only=False,crypto=pairing._crypto):
             if baseline is not None:
                 db_save=store.saved_terminal_status(_directory(base)/"research_store.sqlite",
                     sid,terminal,expected_binding=baseline)
+                # A recoverable opted-in DB save must not be frozen as final
+                # evidence by manual capture or a different desktop process.
+                # After durable revoke/expiry there is no such recovery.
+                if authority=="ACTIVE_AT_CAPTURE" and db_save!="SAVED":
+                    return None
             kind="TERMINAL";runtime=terminal["state"];done=terminal["completed_cycles"]
         else:
             if authority=="ACTIVE_AT_CAPTURE":return None

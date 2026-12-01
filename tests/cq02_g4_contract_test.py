@@ -536,7 +536,12 @@ class ContractInterop(unittest.TestCase):
                 link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
                 self.assertFalse(link.blocks_update())
                 self.assertFalse((root/evidence.NAME).exists())
+                with owner.runner_execution_lock:
+                    self.assertEqual(evidence.capture(base,version="0.8.62",now=102,crypto=crypto),
+                                     ("NOT_FINAL",None))
+                self.assertFalse((root/evidence.NAME).exists())
                 self.assertEqual(db.read_bytes(),prior_db)
+                print("CQ02_G4_EVIDENCE_DEFER PASS manual_capture_preserves_pending_storage_recovery",flush=True)
                 link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
                     crypto=crypto,auto_restore=True)
                 link.poll()
