@@ -116,8 +116,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 def changed(*a,**k):
                     app.busy=True
                     return True
-                with patch.object(module.messagebox,'askyesno',side_effect=changed):
+                # First exercise a state change during the protocol-choice
+                # dialog. It must not reach either setup or legacy consent.
+                with patch.object(module.messagebox,'askyesnocancel',side_effect=changed) as choice, \
+                     patch.object(module.messagebox,'askyesno',side_effect=AssertionError('unexpected consent')) as consent:
                     app.hlt_settings()
+                    choice.assert_called_once()
+                    consent.assert_not_called()
+                assert '[CHANGED]' in logs[-1],logs
+                assert not app.hlt_setup_prompt
+                assert not app.hlt_v2_selected
+                assert not (base/'hlt_v2').exists()
+                app.busy=False
+                # Explicitly choose legacy, then change state at its consent
+                # dialog. Preserve the original regression assertion.
+                with patch.object(module.messagebox,'askyesnocancel',return_value=False) as choice, \
+                     patch.object(module.messagebox,'askyesno',side_effect=changed) as consent:
+                    app.hlt_settings()
+                    choice.assert_called_once()
+                    consent.assert_called_once()
                 assert '[CHANGED]' in logs[-1],logs
                 assert not app.hlt_setup_prompt
                 app.busy=False
