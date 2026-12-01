@@ -47,6 +47,8 @@ def quota(value):
         and integer(value["tokens_used"],0,2**63-1)
         and type(value["unknown_liability"]) is bool,"RCV_MANIFEST_QUOTA")
     require(not value["unknown_liability"],"RCV_MANIFEST_UNKNOWN_LIABILITY")
+    require(value["policy"]!="STRICT_PRE_SEND_TOTAL" or value["tokens_used"]<=value["tokens_limit"],
+        "RCV_MANIFEST_STRICT_OVERSHOOT")
     # Reported threshold may have been exceeded by the final response.
     return {name:max(0,value[name+"_limit"]-value[name+"_used"])
             for name in ("mutations","judgments","tokens")}
@@ -138,3 +140,23 @@ def child_authorization(evidence, child, *, consent_sha256, issued, expires,
         checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V1",evidence),
         child=c,consent_sha256=consent_sha256,issued=issued,expires=expires,
         allowances=dict(allowances),authority="NOT_ESTABLISHED")
+
+def fixture_claim_record(rows, evidence, child, **kwargs):
+    """Pure offline HOLD record matching Hub fixture, not durable authority.
+
+    Caller owns transaction and storage. Never releases a consumed parent.
+    No production registry, no effect/import, no consent granted here.
+    """
+    require(type(rows) is dict and len(rows)<=40,"RCV_FIXTURE_CLAIMS")
+    for key,row in rows.items():
+        require(wire._hex(key,64) and exact(row,"schema state parent_use_sha256 child_candidate_sha256 record_sha256")
+            and type(row["schema"]) is int and row["schema"]==1
+            and row["state"]=="HOLD_REVIEW" and row["parent_use_sha256"]==key
+            and wire._hex(row["child_candidate_sha256"],64)
+            and row["record_sha256"]==digest("RCV01-FIXTURE-CLAIM-V1",
+                {k:v for k,v in row.items() if k!="record_sha256"}),"RCV_FIXTURE_CLAIMS")
+    candidate=child_authorization(evidence,child,consumed_parent_ids=frozenset(rows),**kwargs)
+    row=dict(schema=1,state="HOLD_REVIEW",parent_use_sha256=candidate["parent_use_sha256"],
+        child_candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V1",candidate))
+    row["record_sha256"]=digest("RCV01-FIXTURE-CLAIM-V1",row)
+    return row

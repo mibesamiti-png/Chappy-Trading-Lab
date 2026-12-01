@@ -84,3 +84,45 @@ class RcvManifest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_EVIDENCE_VALUES"):
                 self.child_auth(dict(e,**changed))
         self.assertEqual(self.child_auth(e)["authority"],"NOT_ESTABLISHED")
+
+    def test_strict_overshoot_is_invalid_not_reported_threshold(self):
+        with self.assertRaisesRegex(ValueError,"STRICT_OVERSHOOT"):
+            self.evidence(policy="STRICT_PRE_SEND_TOTAL",tokens_used=30001)
+        e=self.evidence(policy="STRICT_PRE_SEND_TOTAL",tokens_used=30000)
+        with self.assertRaisesRegex(ValueError,"EXHAUSTED_OR_EXPANDED"):self.child_auth(e)
+        self.assertEqual(self.evidence(tokens_used=30001)["remaining"]["tokens"],0)
+    def test_offline_claim_matches_hub_record_and_persists_hold(self):
+        import tempfile,os
+        from pathlib import Path
+        from runner_hlt_journal import _connection_path
+        e=self.evidence()
+        params=dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900))
+        # Disposable test DB only. Reuse existing BEGIN IMMEDIATE / FULL sync.
+        # Never access research_store.sqlite or install a runtime claim path.
+        with tempfile.TemporaryDirectory() as tmp:
+            dbpath=Path(tmp).resolve()/"fixture.sqlite3"
+            os.close(os.open(dbpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+            with _connection_path(dbpath,write=True) as db:
+                db.execute("CREATE TABLE fixture_claim (parent TEXT PRIMARY KEY, raw BLOB NOT NULL)")
+            def claim(child):
+                with _connection_path(dbpath,write=True) as db:
+                    rows={key:wire.decode(raw) for key,raw in db.execute("SELECT parent,raw FROM fixture_claim")}
+                    record=manifest.fixture_claim_record(rows,e,child,**params)
+                    db.execute("INSERT INTO fixture_claim VALUES (?,?)",
+                        (record["parent_use_sha256"],wire.canonical(record)))
+                return record
+            record=claim(self.child)
+            self.assertEqual(record["state"],"HOLD_REVIEW")
+            self.assertEqual(record["child_candidate_sha256"],
+                manifest.digest("RCV01-CHILD-AUTHORIZATION-V1",self.child_auth(e)))
+            # Simulate loss after durable commit; reopen, do not clear.
+            with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):claim(self.child)
+            with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):
+                claim(dict(self.child,session_id="9"*32))
+            with _connection_path(dbpath) as db:
+                self.assertEqual(db.execute("SELECT raw FROM fixture_claim").fetchall(),[(wire.canonical(record),)])
+            with self.assertRaisesRegex(ValueError,"RCV_FIXTURE_CLAIMS"):
+                manifest.fixture_claim_record({record["parent_use_sha256"]:dict(record,state="READY")},
+                    e,self.child,**params)
+            print("RCV01_FIXTURE_HOLD PASS durable disposable claim reopen duplicate child refused",flush=True)
