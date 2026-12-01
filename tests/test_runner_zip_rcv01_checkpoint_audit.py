@@ -1,5 +1,7 @@
 """RCV-01 candidate fixtures: committed prefix verification, zero real compute replay."""
 import unittest
+import threading
+from unittest.mock import patch
 import runner_hlt_v2_plan as plan
 import runner_hlt_v2_wire as wire
 import runner_hlt_v2_journal as journal
@@ -93,3 +95,131 @@ class Rcv01Audit(unittest.TestCase):
         self.assertTrue(result["terminal"] and result["fixed_result_present"])
         self.assertEqual(self.f.computations,1)
         self.assertEqual(self.bytes(),before)
+
+    def make_host(self):
+        from runner_hlt_v2_host import Host
+        if not hasattr(self,"cancel"):
+            self.cancel=threading.Event()
+            self.mutation=threading.Lock()
+            self.clock=101
+            self.rid=1000
+        def status():
+            path=self.root/"synthetic_cycle_terminal.local.json"
+            if not self.io.exists(path):
+                return dict(state="WAITING",reason=None,completed_cycles=None)
+            result=self.io.read(path)
+            return {k:result[k] for k in ("state","reason","completed_cycles")}
+        def allowed():
+            return not self.cancel.is_set() and not self.io.exists(self.root/cycles.REVOKED)
+        def revoke():
+            self.io.once(self.root/cycles.REVOKED,{"session_sha256":audit._digest(self.f.session)})
+            return not self.mutation.locked()
+        def transition(answer):
+            return cycles.tick(self.root,self.f.session,self.runtime,now=lambda:self.clock,
+                authorized=lambda _:allowed(),execution_lock=self.f.lock,response=answer,record_io=self.io)
+        return Host(root=self.root,key=b"x"*32,pairing=self.pair,session=self.f.session,
+            runtime=self.runtime,now=lambda:self.clock,
+            pin=lambda:dict(profile_sha256=wire.PROFILE,contract_sha256=self.contract,
+                pairing_id=self.pair,session_id=self.sid),
+            authorized=allowed,can_read=allowed,snapshot=self.io.snapshot,transition=transition,
+            mutation_lock=self.mutation,cancel=self.cancel,revoke=revoke,public_status=status,
+            app_version="0.8.63",fixed_result_bound=self.runtime["pilot_expected"]())
+    def request(self,op,body,seq=None):
+        self.rid+=1
+        return dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=self.pair,
+            session_id=self.sid,request_id="%032x"%self.rid,issued=self.clock,op=op,seq=seq,body=body)
+    def call(self,host,req):
+        raw=host.dispatch(wire.sign(req,"request",key=b"x"*32))
+        return wire.verify_response(raw,req,key=b"x"*32,pairing_id=self.pair,session_id=self.sid)["body"]
+    def cursor(self,host):
+        return self.call(host,self.request("status",{}))
+    def host_tick(self,host,answer=None):
+        self.seq+=1
+        req=self.request("tick",{"response":answer},self.seq)
+        return req,self.call(host,req)
+    def lookup(self,host,req):
+        return self.call(host,self.request("receipt",dict(seq=req["seq"],request_sha256=wire.request_digest(req))))
+    def effects(self):
+        with journal._connection(self.root) as db:
+            return journal._inspect(db,self.pair,self.sid,wire.PROFILE,self.contract)[2],self.io.snapshot()
+    def test_lost_committed_compute_reply_reconciles_without_reexecution(self):
+        host=self.make_host()
+        for _ in range(20):
+            req,result=self.host_tick(host)
+            if result["state"]=="NEED_DECISION":
+                self.host_tick(host,self.f.answer(result))
+            elif result.get("stage")=="FIXED_COMPUTATION":
+                break
+        else:self.fail("fixture did not compute")
+        # The peer loses the complete signed reply after Lab has committed.
+        # Recreate host from durable state; retain only original request identity.
+        self.assertEqual(self.f.computations,1)
+        before=self.effects()
+        del host
+        host=self.make_host()
+        cursor=self.cursor(host)
+        self.assertEqual(cursor["next_seq"],req["seq"]+1)
+        self.assertEqual(cursor["last_receipt"],dict(seq=req["seq"],request_sha256=wire.request_digest(req)))
+        found=self.lookup(host,req)
+        self.assertEqual(found["state"],"FOUND")
+        self.assertEqual(found["result"],result)
+        with self.assertRaises(ValueError):self.call(host,req)
+        self.assertEqual(self.effects(),before)
+        self.assertEqual(self.f.computations,1)
+        _,next_result=self.host_tick(host)
+        self.assertEqual(next_result["request"]["stage"],"ANALYSIS")
+        self.assertEqual(self.f.computations,1)
+        self.assertEqual(self.read()["state"],"PREFIX_VERIFIED_LOCAL_ONLY")
+    def test_crash_after_effect_before_receipt_remains_pending(self):
+        host=self.make_host()
+        _,question=self.host_tick(host)
+        answer=self.f.answer(question)
+        self.seq+=1
+        req=self.request("tick",{"response":answer},self.seq)
+        # Actual kernel writes the decision, then simulated durable receipt failure.
+        with patch.object(journal,"save_receipt",side_effect=OSError("fixture")):
+            result=self.call(host,req)
+        self.assertEqual(result["state"],"NEEDS_REVIEW")
+        self.assertTrue(self.io.exists(self.root/"synthetic_cycle_01"/"plan.local.json"))
+        before=self.effects()
+        del host
+        host=self.make_host()
+        self.assertEqual(self.cursor(host)["state"],"NEEDS_REVIEW")
+        self.assertEqual(self.lookup(host,req)["state"],"NEEDS_REVIEW")
+        with self.assertRaises(ValueError):
+            self.call(host,self.request("tick",{"response":answer},self.seq))
+        self.assertEqual(self.effects(),before)
+        self.assertEqual(self.read()["reason"],"PENDING_MUTATION")
+        self.assertEqual(self.f.computations,0)
+    def test_expiry_or_remote_stop_wins_before_recovery(self):
+        host=self.make_host()
+        req,result=self.host_tick(host)
+        self.clock=self.f.session["expires"]
+        before=self.effects()
+        status=self.cursor(host)
+        self.assertFalse(status["authorized"])
+        self.assertEqual(self.lookup(host,req)["state"],"METADATA_ONLY")
+        self.assertEqual(self.call(host,self.request("tick",{"response":None},2))["state"],"STOPPED")
+        self.assertEqual(self.effects(),before)
+        # Even at the same current time, remote stop latches durable revocation.
+        stop=self.call(host,self.request("stop",{}))
+        self.assertEqual(stop["state"],"STOPPED")
+        after=self.effects()
+        self.assertEqual(after[0],before[0])
+        self.assertTrue(self.io.exists(self.root/cycles.REVOKED))
+        self.assertTrue(journal.stopped(self.root,self.pair,self.sid,wire.PROFILE,contract_sha256=self.contract))
+        host=self.make_host()
+        self.assertFalse(self.cursor(host)["authorized"])
+        self.assertEqual(self.lookup(host,req)["state"],"METADATA_ONLY")
+        self.assertEqual(self.effects(),after)
+        self.assertEqual(self.f.computations,0)
+    def test_changed_fixture_result_detected_without_recomputation(self):
+        self.drive(stop_at_fixture=True)
+        path=self.root/"synthetic_cycle_fixture.local.json"
+        original=self.io.read(path)
+        path.write_bytes(wire.canonical(dict(original,unexpected="fixture")))
+        before=self.bytes()
+        with self.assertRaisesRegex(ValueError,"RCV_RECORD_MISMATCH"):
+            self.read()
+        self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,1)
