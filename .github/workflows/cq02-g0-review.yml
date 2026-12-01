@@ -2,7 +2,7 @@ name: CQ02 G0 independent manifest review
 on:
   push:
     branches: ['chat/ai-communication-quality-audit-20261130']
-    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py']
+    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py']
 permissions:
   contents: read
 jobs:
@@ -21,7 +21,7 @@ jobs:
         with:
           path: hub
           repository: mibesamiti-png/Chappy-Hub
-          ref: 4b64d9d3b2c73cf7e7a3eba09d8918410c3ce054
+          ref: 410dfe0358bb5d7a14535b07f85d537bda899bff
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -250,3 +250,11 @@ jobs:
         working-directory: lab
         run: |
           python -m unittest discover -s tests -p cq02_g2_plan_test.py -v
+      - name: Install Hub fixture dependency
+        run: python -m pip install 'PyJWT[crypto]>=2.10,<3'
+      - name: G4 bilateral contract
+        shell: bash
+        working-directory: lab
+        env:
+          CQ_HUB_ROOT: ${{ github.workspace }}/hub
+        run: python -m unittest discover -s tests -p cq02_g4_contract_test.py -v
