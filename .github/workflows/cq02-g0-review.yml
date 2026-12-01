@@ -2,7 +2,7 @@ name: CQ02 G0 independent manifest review
 on:
   push:
     branches: ['chat/ai-communication-quality-audit-20261130']
-    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py', 'operations/runner_hlt_v2_*.py', 'operations/runner_synthetic_cycles.py', 'operations/runner_hlt_journal.py', 'operations/runner_dist/START_GUI.pyw']
+    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py', 'tests/cq02_windows_gui_smoke.py', 'operations/runner_hlt_v2_*.py', 'operations/runner_synthetic_cycles.py', 'operations/runner_hlt_journal.py', 'operations/runner_dist/START_GUI.pyw']
 permissions:
   contents: read
 jobs:
@@ -279,3 +279,9 @@ jobs:
         run: |
           python scripts/bundle_runner_continuation.py --check
           python tests/verify_runner_zip_manifest.py
+
+      - name: Actual Windows Tk desktop smoke from exact distributed files
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: lab
+        run: python tests/cq02_windows_gui_smoke.py
