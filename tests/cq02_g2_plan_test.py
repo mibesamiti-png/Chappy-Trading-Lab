@@ -5,6 +5,7 @@ import types
 import unittest
 
 import cq01_capacity_candidates as capacity
+import runner_hlt_v2_validators as v2_validators
 import cq02_g1_codec_candidate as codec
 import cq02_g2_plan_candidate as planner
 import cq02_g2_journal_candidate as journal
@@ -21,7 +22,7 @@ class Projection(unittest.TestCase):
             "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
         f.setUp()
         try:
-            f.s=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+            f.s=v2_validators.bind_runtime(capacity.existing.scope)
             original_compute=f.s["pilot_compare"]
             def compute():
                 f.computations+=1
@@ -140,7 +141,7 @@ class Projection(unittest.TestCase):
             "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
         f.setUp()
         try:
-            runtime=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+            runtime=v2_validators.bind_runtime(capacity.existing.scope)
             (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
             def snapshot():
                 return {name:(f.root/name).read_bytes() for name in planner.FILES
@@ -180,7 +181,7 @@ class Projection(unittest.TestCase):
                 "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
             f.setUp()
             try:
-                rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+                rt=v2_validators.bind_runtime(capacity.existing.scope)
                 (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
                 pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
                 journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
@@ -242,7 +243,7 @@ class Projection(unittest.TestCase):
             "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
         f.setUp()
         try:
-            rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+            rt=v2_validators.bind_runtime(capacity.existing.scope)
             (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
             pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
             journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)

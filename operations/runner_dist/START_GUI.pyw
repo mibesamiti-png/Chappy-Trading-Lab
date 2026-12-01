@@ -4040,8 +4040,8 @@ def plan_body(record):
             +json.dumps(plan_template(record),ensure_ascii=False,indent=2))
 
 
-def plan_validate(raw,record):
-    if type(raw) is not str or not 1<=len(raw)<=4096:
+def plan_validate(raw,record,*,capacity=None):
+    if type(raw) is not str or not 1<=len(raw)<=(4096 if capacity is None else capacity.raw_limit):
         raise ValueError('PLAN_SIZE')
     def unique(pairs):
         obj={}
@@ -4051,6 +4051,7 @@ def plan_validate(raw,record):
             obj[key]=value
         return obj
     obj=json.loads(raw,object_pairs_hook=unique)
+    if capacity is not None:capacity.check_payload(obj)
     template=plan_template(record)
     if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
             obj['schema']!=1 or obj['request_id']!=template['request_id'] or obj['kind'] not in PLAN_KINDS):
@@ -4062,7 +4063,7 @@ def plan_validate(raw,record):
         raise ValueError('PLAN_REFERENCES')
     for field in PLAN_FIELDS:
         value=obj[field]
-        if type(value) is not str or len(value)>300 or any(not c.isprintable() for c in value) or value!=value.strip():
+        if type(value) is not str or (capacity is None and len(value)>300) or any(not c.isprintable() for c in value) or value!=value.strip():
             raise ValueError('PLAN_TEXT')
     minutes,tests=obj['budget_minutes'],obj['max_tests']
     if type(minutes) is not int or type(tests) is not int:
@@ -4164,7 +4165,7 @@ PLAN_REVIEW_FILE='ctl_plan_review_v1.json'
 PLAN_REVIEW_AXES=('novelty','usefulness','feasibility','scientific_validity','efficiency','stop_conditions')
 
 
-def plan_review(saved,assessments):
+def plan_review(saved,assessments,*,capacity=None):
     if saved!=plan_evaluate(saved['proposal']) or saved['proposal']['kind']=='no_proposal':
         raise ValueError('PLAN_REVIEW_NOT_AVAILABLE')
     if type(assessments) is not dict or set(assessments)!=set(PLAN_REVIEW_AXES):
@@ -4174,7 +4175,7 @@ def plan_review(saved,assessments):
         if type(item) is not dict or set(item)!={'status','evidence'} or item['status'] not in ('supported','uncertain','failed'):
             raise ValueError('PLAN_REVIEW_STATUS')
         evidence=item['evidence']
-        if type(evidence) is not str or not 1<=len(evidence)<=300 or evidence!=evidence.strip() or any(not c.isprintable() for c in evidence):
+        if type(evidence) is not str or (not len(evidence) or (capacity is None and len(evidence)>300)) or evidence!=evidence.strip() or any(not c.isprintable() for c in evidence):
             raise ValueError('PLAN_REVIEW_EVIDENCE')
     statuses={item['status'] for item in assessments.values()}
     state=('REVISION_REQUIRED' if 'failed' in statuses else 'EVIDENCE_REQUIRED' if 'uncertain' in statuses else 'READY_FOR_OWNER_CONSIDERATION')
@@ -4243,8 +4244,8 @@ CRITIQUE_REQUEST='CTL_PLAN_CRITIQUE_REQUEST_V1\n'
 CRITIQUE_RESULT='CTL_PLAN_CRITIQUE_RESULT_V1\n'
 
 
-def critique_record(record,saved):
-    obj=plan_validate(json.dumps(saved['proposal'],ensure_ascii=False),record)
+def critique_record(record,saved,*,capacity=None):
+    obj=plan_validate(json.dumps(saved['proposal'],ensure_ascii=False),record,capacity=capacity)
     if saved!=plan_evaluate(obj) or obj['kind']=='no_proposal':
         raise ValueError('CRITIQUE_NO_PROPOSAL')
     digest=hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')).hexdigest()
@@ -4270,8 +4271,8 @@ def critique_body(record):
             +json.dumps(critique_template(record),ensure_ascii=False,indent=2))
 
 
-def critique_evaluate(raw,record,saved):
-    if type(raw) is not str or not 1<=len(raw)<=8192:
+def critique_evaluate(raw,record,saved,*,capacity=None):
+    if type(raw) is not str or not 1<=len(raw)<=(8192 if capacity is None else capacity.raw_limit):
         raise ValueError('CRITIQUE_SIZE')
     def unique(pairs):
         out={}
@@ -4281,15 +4282,16 @@ def critique_evaluate(raw,record,saved):
             out[key]=value
         return out
     obj=json.loads(raw,object_pairs_hook=unique)
+    if capacity is not None:capacity.check_payload(obj)
     template=critique_template(record)
     if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
             obj['schema']!=1 or obj['request_id']!=template['request_id'] or
             obj['proposal_sha256']!=record['proposal_sha256']):
         raise ValueError('CRITIQUE_IDENTITY')
     improvement=obj['improvement']
-    if type(improvement) is not str or not 1<=len(improvement)<=300 or improvement!=improvement.strip() or any(not c.isprintable() for c in improvement):
+    if type(improvement) is not str or (not len(improvement) or (capacity is None and len(improvement)>300)) or improvement!=improvement.strip() or any(not c.isprintable() for c in improvement):
         raise ValueError('CRITIQUE_IMPROVEMENT')
-    review=plan_review(saved,obj['assessments'])
+    review=plan_review(saved,obj['assessments'],capacity=capacity)
     if review['proposal_sha256']!=record['proposal_sha256']:
         raise ValueError('CRITIQUE_PROPOSAL_MISMATCH')
     return {'schema':1,'response':obj,'state':review['state'],
@@ -4393,9 +4395,9 @@ REVISION_REQUEST='CTL_PLAN_REVISION_REQUEST_V1\n'
 REVISION_RESULT='CTL_PLAN_REVISION_RESULT_V1\n'
 
 
-def revision_record(proposal_record,saved,crit):
-    cr=critique_record(proposal_record,saved)
-    if crit!=critique_evaluate(json.dumps(crit['response'],ensure_ascii=False),cr,saved):
+def revision_record(proposal_record,saved,crit,*,capacity=None):
+    cr=critique_record(proposal_record,saved,capacity=capacity)
+    if crit!=critique_evaluate(json.dumps(crit['response'],ensure_ascii=False),cr,saved,capacity=capacity):
         raise ValueError('REVISION_CRITIQUE_MISMATCH')
     if crit['state'] not in ('REVISION_REQUIRED','EVIDENCE_REQUIRED'):
         raise ValueError('REVISION_NOT_REQUIRED')
@@ -4426,8 +4428,8 @@ def revision_body(record,proposal_record,crit):
             +json.dumps(revision_template(record,proposal_record,crit),ensure_ascii=False,indent=2))
 
 
-def revision_evaluate(raw,record,proposal_record,saved,crit):
-    if type(raw) is not str or not 1<=len(raw)<=8192:
+def revision_evaluate(raw,record,proposal_record,saved,crit,*,capacity=None):
+    if type(raw) is not str or not 1<=len(raw)<=(8192 if capacity is None else capacity.raw_limit):
         raise ValueError('REVISION_SIZE')
     def unique(pairs):
         out={}
@@ -4437,6 +4439,7 @@ def revision_evaluate(raw,record,proposal_record,saved,crit):
             out[key]=value
         return out
     obj=json.loads(raw,object_pairs_hook=unique)
+    if capacity is not None:capacity.check_payload(obj)
     template=revision_template(record,proposal_record,crit)
     if (type(obj) is not dict or set(obj)!=set(template) or
             any(type(obj[k]) is not type(template[k]) or obj[k]!=template[k] for k in ('schema','request_id','revision','proposal_sha256','critique_sha256'))):
@@ -4444,9 +4447,9 @@ def revision_evaluate(raw,record,proposal_record,saved,crit):
     responses=obj['responses']
     if type(responses) is not dict or set(responses)!=set(template['responses']):
         raise ValueError('REVISION_RESPONSES')
-    if any(type(v) is not str or not 1<=len(v)<=300 or v!=v.strip() or any(not c.isprintable() for c in v) for v in responses.values()):
+    if any(type(v) is not str or (not len(v) or (capacity is None and len(v)>300)) or v!=v.strip() or any(not c.isprintable() for c in v) for v in responses.values()):
         raise ValueError('REVISION_RESPONSE_TEXT')
-    revised=plan_validate(json.dumps(obj['proposal'],ensure_ascii=False),proposal_record)
+    revised=plan_validate(json.dumps(obj['proposal'],ensure_ascii=False),proposal_record,capacity=capacity)
     original=saved['proposal']
     stopped=revised['kind']=='no_proposal'
     if not stopped:
@@ -4565,8 +4568,8 @@ REASSESS_REQUEST='CTL_PLAN_REASSESS_REQUEST_V1\n'
 REASSESS_RESULT='CTL_PLAN_REASSESS_RESULT_V1\n'
 
 
-def reassess_record(pr,saved,crit,rv,rs):
-    if rv!=revision_record(pr,saved,crit) or rs!=revision_evaluate(json.dumps(rs['response'],ensure_ascii=False),rv,pr,saved,crit):
+def reassess_record(pr,saved,crit,rv,rs,*,capacity=None):
+    if rv!=revision_record(pr,saved,crit,capacity=capacity) or rs!=revision_evaluate(json.dumps(rs['response'],ensure_ascii=False),rv,pr,saved,crit,capacity=capacity):
         raise ValueError('REASSESS_REVISION_MISMATCH')
     if rs['state']!='REASSESSMENT_REQUIRED':
         raise ValueError('REASSESS_NOT_REQUIRED')
@@ -4595,8 +4598,8 @@ def reassess_body(record):
             +json.dumps(reassess_template(record),ensure_ascii=False,indent=2))
 
 
-def reassess_evaluate(raw,record,rs):
-    if type(raw) is not str or not 1<=len(raw)<=8192:
+def reassess_evaluate(raw,record,rs,*,capacity=None):
+    if type(raw) is not str or not 1<=len(raw)<=(8192 if capacity is None else capacity.raw_limit):
         raise ValueError('REASSESS_SIZE')
     def unique(pairs):
         out={}
@@ -4606,6 +4609,7 @@ def reassess_evaluate(raw,record,rs):
             out[key]=value
         return out
     obj=json.loads(raw,object_pairs_hook=unique)
+    if capacity is not None:capacity.check_payload(obj)
     template=reassess_template(record)
     if (type(obj) is not dict or set(obj)!=set(template) or type(obj['schema']) is not int or
             obj['schema']!=1 or obj['request_id']!=template['request_id'] or
@@ -4615,9 +4619,9 @@ def reassess_evaluate(raw,record,rs):
     if rs['state']!='REASSESSMENT_REQUIRED' or digest!=record['revision_sha256']:
         raise ValueError('REASSESS_REVISION_MISMATCH')
     conclusion=obj['conclusion']
-    if type(conclusion) is not str or not 1<=len(conclusion)<=300 or conclusion!=conclusion.strip() or any(not c.isprintable() for c in conclusion):
+    if type(conclusion) is not str or (not len(conclusion) or (capacity is None and len(conclusion)>300)) or conclusion!=conclusion.strip() or any(not c.isprintable() for c in conclusion):
         raise ValueError('REASSESS_CONCLUSION')
-    review=plan_review(plan_evaluate(rs['response']['proposal']),obj['assessments'])
+    review=plan_review(plan_evaluate(rs['response']['proposal']),obj['assessments'],capacity=capacity)
     state={'REVISION_REQUIRED':'FINAL_STOP_FAILED','EVIDENCE_REQUIRED':'FINAL_STOP_UNCERTAIN',
            'READY_FOR_OWNER_CONSIDERATION':'READY_FOR_OWNER_CONSIDERATION'}[review['state']]
     return {'schema':1,'response':obj,'state':state,'further_revision':'NOT_AUTHORIZED',
@@ -4898,8 +4902,8 @@ def pilot_analysis_body(record):
             +PILOT_ANALYSIS_RESULT+json.dumps(pilot_analysis_template(record),ensure_ascii=False,indent=2))
 
 
-def pilot_analysis_evaluate(raw,record):
-    if type(raw) is not str or not 1<=len(raw)<=8192:
+def pilot_analysis_evaluate(raw,record,*,capacity=None):
+    if type(raw) is not str or not 1<=len(raw)<=(8192 if capacity is None else capacity.raw_limit):
         raise ValueError('PILOT_ANALYSIS_SIZE')
     def unique(pairs):
         out={}
@@ -4909,6 +4913,7 @@ def pilot_analysis_evaluate(raw,record):
             out[key]=value
         return out
     obj=json.loads(raw,object_pairs_hook=unique)
+    if capacity is not None:capacity.check_payload(obj)
     template=pilot_analysis_template(record)
     if (type(obj) is not dict or set(obj)!=set(template) or
             any(type(obj[k]) is not type(template[k]) or obj[k]!=template[k] for k in ('schema','request_id','result_sha256','observed'))):
@@ -4918,7 +4923,7 @@ def pilot_analysis_evaluate(raw,record):
     fields=('interpretation','limitations','next_question','next_method','next_expected_evidence','next_stop_condition')
     for field in fields:
         v=obj[field]
-        if type(v) is not str or len(v)>300 or v!=v.strip() or any(not c.isprintable() for c in v):
+        if type(v) is not str or (capacity is None and len(v)>300) or v!=v.strip() or any(not c.isprintable() for c in v):
             raise ValueError('PILOT_ANALYSIS_TEXT')
     if not obj['interpretation'] or not obj['limitations']:
         raise ValueError('PILOT_ANALYSIS_REQUIRED')
