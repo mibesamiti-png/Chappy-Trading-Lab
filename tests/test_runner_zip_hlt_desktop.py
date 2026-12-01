@@ -778,9 +778,15 @@ class V2GuiActionTests(unittest.TestCase):
             base=Path(tmp)
             old=SimpleNamespace(evidence_roots=lambda b:(b,),PairingVault=object(),
                 capture_final_evidence=lambda b,r,v,**kw:calls.append(('v1',kw['read_only'])) or ('REPLAY',{}))
-            new=SimpleNamespace(capture=lambda b,**kw:calls.append(('v2',kw['read_only'])) or ('REPLAY',{}))
+            new=SimpleNamespace(capture=lambda b,**kw:calls.append(('v2',kw['read_only'],kw['trial_root'])) or ('REPLAY',{}))
+            trial=base/'hlt_v2_trials'/'trial-01'
+            def roots(b):
+                self.assertEqual(b,base)
+                return (base/'hlt_v2',trial) if trial.exists() else (base/'hlt_v2',)
+            trials=SimpleNamespace(roots=roots)
             ns=dict(Path=Path,os=os,time=time,VERSION='0.8.62',
-                continuation_modules=lambda **kw:calls.append(('load',kw)) or {'runner_hlt_v2_evidence':new})
+                continuation_modules=lambda **kw:calls.append(('load',kw)) or
+                    {'runner_hlt_v2_evidence':new,'runner_hlt_v2_trials':trials})
             exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
             owner=SimpleNamespace(path=str(base/'existing.sqlite'),hlt_modules={'runner_hlt_desktop':old},
                 hlt_v2_selected=False)
@@ -791,7 +797,14 @@ class V2GuiActionTests(unittest.TestCase):
             (base/'hlt_v2').mkdir()
             self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),('v2',base/'hlt_v2')))
             self.assertEqual(ns['hlt_evidence_read'](owner,('v2',base/'hlt_v2')),('REPLAY',{}))
-            self.assertEqual(calls[-2:],[('load',{'include_v2':True}),('v2',True)])
+            self.assertEqual(calls[-2:],[('load',{'include_v2':True}),('v2',True,base/'hlt_v2')])
+            trial.mkdir(parents=True)
+            self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),('v2',base/'hlt_v2'),('v2',trial)))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v2',trial)),('REPLAY',{}))
+            self.assertEqual(calls[-1],('v2',True,trial))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v2',base/'hlt_v2')),('REPLAY',{}))
+            self.assertEqual(calls[-1],('v2',True,base/'hlt_v2'))
+            self.assertEqual(list(trial.iterdir()),[])
             self.assertFalse(owner.hlt_v2_selected)
             self.assertEqual(set(owner.hlt_modules),{'runner_hlt_desktop'})
             self.assertEqual(list((base/'hlt_v2').iterdir()),[])
