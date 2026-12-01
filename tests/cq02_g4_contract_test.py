@@ -354,6 +354,33 @@ class ContractInterop(unittest.TestCase):
                 result=client.validate_response(client.loopback_post(port,wire.sign(req,"request",key=key)),key,req)
                 self.assertEqual(result["state"],"NEED_DECISION")
                 self.assertEqual(f.computations,0)
+                # A normal application close must preserve the original consent,
+                # session, ledger and consumed tick. Reopen without approving again.
+                original={n:(root/n).read_bytes() for n in (
+                    desk.EXECUTION_CLAIM,desk.EXECUTION_CONSENT,cycles.SESSION,journal.NAME)}
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update())
+                self.assertFalse((root/cycles.REVOKED).exists())
+                self.assertFalse((root/desk.SETUP_STOP).exists())
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                    crypto=crypto,auto_restore=True)
+                link.poll()
+                self.assertTrue(link.blocks_update())
+                self.assertIsNone(link.host)
+                self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+                link.poll()
+                self.assertIsNone(link.host)
+                c=hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),p,
+                    transport=client.control_post,allowed=lambda:True,now=lambda:102)
+                self.assertEqual(c.reconnect(),b)
+                link.poll()
+                self.assertIsNotNone(link.host)
+                self.assertTrue(link.execution_allowed())
+                self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+                status=journal.status(root,pair,sid,wire.PROFILE,contract_sha256=b["contract_sha256"])
+                self.assertEqual(status["next_seq"],2)
+                self.assertFalse(status["pending_claim"])
+                self.assertEqual(f.computations,0)
                 link.control.connection.invalidate()
                 link.stop(approved=True)
                 self.assertTrue((root/cycles.REVOKED).exists())
@@ -363,3 +390,14 @@ class ContractInterop(unittest.TestCase):
                 link.shutdown()
                 link.lifecycle._drain.join(timeout=15);link.poll()
                 self.assertFalse(link.blocks_update());self.assertFalse(owner.busy or owner.parquet_busy)
+            self.assertTrue((root/desk.SETUP_STOP).exists())
+            before={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            stopped=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:103,
+                crypto=crypto,auto_restore=True)
+            stopped.poll()
+            self.assertFalse(stopped.blocks_update())
+            self.assertIsNone(stopped.lifecycle)
+            self.assertTrue(stopped.blocked)
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("CQ02_G4_DESKTOP_RESTORE PASS same_port fresh_proof persisted_consent tick_preserved durable_stop no_regrant",flush=True)
