@@ -6108,14 +6108,38 @@ class DataDesktop(UpdateDesktop):
         code=code if code in messages else 'UNKNOWN'
         self.log('Hub連携 ['+code+'] '+messages[code])
 
+    def hlt_evidence_sources(self):
+        """Explicit local source routing, not a change in selected protocol."""
+        base=Path(self.path).parent
+        legacy=self.hlt_modules['runner_hlt_desktop']
+        items=[('v1',p) for p in legacy.evidence_roots(base)]
+        if os.path.lexists(base/'hlt_v2'):
+            items.append(('v2',base/'hlt_v2'))
+        return tuple(items)
+
+    def hlt_evidence_read(self,source,*,save=False):
+        base=Path(self.path).parent
+        if source not in self.hlt_evidence_sources():
+            raise ValueError('HLT_EVIDENCE_SELECTION')
+        version,root=source
+        if version=='v1':
+            module=self.hlt_modules['runner_hlt_desktop']
+            return module.capture_final_evidence(base,root,module.PairingVault,
+                version=VERSION,now=int(time.time()),read_only=not save)
+        if version!='v2':
+            raise ValueError('HLT_EVIDENCE_SELECTION')
+        # Evidence inspection does not activate the protocol or create grants.
+        module=self.hlt_modules.get('runner_hlt_v2_evidence')
+        if module is None:
+            module=continuation_modules(include_v2=True)['runner_hlt_v2_evidence']
+        return module.capture(base,version=VERSION,now=int(time.time()),read_only=not save)
+
     def hlt_evidence_window(self):
         if self.closing:
             return
         import json
-        module=self.hlt_modules['runner_hlt_desktop']
-        base=Path(self.path).parent
         try:
-            roots=module.evidence_roots(base)
+            roots=self.hlt_evidence_sources()
         except Exception:
             self.log('Hub連携：試行一覧を確認できません。既存記録を保持。')
             return
@@ -6132,7 +6156,13 @@ class DataDesktop(UpdateDesktop):
         top=ttk.Frame(dialog,padding=8)
         top.pack(side='top',fill='x')
         ttk.Label(top,text='保存時点の集計です。現在の権限やDB状態の保証ではありません。',wraplength=380).pack(anchor='w')
-        labels=['初回試行']+['追加試行 %02d'%i for i in range(1,len(roots))]
+        labels=[]
+        old_count=0
+        for protocol,_ in roots:
+            if protocol=='v2':labels.append('v2 UTF-8 試行')
+            else:
+                labels.append('v1 初回試行' if old_count==0 else 'v1 追加試行 %02d'%old_count)
+                old_count+=1
         selection=ttk.Combobox(top,values=labels,state='readonly')
         selection.pack(fill='x',pady=4)
         selection.current(len(roots)-1)
@@ -6157,19 +6187,19 @@ class DataDesktop(UpdateDesktop):
                 return
             locked=False
             try:
-                if module.evidence_roots(base)!=roots:
+                if self.hlt_evidence_sources()!=roots:
                     show('試行一覧が変化しました。画面を開き直してください。')
                     return
                 if save:
-                    if not self.hlt_link.idle() or getattr(self,'hlt_setup_prompt',False):
+                    if (not self.hlt_link.idle() or self.hlt_link.blocks_update()
+                            or getattr(self,'hlt_setup_prompt',False) or getattr(self,'hlt_v2_queue_pending',False)):
                         show('処理中です。終了後に証拠を保存してください。')
                         return
                     locked=self.runner_execution_lock.acquire(blocking=False)
                     if not locked:
                         show('他の処理中です。証拠は変更しません。')
                         return
-                state,report=module.capture_final_evidence(base,roots[index],module.PairingVault,
-                    version=VERSION,now=int(time.time()),read_only=not save)
+                state,report=self.hlt_evidence_read(roots[index],save=save)
                 if report is None:
                     show('保存済み証拠なし / 未確定の試行は保存しません。')
                 else:

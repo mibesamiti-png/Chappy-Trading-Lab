@@ -765,3 +765,36 @@ class V2GuiActionTests(unittest.TestCase):
             self.assertEqual(len(workers),1)
             self.assertFalse(owner.hlt_setup_prompt)
             print('CQ02_G4_GUI_ACTION PASS late_queue_stop update_gate no_grant',flush=True)
+
+
+    def test_evidence_routes_explicit_version_no_activation(self):
+        source=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
+        tree=ast.parse(source.read_text(encoding='utf-8'))
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='DataDesktop')
+        methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in
+                 ('hlt_evidence_sources','hlt_evidence_read')]
+        calls=[]
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            old=SimpleNamespace(evidence_roots=lambda b:(b,),PairingVault=object(),
+                capture_final_evidence=lambda b,r,v,**kw:calls.append(('v1',kw['read_only'])) or ('REPLAY',{}))
+            new=SimpleNamespace(capture=lambda b,**kw:calls.append(('v2',kw['read_only'])) or ('REPLAY',{}))
+            ns=dict(Path=Path,os=os,time=time,VERSION='0.8.62',
+                continuation_modules=lambda **kw:calls.append(('load',kw)) or {'runner_hlt_v2_evidence':new})
+            exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+            owner=SimpleNamespace(path=str(base/'existing.sqlite'),hlt_modules={'runner_hlt_desktop':old},
+                hlt_v2_selected=False)
+            owner.hlt_evidence_sources=lambda:ns['hlt_evidence_sources'](owner)
+            self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v1',base)),('REPLAY',{}))
+            self.assertEqual(calls,[('v1',True)])
+            (base/'hlt_v2').mkdir()
+            self.assertEqual(owner.hlt_evidence_sources(),(('v1',base),('v2',base/'hlt_v2')))
+            self.assertEqual(ns['hlt_evidence_read'](owner,('v2',base/'hlt_v2')),('REPLAY',{}))
+            self.assertEqual(calls[-2:],[('load',{'include_v2':True}),('v2',True)])
+            self.assertFalse(owner.hlt_v2_selected)
+            self.assertEqual(set(owner.hlt_modules),{'runner_hlt_desktop'})
+            self.assertEqual(list((base/'hlt_v2').iterdir()),[])
+            with self.assertRaises(ValueError):
+                ns['hlt_evidence_read'](owner,('v2',base/'other'))
+            print('CQ02_G4_EVIDENCE_GUI PASS explicit_version readonly_default no_activation',flush=True)
