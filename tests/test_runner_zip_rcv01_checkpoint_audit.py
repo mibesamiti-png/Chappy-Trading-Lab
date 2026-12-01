@@ -223,3 +223,38 @@ class Rcv01Audit(unittest.TestCase):
             self.read()
         self.assertEqual(self.bytes(),before)
         self.assertEqual(self.f.computations,1)
+
+    def test_common_prefix_matches_independent_canonical_encoding(self):
+        import hashlib,json
+        self.drive(stop_at_fixture=True)
+        before=self.bytes()
+        result=self.read()
+        rows,_=self.effects()
+        entries=[dict(seq=row[0],request_sha256=row[2],result_sha256=row[6]) for row in rows]
+        body=dict(schema=1,profile_sha256=wire.PROFILE,pairing_id=self.pair,
+            session_id=self.sid,contract_sha256=self.contract,entries=entries)
+        raw=json.dumps(body,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")
+        expected=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1\x00"+raw).hexdigest()
+        self.assertEqual(result["common_prefix_sha256"],expected)
+        self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,1)
+
+    def test_common_prefix_binds_order_count_result_and_contract(self):
+        def proof(entries,contract=None):
+            return audit.common_prefix_proof(pairing_id=self.pair,session_id=self.sid,
+                contract_sha256=self.contract if contract is None else contract,entries=entries)
+        first=dict(seq=1,request_sha256="1"*64,result_sha256="2"*64)
+        second=dict(seq=2,request_sha256="3"*64,result_sha256="4"*64)
+        entries=[first,second]
+        full=proof(entries)
+        self.assertNotEqual(full,proof(entries[:1]))
+        self.assertNotEqual(full,proof(entries,"c"*64))
+        self.assertNotEqual(full,proof([first,dict(second,result_sha256="5"*64)]))
+        self.assertNotEqual(full,proof([first,dict(second,request_sha256="6"*64)]))
+        for invalid in ([second,first],[first,first],[dict(first,seq=True)],
+                        [dict(first,result_sha256=None)],[dict(first,extra=1)]):
+            with self.assertRaisesRegex(ValueError,"RCV_COMMON_ENTRY"):proof(invalid)
+
+    def test_pending_audit_never_emits_common_prefix_proof(self):
+        self.tick(claim_only=True)
+        self.assertNotIn("common_prefix_sha256",self.read())

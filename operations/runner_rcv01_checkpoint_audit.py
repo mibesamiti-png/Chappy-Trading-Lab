@@ -24,6 +24,27 @@ def clean_db(root):
                     for suffix in ("-wal", "-shm", "-journal")),
             "RCV_DIRTY_JOURNAL")
 
+def common_prefix_proof(*, pairing_id, session_id, contract_sha256, entries):
+    """Proposed shared digest only, not authentication or execution authority.
+
+    Both peers independently verify their own historical records first.
+    Exact complete committed prefix required; no pending or truncated suffix.
+    Only fields already durable on BOTH peers are included here.
+    """
+    require(wire._hex(pairing_id,32) and wire._hex(session_id,32)
+            and wire._hex(contract_sha256,64), "RCV_COMMON_IDENTITY")
+    require(type(entries) is list and len(entries)<=40, "RCV_COMMON_ENTRIES")
+    for i,row in enumerate(entries,1):
+        require(type(row) is dict and set(row)=={"seq","request_sha256","result_sha256"}
+                and type(row["seq"]) is int and row["seq"]==i
+                and wire._hex(row["request_sha256"],64)
+                and wire._hex(row["result_sha256"],64), "RCV_COMMON_ENTRY")
+    payload=dict(schema=1,profile_sha256=wire.PROFILE,pairing_id=pairing_id,
+        session_id=session_id,contract_sha256=contract_sha256,entries=entries)
+    digest=hashlib.sha256(b"RCV01-COMMITTED-PREFIX-V1\x00"+wire.canonical(payload)).hexdigest()
+    return dict(schema=1,committed=len(entries),common_prefix_sha256=digest)
+
+
 def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256):
     """Audit the committed Lab projection only, using no actual computation.
 
@@ -106,7 +127,11 @@ def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256):
     terminal = last is not None and last.get("state") in ("COMPLETE","STOPPED")
     fixed = "synthetic_cycle_fixture.local.json" in rebuilt
     logical = None if last is None else last.get("state")
+    common=common_prefix_proof(pairing_id=pairing_id,session_id=session_id,
+        contract_sha256=contract_sha256,entries=[
+            dict(seq=row[0],request_sha256=row[2],result_sha256=row[6]) for row in rows])
     return dict(base, state="PREFIX_VERIFIED_LOCAL_ONLY", reason=None,
+        common_prefix_sha256=common["common_prefix_sha256"],
         last_state=logical, terminal=terminal, fixed_result_present=fixed,
         snapshot_sha256=plan.snapshot_digest(rebuilt),
         prefix_sha256=hashlib.sha256(wire.canonical(
