@@ -460,12 +460,41 @@ class ContractInterop(unittest.TestCase):
                 self.assertEqual(evidence.capture(base,version="0.8.62",now=104,read_only=True,
                     crypto=crypto,trial_root=root),("REPLAY",report))
                 self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
-                fresh.stop(approved=True)
+                # RCV-01: actual remote stop differs from local GUI stop.
+                import runner_rcv01_checkpoint_audit as recovery
+                import runner_hlt_v2_validators as validators
+                owner.hlt_link=fresh
+                remote=dict(fresh_req,request_id="3"*32,op="stop",seq=None,body={})
+                result=client.validate_response(client.loopback_post(port,wire.sign(remote,"request",key=peer.key)),peer.key,remote)
+                self.assertEqual(result["state"],"STOPPED")
+                self.assertTrue((new_root/cycles.REVOKED).exists())
+                self.assertFalse((new_root/desk.SETUP_STOP).exists())
+                with self.assertRaisesRegex(ValueError,"RCV_CLOSURE_NOT_DRAINED"):
+                    recovery.finalize_remote_setup_stop(fresh,validators.bind_runtime(f.s),approved=True)
             finally:
                 fresh.shutdown()
                 fresh.lifecycle._drain.join(timeout=15);fresh.poll()
                 self.assertFalse(fresh.blocks_update())
+            old_bytes={str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()}
+            self.assertFalse((new_root/desk.SETUP_STOP).exists())
+            with self.assertRaises((ValueError,OSError)):
+                trials.previous_closed(new_root,crypto=crypto)
+            rt=validators.bind_runtime(f.s)
+            with self.assertRaisesRegex(ValueError,"RCV_CLOSURE_APPROVAL"):
+                recovery.finalize_remote_setup_stop(fresh,rt)
+            with owner.runner_execution_lock:
+                with self.assertRaisesRegex(ValueError,"RCV_CLOSURE_BUSY"):
+                    recovery.finalize_remote_setup_stop(fresh,rt,approved=True)
+            self.assertEqual(old_bytes,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            self.assertEqual(recovery.finalize_remote_setup_stop(fresh,rt,approved=True),"CLOSED")
+            self.assertEqual(recovery.finalize_remote_setup_stop(fresh,rt,approved=True),"ALREADY_CLOSED")
+            after={str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()}
+            self.assertEqual(set(after)-set(old_bytes),{desk.SETUP_STOP})
+            self.assertEqual(old_bytes,{n:after[n] for n in old_bytes})
             self.assertEqual(trials.previous_closed(new_root,crypto=crypto),"EXECUTION_CLOSED")
+            self.assertEqual(len(trials.roots(base)),2)
+            self.assertEqual(f.computations,0)
+            print("RCV01_REMOTE_SETUP_CLOSURE PASS signed_stop drained common_lock append_only idempotent no_grant",flush=True)
             self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
             print("V2_FRESH_INDEPENDENT_HUB PASS fresh_contract separate_grant stale_peer_refused old_evidence_preserved",flush=True)
 

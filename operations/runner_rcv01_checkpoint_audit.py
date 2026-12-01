@@ -129,3 +129,76 @@ def classify_closure(root, audit, *, setup_stop_verified, listener_drained):
     if audit.get("journal_stopped"):
         return "REMOTE_STOP_SETUP_LATCH_MISSING"
     return "HOLD_REVIEW"
+
+def finalize_remote_setup_stop(link, runtime, *, approved=False):
+    """Isolated closure-only candidate, never called by installed GUI.
+
+    Reuse the actual DesktopBinding, protected identity, existing evidence
+    checks and common lock. A drained remote stop can close setup only; this
+    cannot allocate a new root, issue consent, or resume a computation.
+    """
+    from runner_job_controller import _read, _once
+    import runner_hlt_v2_desktop as desktop
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_control as control
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_evidence as evidence
+
+    require(approved is True, "RCV_CLOSURE_APPROVAL")
+    owner = link.owner
+    require(owner.hlt_link is link, "RCV_CLOSURE_LINK")
+    lock = owner.runner_execution_lock
+    require(lock.acquire(blocking=False), "RCV_CLOSURE_BUSY")
+    try:
+        def inactive():
+            return (owner.hlt_link is link and link.blocked and link.idle()
+                    and not link.blocks_update() and not getattr(owner,"hlt_v2_queue_pending",False)
+                    and (link.lifecycle is None or link.lifecycle.drained())
+                    and not getattr(link,"root_error",False)
+                    and link.root == trials.current_root(link.base))
+        require(inactive(), "RCV_CLOSURE_NOT_DRAINED")
+        root = link.root
+        rec = pairing.load(root,crypto=link.crypto)
+        require(rec is not None,"RCV_CLOSURE_PAIRING")
+        pid,sid = rec["pairing_id"],rec["session_id"]
+        expected_stop = dict(schema=2,pairing_id=pid,session_id=sid)
+        path = root/desktop.SETUP_STOP
+        # An existing latch is validated, never modified or removed.
+        if os.path.lexists(path):
+            require(_read(path)==expected_stop,"RCV_CLOSURE_LATCH")
+            require(trials.previous_closed(root,crypto=link.crypto)=="EXECUTION_CLOSED",
+                    "RCV_CLOSURE_EXISTING")
+            return "ALREADY_CLOSED"
+        require(_read(root/desktop.SETUP_CLAIM)==dict(schema=2,
+            scope=pairing.legacy.SCOPE,profile_sha256=wire.PROFILE),"RCV_CLOSURE_SETUP_CLAIM")
+        def verify():
+            require(inactive(),"RCV_CLOSURE_NOT_DRAINED")
+            require(pairing.load(root,crypto=link.crypto)==rec,"RCV_CLOSURE_PAIRING_CHANGED")
+            trials._clean_database(root/control.NAME)
+            with control._db(root) as db:
+                _,state,_,sha=control._inspect(db,pid,sid)
+            trials._clean_database(root/control.NAME)
+            require(state=="CONFIRMED","RCV_CLOSURE_CONTROL")
+            pin=contract.read_pin(root,bytes.fromhex(rec["key_hex"]),pid,sid)
+            require(pin["body"]["contract"]["contract_sha256"]==sha,"RCV_CLOSURE_PIN")
+            # Existing capture read-only validates session and setup/execution
+            # consent, execution claim and any historical evidence envelope.
+            evidence.capture(link.base,version=link.runtime["VERSION"],now=link.now(),
+                read_only=True,crypto=link.crypto,trial_root=root)
+            result=audit_prefix(root,runtime,pairing_id=pid,session_id=sid,contract_sha256=sha)
+            require(classify_closure(root,result,setup_stop_verified=False,
+                listener_drained=True)=="REMOTE_STOP_SETUP_LATCH_MISSING","RCV_CLOSURE_PROOF")
+            session=records.RecordIO(root).read(root/cycles.SESSION)
+            baseline=evidence.storage_binding(root,session,sha)
+            return sha,result,baseline
+        first=verify()
+        require(verify()==first,"RCV_CLOSURE_CHANGED")
+        # Only append the previously absent stop latch. Crash/partial write
+        # remains fail-closed via the released previous_closed validator.
+        _once(path,expected_stop)
+        require(trials.previous_closed(root,crypto=link.crypto)=="EXECUTION_CLOSED",
+                "RCV_CLOSURE_READBACK")
+        return "CLOSED"
+    finally:
+        lock.release()
