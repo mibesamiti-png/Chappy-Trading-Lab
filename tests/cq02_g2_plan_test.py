@@ -7,6 +7,8 @@ import unittest
 import cq01_capacity_candidates as capacity
 import cq02_g1_codec_candidate as codec
 import cq02_g2_plan_candidate as planner
+import cq02_g2_journal_candidate as journal
+import runner_hlt_journal as legacy_journal
 import runner_synthetic_cycles as cycles
 import test_runner_zip_synthetic_cycles as fixture
 
@@ -43,6 +45,10 @@ class Projection(unittest.TestCase):
                 cycles.tick.__defaults__)
             tick.__kwdefaults__=cycles.tick.__kwdefaults__
             key=capacity.KEY
+            pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
+            legacy_journal.provision(f.root,pair,sid,40)
+            old_bytes=(f.root/legacy_journal.NAME).read_bytes()
+            journal.provision(f.root,pair,sid,40,profile=profile)
             bound=f.s["pilot_expected"]()
             answer=None;maximum=0;unknown_refusals=0;steps=0;intents=0
             for seq in range(1,31):
@@ -75,11 +81,32 @@ class Projection(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,"STALE:PLAN"):
                         planner.revalidate(plan,dict(before,**{cycles.REVOKED:b"{}"}),
                                            req,authorized=True)
+                # Trusted test harness is single-threaded. Production host
+                # must hold the separate transition lock throughout.
+                journal_before=(f.root/journal.NAME).read_bytes()
+                with self.assertRaisesRegex(ValueError,"UNAUTHORIZED"):
+                    journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
+                                  authorized=lambda:False)
+                with self.assertRaisesRegex(ValueError,"STALE:PLAN"):
+                    journal.claim(f.root,req,plan,snapshot=lambda:dict(before,**{cycles.REVOKED:b"{}"}),
+                                  now=101,authorized=lambda:True)
+                self.assertEqual((f.root/journal.NAME).read_bytes(),journal_before)
+                sha=journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
+                                  authorized=lambda:True)
+                self.assertEqual(sha,codec.request_digest(req))
+                self.assertTrue(journal.status(f.root,pair,sid,profile)["pending_claim"])
                 out=tick(f.root,f.session,f.s,now=lambda:101,authorized=lambda _:True,
                     execution_lock=f.lock,response=answer)
                 self.assertEqual(out,plan["result"])
                 self.assertEqual(snapshot(),dict(before,**dict(plan["writes"])))
                 self.assertEqual(f.computations-count,len(plan["compute_intents"]))
+                journal.save_receipt(f.root,req,out)
+                self.assertEqual(journal.receipt(f.root,pair,sid,profile,seq,sha,
+                                  can_read=lambda:True)["result"],out)
+                self.assertEqual(journal.receipt(f.root,pair,sid,profile,seq,sha,
+                                  can_read=lambda:False)["state"],"METADATA_ONLY")
+                self.assertFalse(journal.status(f.root,pair,sid,profile)["pending_claim"])
+                self.assertEqual((f.root/legacy_journal.NAME).read_bytes(),old_bytes)
                 maximum=max(maximum,plan["max_envelope"])
                 intents+=len(plan["compute_intents"]);steps+=1
                 if out["state"] in ("COMPLETE","STOPPED"):
@@ -102,7 +129,45 @@ class Projection(unittest.TestCase):
             self.assertEqual(intents,1)
             self.assertGreater(unknown_refusals,0)
             self.assertEqual(steps,18)
+            self.assertEqual(journal.status(f.root,pair,sid,profile)["next_seq"],19)
             print("CQ02_G2_PURE_PLAN "+json.dumps(dict(steps=steps,cycles=2,
                 actual_compute=f.computations,preview_compute=0,unknown_bound_refusals=unknown_refusals,
-                max_envelope=maximum,fixture_only=True,production_rpc=False),sort_keys=True),flush=True)
+                max_envelope=maximum,sqlite_committed=steps,legacy_unchanged=True,fixture_only=True,production_rpc=False),sort_keys=True),flush=True)
+        finally:f.doCleanups()
+
+
+    def test_mismatch_after_claim_stops_without_replay(self):
+        f=fixture.SyntheticCycleTests(
+            "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+        f.setUp()
+        try:
+            runtime=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+            (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
+            def snapshot():
+                return {name:(f.root/name).read_bytes() for name in planner.FILES
+                        if (f.root/name).exists()}
+            pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
+            journal.provision(f.root,pair,sid,40,profile=profile)
+            req=dict(capacity.request(1,None),v=2,profile_sha256=profile)
+            plan=planner.project(snapshot(),f.session,runtime,req,now=101,
+                       authorized=True,key=capacity.KEY)
+            before=snapshot()
+            sha=journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
+                              authorized=lambda:True)
+            # A mismatched postclaim outcome is never adopted or retried.
+            with self.assertRaisesRegex(ValueError,"UNCERTAIN_COMMIT:RESULT_MISMATCH"):
+                journal.save_receipt(f.root,req,{"state":"SAVED"})
+            after=(f.root/journal.NAME).read_bytes()
+            self.assertTrue(journal.status(f.root,pair,sid,profile)["pending_claim"])
+            self.assertEqual(journal.receipt(f.root,pair,sid,profile,1,sha,
+                             can_read=lambda:True)["state"],"NEEDS_REVIEW")
+            with self.assertRaisesRegex(ValueError,"UNCERTAIN_COMMIT:PENDING"):
+                journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
+                              authorized=lambda:True)
+            with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):
+                journal.status(f.root,pair,sid,"0"*64)
+            self.assertEqual(snapshot(),before)
+            self.assertEqual((f.root/journal.NAME).read_bytes(),after)
+            self.assertEqual(f.computations,0)
+            print("CQ02_G2_PENDING_MISMATCH_BLOCKED fixture_only",flush=True)
         finally:f.doCleanups()
