@@ -725,7 +725,7 @@ class V2GuiActionTests(unittest.TestCase):
         class Worker:
             def __init__(self,target,daemon):self.target=target
             def start(self):workers.append(self.target)
-        ns=dict(os=os,queue=queue,threading=SimpleNamespace(Thread=Worker),
+        ns=dict(os=os,Path=Path,queue=queue,threading=SimpleNamespace(Thread=Worker),
             messagebox=SimpleNamespace(askyesnocancel=lambda *a,**k:True),
             dual_api=lambda *a,**k:None,job_fetch=lambda api:{},plan_record=lambda q:{})
         exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
