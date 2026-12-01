@@ -126,3 +126,49 @@ class RcvManifest(unittest.TestCase):
                 manifest.fixture_claim_record({record["parent_use_sha256"]:dict(record,state="READY")},
                     e,self.child,**params)
             print("RCV01_FIXTURE_HOLD PASS durable disposable claim reopen duplicate child refused",flush=True)
+
+    def test_disposable_claim_competing_connections_and_failed_transaction(self):
+        import tempfile,os,threading
+        from pathlib import Path
+        from concurrent.futures import ThreadPoolExecutor
+        from runner_hlt_journal import _connection_path
+        e=self.evidence()
+        params=dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900))
+        with tempfile.TemporaryDirectory() as tmp:
+            dbpath=Path(tmp).resolve()/"fixture.sqlite3"
+            os.close(os.open(dbpath,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+            with _connection_path(dbpath,write=True) as db:
+                db.execute("CREATE TABLE fixture_claim (parent TEXT PRIMARY KEY, raw BLOB NOT NULL)")
+            def claim(child,fail=False):
+                with _connection_path(dbpath,write=True) as db:
+                    rows={key:wire.decode(raw) for key,raw in db.execute("SELECT parent,raw FROM fixture_claim")}
+                    row=manifest.fixture_claim_record(rows,e,child,**params)
+                    db.execute("INSERT INTO fixture_claim VALUES (?,?)",
+                        (row["parent_use_sha256"],wire.canonical(row)))
+                    if fail:raise RuntimeError("before transaction commit")
+                return row
+            with self.assertRaisesRegex(RuntimeError,"before transaction commit"):
+                claim(self.child,fail=True)
+            with _connection_path(dbpath) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM fixture_claim").fetchone(),(0,))
+            # No shared Python lock. Separate connections contend for the
+            # existing SQLite BEGIN IMMEDIATE write transaction.
+            barrier=threading.Barrier(2)
+            def compete(child):
+                barrier.wait(timeout=10)
+                try:return ("HOLD",claim(child))
+                except ValueError as exc:return ("REFUSED",str(exc))
+            other=dict(self.child,session_id="9"*32)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures=[pool.submit(compete,x) for x in (self.child,other)]
+                outcomes=[x.result(timeout=15) for x in futures]
+            self.assertEqual(sorted(x[0] for x in outcomes),["HOLD","REFUSED"])
+            winner=next(x[1] for x in outcomes if x[0]=="HOLD")
+            self.assertEqual(next(x[1] for x in outcomes if x[0]=="REFUSED"),"RCV_MANIFEST_PARENT_CONSUMED")
+            with _connection_path(dbpath) as db:
+                self.assertEqual(db.execute("SELECT raw FROM fixture_claim").fetchall(),[(wire.canonical(winner),)])
+            # A committed HOLD cannot be reused even if acknowledgement lost.
+            for child in (self.child,other):
+                with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):claim(child)
+            print("RCV01_CLAIM_CONTENTION PASS rollback_before_commit one_winner two_connections no_reclaim",flush=True)
