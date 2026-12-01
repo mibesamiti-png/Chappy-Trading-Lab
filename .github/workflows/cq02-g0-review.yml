@@ -8,6 +8,7 @@ permissions:
 jobs:
   review:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -272,3 +273,9 @@ jobs:
         shell: bash
         working-directory: lab
         run: python -m unittest discover -s tests -p 'test_runner_zip_hlt_*.py' -v
+      - name: Verify candidate bundle and manifest
+        shell: bash
+        working-directory: lab
+        run: |
+          python scripts/bundle_runner_continuation.py --check
+          python tests/verify_runner_zip_manifest.py
