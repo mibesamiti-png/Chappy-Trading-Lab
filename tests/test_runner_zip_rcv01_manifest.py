@@ -58,3 +58,29 @@ class RcvManifest(unittest.TestCase):
         self.assertNotEqual(self.evidence()["checkpoint_sha256"],e["checkpoint_sha256"])
         self.common=dict(self.common,committed=8)
         with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_PREFIX"):self.evidence()
+
+    def test_schema_numbers_are_not_bools_or_negative_counts(self):
+        original=dict(self.cp)
+        for changed in (dict(schema=True),dict(committed=True),dict(saved_decisions=-1),
+                        dict(saved_decisions=True),dict(original_mutation_limit=True)):
+            self.cp=dict(original,**changed)
+            with self.assertRaises(ValueError):self.evidence()
+        self.cp=dict(original)
+        del self.cp["pairing_id"]
+        with self.assertRaises(ValueError):self.evidence()
+        self.cp=original
+        # Python bool equals integer one; canonical JSON does not.
+        e=self.evidence(tokens_used=29999)
+        bad=dict(e,remaining=dict(e["remaining"],tokens=True))
+        with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_REMAINING"):
+            self.child_auth(bad,allowances=dict(mutations=1,judgments=1,tokens=1))
+    def test_child_rechecks_digest_shapes_and_common_count(self):
+        e=self.evidence()
+        for changed in (dict(checkpoint_sha256="invalid"),dict(kernel_sha256=None),
+                        dict(provider_lineage_sha256="x"*64),dict(storage_binding_sha256=True),
+                        dict(common=dict(e["common"],committed=8)),
+                        dict(common=dict(e["common"],schema=True)),
+                        dict(common=dict(e["common"],common_prefix_sha256="x"*64))):
+            with self.assertRaisesRegex(ValueError,"RCV_MANIFEST_EVIDENCE_VALUES"):
+                self.child_auth(dict(e,**changed))
+        self.assertEqual(self.child_auth(e)["authority"],"NOT_ESTABLISHED")

@@ -56,22 +56,28 @@ def checkpoint_evidence(checkpoint, *, common, provider_lineage_sha256,
     """Proposed immutable evidence; caller independently verifies local inputs.
     First-generation child only until ancestry audit/claim design is approved.
     """
-    require(type(checkpoint) is dict and checkpoint.get("schema")==1
+    require(type(checkpoint) is dict and type(checkpoint.get("schema")) is int
+        and checkpoint["schema"]==1
         and checkpoint.get("kind")=="LOCAL_CHECKPOINT_CANDIDATE"
-        and checkpoint.get("authority")=="NOT_ESTABLISHED","RCV_MANIFEST_CHECKPOINT")
+        and checkpoint.get("authority")=="NOT_ESTABLISHED"
+        and all(k in checkpoint for k in ("profile_sha256","pairing_id","session_id","contract_sha256")),
+        "RCV_MANIFEST_CHECKPOINT")
     p=parent_identity(checkpoint)
     require(exact(common,"schema committed common_prefix_sha256")
         and type(common["schema"]) is int and common["schema"]==1
         and integer(common["committed"],1,40)
+        and integer(checkpoint.get("committed"),1,40)
         and common["committed"]==checkpoint["committed"]
         and wire._hex(common["common_prefix_sha256"],64)
-        and common["common_prefix_sha256"]==checkpoint["common_prefix_sha256"],
+        and common["common_prefix_sha256"]==checkpoint.get("common_prefix_sha256"),
         "RCV_MANIFEST_PREFIX")
     require(wire._hex(provider_lineage_sha256,64) and wire._hex(kernel_sha256,64)
         and (storage_binding_sha256 is None or wire._hex(storage_binding_sha256,64)),
         "RCV_MANIFEST_EVIDENCE")
     remaining=quota(budget)
-    require(budget["mutations_used"]==common["committed"]
+    require(integer(checkpoint.get("saved_decisions"),0,10)
+        and integer(checkpoint.get("original_mutation_limit"),1,40)
+        and budget["mutations_used"]==common["committed"]
         and budget["mutations_limit"]==checkpoint["original_mutation_limit"]
         and budget["judgments_used"]>=checkpoint["saved_decisions"],
         "RCV_MANIFEST_CUMULATIVE")
@@ -104,7 +110,19 @@ def child_authorization(evidence, child, *, consent_sha256, issued, expires,
     require(evidence["parent_use_sha256"] not in consumed_parent_ids,
         "RCV_MANIFEST_PARENT_CONSUMED")
     remain=quota(evidence["budget"])
-    require(evidence["remaining"]==remain,"RCV_MANIFEST_REMAINING")
+    require(exact(evidence["remaining"],"mutations judgments tokens")
+        and all(type(evidence["remaining"][k]) is int and evidence["remaining"][k]==remain[k]
+                for k in remain),"RCV_MANIFEST_REMAINING")
+    common=evidence["common"]
+    require(exact(common,"schema committed common_prefix_sha256")
+        and type(common["schema"]) is int and common["schema"]==1
+        and integer(common["committed"],1,40)
+        and common["committed"]==evidence["budget"]["mutations_used"]
+        and wire._hex(common["common_prefix_sha256"],64)
+        and all(wire._hex(evidence[k],64) for k in
+                ("checkpoint_sha256","kernel_sha256","provider_lineage_sha256"))
+        and (evidence["storage_binding_sha256"] is None or wire._hex(evidence["storage_binding_sha256"],64)),
+        "RCV_MANIFEST_EVIDENCE_VALUES")
     require(wire._hex(consent_sha256,64)
         and integer(now,1,2**63-1)
         and integer(issued,evidence["budget"]["issued"],now)
