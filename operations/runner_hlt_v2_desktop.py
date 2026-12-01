@@ -94,6 +94,8 @@ class DesktopBinding:
         self.cancel=threading.Event();self.lifecycle=None;self.reserved=False
         self.control=None;self.combined=None;self.host=None
         self.session=None;self.binding=None;self.blocked=root_error
+        self.storage_state='NOT_BOUND';self.storage_attempted=False
+        self.evidence_state='NOT_FINAL';self.evidence_attempted=False
         self.auto_restore=auto_restore is True;self.attempted=False
         self.status='v2 設定要確認 / 自動再作成なし' if root_error else 'v2 接続準備中'
 
@@ -159,7 +161,7 @@ class DesktopBinding:
             raise
         finally:lock.release()
 
-    def authorize_execution(self,queue_record,*,approved=False,seconds=1800):
+    def authorize_execution(self,queue_record,*,approved=False,seconds=1800,storage_approved=False):
         """Explicit owner approval for one finite synthetic session.
 
         A trusted desktop caller supplies its already verified queue record.
@@ -182,7 +184,11 @@ class DesktopBinding:
                 and queue_record.get("scope")=="PROPOSAL_ONLY"
                 and queue_record.get("research_access")=="LOCKED"
                 and queue_record.get("holdout")=="LOCKED","MALFORMED:EXECUTION_SCOPE")
-            names=(EXECUTION_CLAIM,EXECUTION_CONSENT,cycles.SESSION,cycles.REVOKED,journal.NAME)
+            import runner_hlt_v2_evidence as evidence
+            import runner_research_store as store
+            require(type(storage_approved) is bool,"MALFORMED:STORAGE_CONSENT")
+            names=(EXECUTION_CLAIM,EXECUTION_CONSENT,cycles.SESSION,cycles.REVOKED,journal.NAME,evidence.STORAGE)
+            baseline=store.store_binding(self.base/"research_store.sqlite",require_capacity=True) if storage_approved else None
             require(not any(os.path.lexists(self.root/name) for name in names),
                 "UNCERTAIN_COMMIT:EXECUTION_ALREADY_BOUND")
             session=dict(schema=1,scope=pairing.legacy.SCOPE,session_id=self.record["session_id"],
@@ -199,6 +205,8 @@ class DesktopBinding:
                 profile=wire.PROFILE,contract_sha256=binding["contract_sha256"])
             require(self.setup_allowed() and self.control.read_binding()==binding,
                 "UNAUTHORIZED:DESKTOP_EXECUTION")
+            if baseline is not None:
+                _once(self.root/evidence.STORAGE,evidence.storage_record(session,binding["contract_sha256"],baseline))
             _once(self.root/EXECUTION_CONSENT,execution_record(self.record,session,binding,self.token))
             require(io.read(self.root/cycles.SESSION)==session,"UNCERTAIN_COMMIT:SESSION")
             return session
@@ -321,6 +329,63 @@ class DesktopBinding:
     def blocks_update(self):
         return self.reserved or (self.lifecycle is not None and self.lifecycle.blocks_update())
 
+    def capture_evidence(self):
+        """Only after drain, or while inactive with common lock held."""
+        if self.evidence_attempted or not os.path.lexists(self.root/EXECUTION_CONSENT):return
+        lock=self.owner.runner_execution_lock
+        if not lock.acquire(blocking=False):return
+        try:
+            import runner_hlt_v2_evidence as evidence
+            if (os.path.lexists(self.root/evidence.STORAGE) and not self.storage_attempted
+                    and not os.path.lexists(self.root/cycles.REVOKED) and self.session is not None
+                    and self.now()<self.session["expires"]):
+                return
+            self.evidence_attempted=True
+            self.evidence_state,report=evidence.capture(self.base,version=self.runtime["VERSION"],
+                now=self.now(),crypto=self.crypto)
+            if self.evidence_state in ("SAVED","REPLAY"):
+                self.storage_state=report["db_save"]
+                self.status+=" / "+legacy.DesktopLink.storage_text(self.storage_state)+" / ローカル証拠保存済み"
+        except Exception:
+            self.evidence_state="NEEDS_REVIEW"
+            self.status+=" / ローカル証拠保存要確認"
+        finally:lock.release()
+
+    def save_committed_terminal(self):
+        """Run once after the receipt is committed; never run a kernel tick.
+
+        A busy worker is not a failed attempt. After acquiring both locks,
+        preserve an ambiguous outcome for review rather than retry in a loop.
+        """
+        if self.storage_attempted:return self.storage_state
+        if self.host is None:return "PENDING"
+        mutation=self.host._args["mutation_lock"]
+        if not mutation.acquire(blocking=False):return "PENDING"
+        lock=self.owner.runner_execution_lock
+        if not lock.acquire(blocking=False):
+            mutation.release();return "PENDING"
+        try:
+            import runner_hlt_v2_evidence as evidence
+            baseline=evidence.storage_binding(self.root,self.session,self.binding["contract_sha256"])
+            if baseline is None:
+                self.storage_attempted=True;self.storage_state="NOT_BOUND";return self.storage_state
+            terminal=self.io.read(self.root/"synthetic_cycle_terminal.local.json")
+            if not evidence.counts(self.root,self.record["pairing_id"],self.record["session_id"],
+                    self.binding["contract_sha256"],terminal)["terminal_match"]:
+                return "PENDING"
+            self.storage_attempted=True
+            def allowed():
+                return (self.execution_allowed() and self.control.read_binding()==self.binding
+                    and not journal.stopped(self.root,self.record["pairing_id"],self.record["session_id"],
+                        wire.PROFILE,contract_sha256=self.binding["contract_sha256"]))
+            self.storage_state=evidence.persist_terminal(self.root,self.base/"research_store.sqlite",
+                self.record["pairing_id"],self.session,self.binding["contract_sha256"],authorized=allowed)
+        except Exception:
+            self.storage_attempted=True;self.storage_state="NEEDS_REVIEW"
+        finally:
+            lock.release();mutation.release()
+        return self.storage_state
+
     def poll(self):
         self.sample_auth()
         if self.lifecycle is None:
@@ -329,6 +394,7 @@ class DesktopBinding:
                 self.attempted=True
                 if os.path.lexists(self.root/SETUP_STOP) or os.path.lexists(self.root/cycles.REVOKED):
                     self.status='v2 取消済み / 保存結果保持';self.blocked=True
+                    self.capture_evidence()
                     return
                 try:self.start(approved=True)
                 except Exception:
@@ -336,6 +402,7 @@ class DesktopBinding:
             return
         if self.lifecycle.drained():
             if self.reserved:
+                self.capture_evidence()
                 self.owner.busy=self.owner.parquet_busy=False;self.reserved=False
                 self.owner.buttons()
             return
@@ -366,5 +433,7 @@ class DesktopBinding:
                 '終了済み / 保存結果保持' if snap['state'] in ('COMPLETE','STOPPED') else '研究通信待受'))
             self.status='v2 '+state+' / 状態変更枠 %d/%d'%(
                 counters['next_seq']-(0 if pending else 1),counters['max_ticks'])
+            if not pending and snap['state'] in ('COMPLETE','STOPPED'):
+                self.status+=' / '+legacy.DesktopLink.storage_text(self.save_committed_terminal())
         except Exception:
             self.status='v2 記録要確認 / 自動再実行なし';self.shutdown()

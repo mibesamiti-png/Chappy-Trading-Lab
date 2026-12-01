@@ -393,11 +393,10 @@ class ContractInterop(unittest.TestCase):
             self.assertTrue((root/desk.SETUP_STOP).exists())
             import runner_hlt_v2_evidence as evidence
             original={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
-            self.assertEqual(evidence.capture(base,version="0.8.62",now=103,read_only=True,crypto=crypto),
-                             ("MISSING",None))
+            self.assertEqual(link.evidence_state,"SAVED")
             with owner.runner_execution_lock:
                 state,report=evidence.capture(base,version="0.8.62",now=103,crypto=crypto)
-            self.assertEqual(state,"SAVED")
+            self.assertEqual(state,"REPLAY")
             self.assertEqual((report["kind"],report["authority"],report["mutations"],report["committed"]),
                              ("PARTIAL_STOP","REVOKED",1,1))
             self.assertIsNone(report["completed_cycles"])
@@ -468,3 +467,76 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("CQ02_G4_INACTIVE_STOP PASS no_current_token no_listener immutable_session no_regrant",flush=True)
+
+
+    def test_desktop_auto_db_save_and_drained_evidence(self):
+        import threading
+        import socket
+        from types import SimpleNamespace
+        import runner_hlt_v2_desktop as desk
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_wire as wire
+        import runner_hlt_v2_evidence as evidence
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        import test_runner_zip_synthetic_cycles as fixture
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            source=migration.PreflightTests("test_lab_owned_store_direct_pair_no_intermediate")
+            source.setUp();self.addCleanup(source.doCleanups)
+            outputs,approved_data=source.output_pair()
+            db=base/"research_store.sqlite"
+            original=store.import_pair(source.path,outputs,db,approved=True,approved_artifacts=list(approved_data))
+            baseline=store.store_binding(db)
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,
+                parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+                saved_token="fixture",token=SimpleNamespace(get=lambda:"fixture"),
+                runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            root=base/desk.FOLDER;rec=pairing.load(root,crypto=crypto)
+            pair,sid,key=rec["pairing_id"],rec["session_id"],bytes.fromhex(rec["key_hex"])
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
+            link.start(approved=True)
+            try:
+                hs=Store(FileFixtureVault(base/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                c=hub.ControlClient(hs,Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:101)
+                c.setup("fixture")
+                link.authorize_execution(f.session["queue_record"],approved=True,storage_approved=True)
+                link.attach_existing(approved=True)
+                self.assertTrue((root/evidence.STORAGE).exists())
+                answer=None
+                for seq in range(1,31):
+                    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                        session_id=sid,request_id="%032x"%seq,issued=101,op="tick",seq=seq,
+                        body={"response":answer})
+                    out=client.validate_response(client.loopback_post(port,wire.sign(req,"request",key=key)),key,req)
+                    if out["state"] in ("COMPLETE","STOPPED"):break
+                    answer=f.answer(out) if out["state"]=="NEED_DECISION" else None
+                else:self.fail("finite terminal missing")
+                self.assertEqual(out["completed_cycles"],2)
+                self.assertEqual(f.computations,1)
+                self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"NOT_SAVED")
+                link.poll()
+                self.assertEqual(link.storage_state,"SAVED")
+                self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"SAVED")
+                saved=db.read_bytes()
+                link.poll();self.assertEqual(db.read_bytes(),saved)
+                self.assertEqual(store.inspect_store(db,verify_artifacts=True),original)
+            finally:
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+            self.assertFalse(link.blocks_update())
+            self.assertEqual(link.evidence_state,"SAVED")
+            state,report=evidence.capture(base,version="0.8.62",now=102,read_only=True,crypto=crypto)
+            self.assertEqual((state,report["kind"],report["db_save"],report["completed_cycles"]),
+                             ("REPLAY","TERMINAL","SAVED",2))
+            self.assertEqual(db.read_bytes(),saved)
+            self.assertEqual(f.computations,1)
+            print("CQ02_G4_DESKTOP_STORAGE PASS opt_in actual_http terminal auto_save drained_evidence no_recompute",flush=True)

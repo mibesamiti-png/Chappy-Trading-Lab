@@ -740,7 +740,7 @@ class V2GuiActionTests(unittest.TestCase):
                 poll=lambda:calls.append('POLL'))
             def stop(**kw):cancel.set();state['drained']=True
             link.stop=stop
-            owner=SimpleNamespace(hlt_link=link,hlt_v2_selected=True,closing=False,
+            owner=SimpleNamespace(path=str(Path(tmp)/'existing.sqlite'),hlt_link=link,hlt_v2_selected=True,closing=False,
                 saved_token='fixture',token=SimpleNamespace(get=lambda:'fixture'),
                 hlt_modules={'runner_hlt_v2_desktop':SimpleNamespace(EXECUTION_CONSENT='consent.json')},
                 hlt_setup_prompt=False,root=SimpleNamespace(after=lambda _,cb:callbacks.append(cb)),

@@ -28,7 +28,7 @@ NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runn
          'runner_hlt_v2_records',
          'runner_hlt_v2_pairing',
          'runner_hlt_v2_control',
-         'runner_hlt_v2_desktop')
+         'runner_hlt_v2_desktop', 'runner_hlt_v2_evidence')
 
 
 def block():
