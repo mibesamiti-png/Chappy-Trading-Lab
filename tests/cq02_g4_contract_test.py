@@ -480,9 +480,14 @@ class ContractInterop(unittest.TestCase):
         # No imported development adapter may stand in for the installed code.
         root_dir=Path(__file__).resolve().parents[1]
         source=root_dir/"operations/runner_dist/START_GUI.pyw"
-        manifest=json.loads((root_dir/"operations/runner_release.json").read_text(encoding="utf-8"))
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),manifest["files"]["START_GUI.pyw"])
-        tree=ast.parse(source.read_text(encoding="utf-8"))
+        # Distribution updater consumes raw committed Git bytes, not the
+        # checkout after Windows core.autocrlf conversion. Reuse verifier.
+        from verify_runner_zip_manifest import committed
+        manifest=json.loads(committed("operations/runner_release.json"))
+        raw=committed("operations/runner_dist/START_GUI.pyw")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),manifest["files"]["START_GUI.pyw"])
+        self.assertEqual(source.read_text(encoding="utf-8"),raw.decode("utf-8"))
+        tree=ast.parse(raw.decode("utf-8"))
         nodes=[n for n in tree.body if
             (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules") or
             (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
