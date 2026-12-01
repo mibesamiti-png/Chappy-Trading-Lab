@@ -3,6 +3,9 @@ on:
   push:
     branches: ['chat/ai-communication-quality-audit-20261130']
     paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g1_codec_candidate.py', 'tests/cq02_g2_*.py', 'tests/cq02_g4_*.py', 'tests/cq02_windows_gui_smoke.py', 'operations/runner_hlt_v2_*.py', 'operations/runner_synthetic_cycles.py', 'operations/runner_hlt_journal.py', 'operations/runner_dist/START_GUI.pyw']
+  pull_request:
+    branches: ['chat/runner-source-releases-20261128']
+    paths: ['.github/workflows/cq02-g0-review.yml', 'tests/cq02_g4_contract_test.py', 'operations/runner_hlt_v2_trials.py']
 permissions:
   contents: read
 jobs:

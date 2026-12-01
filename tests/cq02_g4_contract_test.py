@@ -327,7 +327,8 @@ class ContractInterop(unittest.TestCase):
             desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
             record=pairing.load(root,crypto=crypto)
             pair,sid,key=record["pairing_id"],record["session_id"],bytes.fromhex(record["key_hex"])
-            with self.assertRaises(FileExistsError):desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            with self.assertRaisesRegex(ValueError,"UNAUTHORIZED:EXISTING_SETUP"):
+                desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
             link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
             with self.assertRaises(ValueError):link.start()
             link.start(approved=True)
@@ -415,6 +416,59 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("CQ02_G4_DESKTOP_RESTORE PASS same_port fresh_proof persisted_consent tick_preserved durable_stop no_regrant",flush=True)
+            # Reuse the actual independent Hub client and the same drained
+            # local port, but require a new identity and separate consent.
+            import runner_hlt_v2_trials as trials
+            self.assertEqual(trials.previous_closed(root,crypto=crypto),"EXECUTION_CLOSED")
+            owner.hlt_link=stopped
+            new_path=desk.prepare_setup(owner,approved=True,fresh=True,port=port,crypto=crypto)
+            new_root=new_path.parent
+            self.assertEqual(new_root,base/trials.TRIALS/"trial-01")
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            new=pairing.load(new_root,crypto=crypto)
+            self.assertTrue(all(new[k]!=record[k] for k in ("pairing_id","session_id","key_hex")))
+            fresh=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:104,crypto=crypto)
+            self.assertEqual(fresh.root,new_root)
+            fresh.start(approved=True)
+            try:
+                with self.assertRaises(hub_codec.CodecError):
+                    c.reconnect()
+                new_store=Store(FileFixtureVault(base/"hub-new.json"))
+                new_store.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                peer=Pairing(port,new["pairing_id"],new["session_id"],bytes.fromhex(new["key_hex"]))
+                fresh_client=hub.ControlClient(new_store,peer,transport=client.control_post,
+                    allowed=lambda:True,now=lambda:104)
+                fresh_binding=fresh_client.setup("fixture")
+                self.assertNotEqual(fresh_binding["contract_sha256"],b["contract_sha256"])
+                self.assertFalse((new_root/cycles.SESSION).exists())
+                self.assertFalse((new_root/journal.NAME).exists())
+                with self.assertRaises(ValueError):fresh.authorize_execution(f.session["queue_record"])
+                self.assertFalse((new_root/cycles.SESSION).exists())
+                granted=fresh.authorize_execution(f.session["queue_record"],approved=True)
+                self.assertEqual(granted["session_id"],new["session_id"])
+                fresh.attach_existing(approved=True)
+                self.assertTrue(fresh.execution_allowed())
+                # An authenticated old data request cannot be reused.
+                with self.assertRaises(hub_codec.CodecError):
+                    client.loopback_post(port,wire.sign(req,"request",key=key))
+                fresh_req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,
+                    pairing_id=new["pairing_id"],session_id=new["session_id"],
+                    request_id="2"*32,issued=104,op="tick",seq=1,body={"response":None})
+                out=client.validate_response(client.loopback_post(port,wire.sign(fresh_req,"request",key=peer.key)),peer.key,fresh_req)
+                self.assertEqual(out["state"],"NEED_DECISION")
+                self.assertEqual(f.computations,0)
+                self.assertEqual(evidence.capture(base,version="0.8.62",now=104,read_only=True,
+                    crypto=crypto,trial_root=root),("REPLAY",report))
+                self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+                fresh.stop(approved=True)
+            finally:
+                fresh.shutdown()
+                fresh.lifecycle._drain.join(timeout=15);fresh.poll()
+                self.assertFalse(fresh.blocks_update())
+            self.assertEqual(trials.previous_closed(new_root,crypto=crypto),"EXECUTION_CLOSED")
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            print("V2_FRESH_INDEPENDENT_HUB PASS fresh_contract separate_grant stale_peer_refused old_evidence_preserved",flush=True)
+
 
 
     def test_inactive_owner_stop_without_current_token(self):
