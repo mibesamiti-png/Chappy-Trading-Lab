@@ -6076,6 +6076,12 @@ class DataDesktop(UpdateDesktop):
         self.root.after(2000,self.auto_remote_poll)
 
     def hlt_poll(self):
+        # Keep the owner reservation until the finite setup worker returns.
+        # A drained listener alone does not mean the desktop is idle.
+        if (getattr(self,'hlt_v2_queue_pending',False) and self.hlt_link.lifecycle is not None
+                and self.hlt_link.lifecycle.drained()):
+            self.root.after(500,self.hlt_poll)
+            return
         self.hlt_link.poll()
         self.hlt_btn.configure(text='Hub連携 v2' if self.hlt_v2_selected else ('Hub待受・停止' if self.hlt_link.blocks_update() else 'Hub連携'))
         if getattr(self,'hlt_last_status',None)!=self.hlt_link.status:
@@ -6273,6 +6279,8 @@ class DataDesktop(UpdateDesktop):
             version=messagebox.askyesnocancel('Hub通信方式',
                 'はい: 新しいUTF-8通信 v2（接続設定のみ）\nいいえ: 従来方式 v1\nキャンセル: 設定しない',parent=self.root)
             if version is None:return
+            if self.closing or self.hlt_link is not link or not link.idle() or self.saved_token!=token or self.token.get().strip()!=token:
+                self.hlt_diagnostic('CHANGED');return
             if version is True:
                 modules=continuation_modules(include_v2=True)
                 v2=modules['runner_hlt_v2_desktop']
@@ -6347,25 +6355,28 @@ class DataDesktop(UpdateDesktop):
 
     def hlt_v2_settings(self):
         link=self.hlt_link
+        if self.closing or getattr(self,'hlt_setup_prompt',False):return
         if not link.blocks_update():
             self.log('Hub v2：'+link.status)
             return
-        if getattr(self,'hlt_setup_prompt',False):return
         self.hlt_setup_prompt=True
+        started=False
         try:
-            # Existing execution consent is restored by poll after fresh proof.
-            # The owner chooses a new finite execution only if none exists.
             module=self.hlt_modules['runner_hlt_v2_desktop']
             can_authorize=link.host is None and not os.path.lexists(link.root/module.EXECUTION_CONSENT)
             if can_authorize:
                 try:link.control.read_binding()
                 except Exception:can_authorize=False
             if can_authorize:
+                token=self.saved_token
                 choice=messagebox.askyesnocancel('Hub v2 実行同意',
                     'はい: 最大2人工サイクル・40状態変更・30分の実行を許可。市場・2026・私有研究・公開投稿・外部AI送信は許可しません。\nいいえ: 接続を永続取消\nキャンセル: 変更しない',parent=self.root)
                 if choice is None:return
                 if choice is True:
-                    token=self.saved_token
+                    if (self.closing or self.hlt_link is not link or not link.reserved or
+                            link.cancel.is_set() or not link.setup_allowed() or
+                            self.saved_token!=token or self.token.get().strip()!=token):
+                        self.hlt_diagnostic('CHANGED');return
                     result=queue.Queue()
                     def work():
                         try:
@@ -6376,23 +6387,33 @@ class DataDesktop(UpdateDesktop):
                         try:ok,record=result.get_nowait()
                         except queue.Empty:
                             self.root.after(100,done);return
+                        self.hlt_v2_queue_pending=False
                         self.hlt_setup_prompt=False
+                        if (self.hlt_link is not link or self.closing or link.cancel.is_set() or
+                                not link.reserved or not link.setup_allowed() or
+                                self.saved_token!=token or self.token.get().strip()!=token):
+                            self.hlt_diagnostic('CHANGED');return
+                        if not ok:
+                            self.hlt_diagnostic('QUEUE');return
                         try:
-                            if not ok:raise ValueError('QUEUE')
-                            if self.hlt_link is not link or self.closing or self.saved_token!=token or self.token.get().strip()!=token:
-                                raise ValueError('CHANGED')
                             link.authorize_execution(record,approved=True)
                             link.attach_existing(approved=True)
                         except Exception:self.hlt_diagnostic('PARTIAL')
-                    threading.Thread(target=work,daemon=False).start()
+                    self.hlt_v2_queue_pending=True
+                    try:threading.Thread(target=work,daemon=False).start()
+                    except BaseException:
+                        self.hlt_v2_queue_pending=False
+                        raise
+                    started=True
                     self.root.after(100,done)
                     return
             elif not messagebox.askyesno('Hub v2 停止','接続・既存実行許可を永続取消しますか？',parent=self.root):
                 return
+            if self.hlt_link is not link or self.closing:return
             try:link.stop(approved=True)
             except Exception:self.log('Hub v2：取消保存を確認できません。通信停止。')
         finally:
-            if not locals().get('choice') is True:self.hlt_setup_prompt=False
+            if not started:self.hlt_setup_prompt=False
 
     def stop(self):
         link=getattr(self,'hlt_link',None)
@@ -7898,6 +7919,7 @@ class DataDesktop(UpdateDesktop):
         self.log('PyArrow：' + ('候補あり（動作未検証）' if found else '未検出') + '。登録市場ZIPは未読。')
 
     def update_tick(self):
+        if getattr(self,'hlt_v2_queue_pending',False):return False
         link=getattr(self,'hlt_link',None)
         if link is not None and link.blocks_update():
             return False

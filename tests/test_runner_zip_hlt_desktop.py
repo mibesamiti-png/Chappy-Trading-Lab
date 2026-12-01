@@ -710,3 +710,58 @@ class ProcessRecoveryTests(unittest.TestCase):
         self.assertEqual((root/desktop.CONSENT).read_bytes(),consent)
         self.assertTrue((root/cycles.REVOKED).exists())
         self.assertEqual(journal.status(root,record['pairing_id'],record['session_id'])['next_seq'],3)
+
+
+class V2GuiActionTests(unittest.TestCase):
+    """Execute actual GUI methods with deterministic Tk/worker stand-ins."""
+    def test_late_queue_reply_after_stop_never_creates_consent(self):
+        import queue
+        source=Path(__file__).resolve().parents[1]/'operations/runner_dist/START_GUI.pyw'
+        tree=ast.parse(source.read_text(encoding='utf-8'))
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='DataDesktop')
+        methods=[n for n in cls.body if isinstance(n,ast.FunctionDef) and n.name in
+                 ('hlt_v2_settings','hlt_poll','update_tick','stop','close')]
+        callbacks=[];workers=[];calls=[]
+        class Worker:
+            def __init__(self,target,daemon):self.target=target
+            def start(self):workers.append(self.target)
+        ns=dict(os=os,queue=queue,threading=SimpleNamespace(Thread=Worker),
+            messagebox=SimpleNamespace(askyesnocancel=lambda *a,**k:True),
+            dual_api=lambda *a,**k:None,job_fetch=lambda api:{},plan_record=lambda q:{})
+        exec(compile(ast.Module(body=methods,type_ignores=[]),str(source),'exec'),ns)
+        with tempfile.TemporaryDirectory() as tmp:
+            cancel=threading.Event()
+            state={'drained':False}
+            link=SimpleNamespace(root=Path(tmp),host=None,reserved=True,cancel=cancel,
+                control=SimpleNamespace(read_binding=lambda:{}),setup_allowed=lambda:not cancel.is_set(),
+                lifecycle=SimpleNamespace(drained=lambda:state['drained']),
+                blocks_update=lambda:True,authorize_execution=lambda *a,**k:calls.append('GRANT'),
+                attach_existing=lambda **k:calls.append('ATTACH'),status='fixture',
+                poll=lambda:calls.append('POLL'))
+            def stop(**kw):cancel.set();state['drained']=True
+            link.stop=stop
+            owner=SimpleNamespace(hlt_link=link,hlt_v2_selected=True,closing=False,
+                saved_token='fixture',token=SimpleNamespace(get=lambda:'fixture'),
+                hlt_modules={'runner_hlt_v2_desktop':SimpleNamespace(EXECUTION_CONSENT='consent.json')},
+                hlt_setup_prompt=False,root=SimpleNamespace(after=lambda _,cb:callbacks.append(cb)),
+                hlt_diagnostic=lambda code:calls.append(code),log=lambda s:None,
+                hlt_poll=lambda:None)
+            ns['hlt_v2_settings'](owner)
+            self.assertTrue(owner.hlt_v2_queue_pending)
+            self.assertTrue(owner.hlt_setup_prompt)
+            self.assertEqual(len(workers),1)
+            ns['stop'](owner)
+            ns['hlt_poll'](owner)
+            self.assertNotIn('POLL',calls)
+            self.assertFalse(ns['update_tick'](owner))
+            workers[0]()
+            callbacks[0]()
+            self.assertFalse(owner.hlt_v2_queue_pending)
+            self.assertFalse(owner.hlt_setup_prompt)
+            self.assertEqual(calls,['CHANGED'])
+            self.assertFalse((Path(tmp)/'consent.json').exists())
+            # A stopped setup cannot acquire consent even if the modal returns Yes.
+            ns['hlt_v2_settings'](owner)
+            self.assertEqual(len(workers),1)
+            self.assertFalse(owner.hlt_setup_prompt)
+            print('CQ02_G4_GUI_ACTION PASS late_queue_stop update_gate no_grant',flush=True)
