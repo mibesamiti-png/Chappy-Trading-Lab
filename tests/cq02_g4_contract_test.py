@@ -53,3 +53,75 @@ class ContractInterop(unittest.TestCase):
             b.accept(hub.proof(hs,p.key,"HUB",challenge=d,**ids))
             self.assertEqual(a.read(),b.read())
             print("CQ02_G4_BILATERAL PASS contract_sha256="+lab.digest(lt)+" authority=NOT_ESTABLISHED fixture_only",flush=True)
+
+
+    def test_bounded_host_transport_and_wrong_contract_stop(self):
+        import http.client
+        import threading
+        import cq02_g4_host_candidate as host
+        import cq02_g1_codec_candidate as lc
+        import cq02_g2_journal_candidate as db
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            binding=dict(profile_sha256=lc.PROFILE,contract_sha256="c"*64,
+                         pairing_id=pair,session_id=sid)
+            db.provision(root,pair,sid,40,profile=lc.PROFILE,contract_sha256="c"*64)
+            cancel=threading.Event();lock=threading.Lock();revokes=[]
+            def revoke():
+                revokes.append(True);return True
+            def forbidden(*args,**kwargs):
+                raise AssertionError("status/stop cannot execute kernel")
+            args=dict(root=root,key=key,pairing=pair,session=dict(session_id=sid,issued=100,expires=700),
+                runtime={},now=lambda:101,pin=lambda:dict(binding),
+                authorized=lambda:True,can_read=lambda:True,
+                snapshot=forbidden,transition=forbidden,mutation_lock=lock,
+                cancel=cancel,revoke=revoke,public_status=lambda:dict(state="WAITING",reason=None,completed_cycles=0),
+                app_version="CQ2_FIXTURE")
+            h=host.Host(**args)
+            srv=host.LoopbackServer(0,h.dispatch,fixture_ephemeral=True)
+            thread=threading.Thread(target=srv.serve_forever,daemon=True)
+            thread.start()
+            try:
+                def request(op,rid):
+                    return dict(v=2,kind="request",profile_sha256=lc.PROFILE,pairing_id=pair,
+                                session_id=sid,request_id=rid*32,issued=101,op=op,seq=None,body={})
+                req=request("status","1")
+                raw=lc.sign(req,"request",key=key)
+                def post_bad(path,headers,body):
+                    conn=http.client.HTTPConnection("127.0.0.1",srv.server_port,timeout=3)
+                    try:
+                        conn.request("POST",path,body=body,headers=headers)
+                        response=conn.getresponse()
+                        self.assertEqual(response.status,400)
+                        self.assertEqual(response.read(),b"REFUSED")
+                    finally:conn.close()
+                headers={"Content-Type":"application/json"}
+                before=(root/db.NAME).read_bytes()
+                post_bad("/hlt/v1/rpc",headers,raw)
+                post_bad(host.PATH,dict(headers,Origin="https://invalid.example"),raw)
+                post_bad(host.PATH,{"Content-Type":"text/plain"},raw)
+                post_bad(host.PATH,headers,b"{}")
+                self.assertEqual((root/db.NAME).read_bytes(),before)
+                result=client.validate_response(client.loopback_post(srv.server_port,raw),key,req)
+                self.assertEqual(result["next_seq"],1)
+                stop=request("stop","2")
+                stop_raw=lc.sign(stop,"request",key=key)
+                binding["contract_sha256"]="d"*64
+                before=(root/db.NAME).read_bytes()
+                post_bad(host.PATH,headers,stop_raw)
+                self.assertFalse(cancel.is_set())
+                self.assertEqual(revokes,[])
+                self.assertEqual((root/db.NAME).read_bytes(),before)
+                with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):host.Host(**args)
+                binding["contract_sha256"]="c"*64
+                with lock:
+                    result=client.validate_response(client.loopback_post(srv.server_port,stop_raw),key,stop)
+                    self.assertEqual(result["state"],"STOPPED")
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(revokes,[True])
+                self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256="c"*64))
+                print("CQ02_G4_HOST PASS actual_loopback strict_headers wrong_contract_stop no_kernel fixture_only",flush=True)
+            finally:
+                srv.shutdown();srv.server_close();thread.join(timeout=2)
