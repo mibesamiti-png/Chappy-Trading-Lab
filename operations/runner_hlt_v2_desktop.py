@@ -26,6 +26,7 @@ from runner_private_results import _digest
 SETUP_CONSENT="hlt_v2_setup_consent.local.json"
 EXECUTION_CONSENT="hlt_v2_execution_consent.local.json"
 FOLDER="hlt_v2"
+SETUP_STOP="hlt_v2_setup_stopped.local.json"
 SETUP_CLAIM="hlt_v2_setup_claim.local.json"
 EXECUTION_CLAIM="hlt_v2_execution_claim.local.json"
 
@@ -82,15 +83,19 @@ def prepare_setup(owner,*,approved=False,port=legacy.PORT,crypto=pairing._crypto
     finally:lock.release()
 
 class DesktopBinding:
-    def __init__(self,owner,runtime,*,now,crypto=pairing._crypto):
+    def __init__(self,owner,runtime,*,now,crypto=pairing._crypto,auto_restore=False):
         self.owner=owner;self.runtime=validators.bind_runtime(runtime)
         self.base=_directory(Path(owner.path).parent)
-        self.root=_directory(self.base/FOLDER)
+        self.root=self.base/FOLDER
+        try:_directory(self.root);root_error=False
+        except (ValueError,OSError):root_error=True
         self.now=now;self.crypto=crypto
         self.auth_valid=False;self.token=None;self.record=None
         self.cancel=threading.Event();self.lifecycle=None;self.reserved=False
         self.control=None;self.combined=None;self.host=None
-        self.session=None;self.binding=None;self.blocked=False
+        self.session=None;self.binding=None;self.blocked=root_error
+        self.auto_restore=auto_restore is True;self.attempted=False
+        self.status='v2 設定要確認 / 自動再作成なし' if root_error else 'v2 接続準備中'
 
     def idle(self):
         o=self.owner
@@ -105,6 +110,7 @@ class DesktopBinding:
         try:
             return (self.auth_valid and not self.blocked and not self.owner.closing
                 and self.owner.saved_token==self.token and self.record is not None
+                and not os.path.lexists(self.root/SETUP_STOP)
                 and pairing.load(self.root,crypto=self.crypto)==self.record
                 and _read(self.root/SETUP_CONSENT)==setup_record(self.record,self.token))
         except Exception:return False
@@ -122,7 +128,7 @@ class DesktopBinding:
         except Exception:return False
 
     def start(self,*,approved=False):
-        require(approved is True and self.idle() and not self.reserved and self.lifecycle is None,
+        require(approved is True and not self.blocked and self.idle() and not self.reserved and self.lifecycle is None,
                 "UNAUTHORIZED:DESKTOP_SETUP")
         # The legacy listener cannot be running, nor can an unrevoked old trial
         # be silently superseded. The caller must drain every existing writer.
@@ -142,6 +148,7 @@ class DesktopBinding:
             self.owner.busy=self.owner.parquet_busy=True;self.reserved=True
             self.owner.buttons()
             self.lifecycle.start()
+            self.attempted=True;self.status='v2 接続認証待ち / 実行権限は別途'
         except BaseException:
             self.blocked=True
             if self.lifecycle is not None and self.lifecycle.blocks_update():
@@ -223,6 +230,7 @@ class DesktopBinding:
                 public_status=self.public_status,app_version=self.runtime["VERSION"],
                 fixed_result_bound=self.runtime["pilot_expected"]())
             self.combined.attach(host,approved=True);self.host=host
+            self.status='v2 研究通信待受 / 保存済み許可'
         finally:lock.release()
 
     def transition(self,response):
@@ -261,6 +269,11 @@ class DesktopBinding:
                 require(self.record is not None and self.session['session_id']==self.record['session_id'],
                         'STALE:DESKTOP_SESSION')
             if self.session is not None:self.revoke()
+            if self.record is not None:
+                value=dict(schema=2,pairing_id=self.record['pairing_id'],session_id=self.record['session_id'])
+                try:_once(self.root/SETUP_STOP,value)
+                except FileExistsError:require(_read(self.root/SETUP_STOP)==value,'UNCERTAIN_COMMIT:SETUP_STOP')
+            self.status='v2 取消済み / 保存結果保持'
         finally:self.shutdown()
 
     def shutdown(self):
@@ -272,10 +285,48 @@ class DesktopBinding:
 
     def poll(self):
         self.sample_auth()
-        if self.lifecycle is None:return
+        if self.lifecycle is None:
+            # Restore only previously approved setup; never create authority.
+            if self.auto_restore and not self.attempted and not self.blocked and self.idle() and self.auth_valid:
+                self.attempted=True
+                if os.path.lexists(self.root/SETUP_STOP) or os.path.lexists(self.root/cycles.REVOKED):
+                    self.status='v2 取消済み / 保存結果保持';self.blocked=True
+                    return
+                try:self.start(approved=True)
+                except Exception:
+                    self.status='v2 設定要確認 / 自動再作成なし';self.blocked=True
+            return
         if self.lifecycle.drained():
             if self.reserved:
                 self.owner.busy=self.owner.parquet_busy=False;self.reserved=False
                 self.owner.buttons()
             return
-        if not self.setup_allowed():self.shutdown()
+        if not self.setup_allowed():
+            self.status='v2 接続停止 / 設定・認証を確認'
+            self.shutdown();return
+        try:
+            if self.host is None:
+                # The connection proof is process-local. Missing proof is
+                # normal until Hub reconnects. No new consent is inferred.
+                try:self.control.read_binding()
+                except (ValueError,OSError):return
+                if not os.path.lexists(self.root/EXECUTION_CONSENT):
+                    self.status='v2 接続認証済み / 実行同意待ち'
+                    if any(os.path.lexists(self.root/n) for n in (EXECUTION_CLAIM,cycles.SESSION,journal.NAME)):
+                        raise ValueError('UNCERTAIN_COMMIT:PARTIAL_EXECUTION')
+                    return
+                self.attach_existing(approved=True)
+            if not self.execution_allowed():
+                self.status='v2 実行権限終了 / 保存結果保持'
+                self.shutdown();return
+            counters=journal.status(self.root,self.record['pairing_id'],self.record['session_id'],
+                wire.PROFILE,contract_sha256=self.binding['contract_sha256'])
+            pending=counters['pending_claim']
+            snap=self.public_status()
+            state='処理中' if pending and self.host._args['mutation_lock'].locked() else (
+                '記録要確認 / 自動再実行なし' if pending else (
+                '終了済み / 保存結果保持' if snap['state'] in ('COMPLETE','STOPPED') else '研究通信待受'))
+            self.status='v2 '+state+' / 状態変更枠 %d/%d'%(
+                counters['next_seq']-(0 if pending else 1),counters['max_ticks'])
+        except Exception:
+            self.status='v2 記録要確認 / 自動再実行なし';self.shutdown()
