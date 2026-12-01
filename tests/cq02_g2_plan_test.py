@@ -39,6 +39,21 @@ class Projection(unittest.TestCase):
             legacy_journal.provision(f.root,pair,sid,40)
             old_bytes=(f.root/legacy_journal.NAME).read_bytes()
             journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
+            from runner_hlt_v2_evidence import STORAGE, storage_record, persist_terminal
+            import runner_research_store as store
+            import test_runner_migration_preflight as migration
+            from runner_job_controller import _once
+            source=migration.PreflightTests("test_lab_owned_store_direct_pair_no_intermediate")
+            source.setUp();self.addCleanup(source.doCleanups)
+            outputs,approved_data=source.output_pair()
+            db=f.root/"research_store.sqlite"
+            original_baseline=store.import_pair(source.path,outputs,db,approved=True,
+                approved_artifacts=list(approved_data))
+            baseline=store.store_binding(db,require_capacity=True)
+            self.assertEqual(persist_terminal(f.root,db,pair,f.session,CONTRACT,
+                authorized=lambda:False),"NOT_BOUND")
+            _once(f.root/STORAGE,storage_record(f.session,CONTRACT,baseline))
+            original_db=db.read_bytes()
             bound=f.s["pilot_expected"]()
             answer=None;maximum=0;unknown_refusals=0;steps=0;intents=0
             for seq in range(1,31):
@@ -130,6 +145,32 @@ class Projection(unittest.TestCase):
             self.assertFalse(counts(f.root,pair,sid,CONTRACT,alternate)["terminal_match"])
             self.assertEqual((f.root/journal.NAME).read_bytes(),before)
             print("CQ02_G2_TERMINAL_EVIDENCE PASS exact_receipt mismatch_refused readonly",flush=True)
+            self.assertEqual(db.read_bytes(),original_db)
+            with self.assertRaises(ValueError):
+                persist_terminal(f.root,db,pair,f.session,CONTRACT,authorized=lambda:False)
+            with self.assertRaises(ValueError):
+                persist_terminal(f.root,db,pair,f.session,"0"*64,authorized=lambda:True)
+            self.assertEqual(db.read_bytes(),original_db)
+            terminal_path=f.root/"synthetic_cycle_terminal.local.json"
+            saved=terminal_path.read_bytes()
+            terminal_path.write_bytes(codec.canonical(alternate))
+            try:
+                with self.assertRaises(ValueError):
+                    persist_terminal(f.root,db,pair,f.session,CONTRACT,authorized=lambda:True)
+                self.assertEqual(db.read_bytes(),original_db)
+            finally:terminal_path.write_bytes(saved)
+            self.assertEqual(persist_terminal(f.root,db,pair,f.session,CONTRACT,
+                authorized=lambda:True),"SAVED")
+            self.assertEqual(store.saved_terminal_status(db,sid,terminal,
+                expected_binding=baseline),"SAVED")
+            committed=db.read_bytes()
+            self.assertEqual(persist_terminal(f.root,db,pair,f.session,CONTRACT,
+                authorized=lambda:True),"SAVED")
+            self.assertEqual(db.read_bytes(),committed)
+            self.assertEqual(store.inspect_store(db,verify_artifacts=True),original_baseline)
+            self.assertEqual((f.root/journal.NAME).read_bytes(),before)
+            self.assertEqual(f.computations,1)
+            print("CQ02_G2_DB_SAVE PASS exact_terminal consent baseline idempotent old_assets_unchanged",flush=True)
             print("CQ02_G2_PURE_PLAN "+json.dumps(dict(steps=steps,cycles=2,
                 actual_compute=f.computations,preview_compute=0,unknown_bound_refusals=unknown_refusals,
                 max_envelope=maximum,sqlite_committed=steps,legacy_unchanged=True,fixture_only=True,production_rpc=False),sort_keys=True),flush=True)
