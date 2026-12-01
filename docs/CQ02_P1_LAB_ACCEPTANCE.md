@@ -54,3 +54,11 @@ Hub independent joint consent-bound artificial integration CI46648934442 both OS
 - Formal release only after the applicable joint gates and explicit authorization. Preserve old v1, existing private DB/assets, scientific/holdout locks, PR47/lease/cutover restrictions and UX-01. No market, 2026, real AI, new real grants, public private evidence, schedules, or user DB writes.
 
 Reference: https://github.com/mibesamiti-png/Chappy-Trading-Lab/actions/runs/46649509969 ; https://github.com/mibesamiti-png/Chappy-Hub/actions/runs/46648934442 ; https://github.com/mibesamiti-png/Chappy-Hub/actions/runs/46648997508 .
+
+
+### Windows installed GUI smoke — PASS (2026-12-01 JST)
+CI46650502786 at ee073fc8db9c637a3eb23c5fa3d9d1ea1b9c9e51: Windows and Linux 148/148 each, packaged-source integration PASS, plus Windows actual Tk two-launch smoke PASS. Six exact manifest-bound distribution files, real DataDesktop widget and modal-response path, actual Windows DPAPI fixture setup, close/reopen with no saved credential, read-only evidence dialog, immutable setup files, no socket calls, no execution consent/session/journal. Product source and manifest unchanged from bf20b558. This supersedes the earlier NOT_RUN entry for isolated actual GUI launch only. It does not establish user-PC installation, active live provider, actual grant or scientific evaluation.
+
+Lab candidate implementation and isolated installed GUI acceptance are complete for the fixed synthetic scope. Do not keep opening equivalent acceptance tests. Remaining joint blockers are Hub installed execution/strict-provider eligibility, joint authorized acceptance and official release. Hub 0b9faa25b5a1e9e3e2c4be9687997decc4802fdf packaging46650955204 failed Ubuntu bundle consistency (Windows cancelled); Hub owns correcting its bundle, not a Lab regression. No changes to official update channel, actual user DB, market/2026 or execution locks. No actual user operation requested.
+
+Evidence: https://github.com/mibesamiti-png/Chappy-Trading-Lab/actions/runs/46650502786 .
