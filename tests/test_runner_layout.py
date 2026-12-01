@@ -116,11 +116,22 @@ with tempfile.TemporaryDirectory() as tmp:
                 def changed(*a,**k):
                     app.busy=True
                     return True
-                with patch.object(module.messagebox,'askyesno',side_effect=changed):
+                # The version selector now precedes v1 consent. Exercise
+                # cancellation and stale context at that actual modal boundary.
+                with patch.object(module.messagebox,'askyesnocancel',return_value=None) as choose, \
+                     patch.object(module.messagebox,'askyesno',side_effect=AssertionError('unexpected execution approval')):
                     app.hlt_settings()
+                    choose.assert_called_once()
+                assert not app.hlt_setup_prompt
+                with patch.object(module.messagebox,'askyesnocancel',side_effect=changed) as choose, \
+                     patch.object(module.messagebox,'askyesno',side_effect=AssertionError('unexpected execution approval')):
+                    app.hlt_settings()
+                    choose.assert_called_once()
                 assert '[CHANGED]' in logs[-1],logs
                 assert not app.hlt_setup_prompt
                 app.busy=False
+                assert not app.hlt_v2_selected
+                assert not (base/'hlt_v2').exists()
                 fetch.assert_not_called()
             assert not (base/'hlt_setup_claim.local.json').exists()
             app.hlt_diagnostic('secret-canary-raw-error')
