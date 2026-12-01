@@ -312,21 +312,22 @@ class ContractInterop(unittest.TestCase):
         import test_runner_zip_synthetic_cycles as fixture
         import socket
         with tempfile.TemporaryDirectory() as tmp:
-            base=Path(tmp).resolve();root=base/desk.FOLDER;root.mkdir()
+            base=Path(tmp).resolve();root=base/desk.FOLDER
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-            pair="a"*32;sid="b"*32;key=b"x"*32;token="fixture-owner"
-            record=dict(schema=2,app="Chappy-Trading-Lab",scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",
-                port=port,pairing_id=pair,session_id=sid,key_hex=key.hex(),profile_sha256=wire.PROFILE)
+            token="fixture-owner"
             def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
-            pairing.provision(root,record,approved=True,crypto=crypto)
-            control.provision(root,pair,sid,approved=True)
-            _once(root/desk.SETUP_CONSENT,desk.setup_record(record,token))
             f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
             f.setUp();self.addCleanup(f.doCleanups)
             owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,parquet_busy=False,
                 catalog_busy=False,folder_dialog=None,closing=False,saved_token=token,
                 token=SimpleNamespace(get=lambda:token),runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            with self.assertRaises(ValueError):desk.prepare_setup(owner,port=port,crypto=crypto)
+            self.assertFalse(root.exists())
+            desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            record=pairing.load(root,crypto=crypto)
+            pair,sid,key=record["pairing_id"],record["session_id"],bytes.fromhex(record["key_hex"])
+            with self.assertRaises(FileExistsError):desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
             link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
             with self.assertRaises(ValueError):link.start()
             link.start(approved=True)
@@ -340,12 +341,12 @@ class ContractInterop(unittest.TestCase):
                 with self.assertRaises((ValueError,OSError)):link.attach_existing(approved=True)
                 self.assertFalse((root/cycles.SESSION).exists())
                 self.assertFalse((root/journal.NAME).exists())
-                # Trusted artificial saved session and journal, not provisioned by the link.
-                session=dict(f.session,session_id=sid)
-                (root/cycles.SESSION).write_bytes(wire.canonical(session))
-                journal.provision(root,pair,sid,40,profile=wire.PROFILE,contract_sha256=b["contract_sha256"])
-                with self.assertRaises(ValueError):link.attach_existing(approved=True)
-                _once(root/desk.EXECUTION_CONSENT,desk.execution_record(record,session,b,token))
+                with self.assertRaises(ValueError):link.authorize_execution(f.session["queue_record"])
+                self.assertFalse((root/cycles.SESSION).exists())
+                self.assertFalse((root/journal.NAME).exists())
+                session=link.authorize_execution(f.session["queue_record"],approved=True)
+                self.assertEqual(session["session_id"],sid)
+                with self.assertRaises(ValueError):link.authorize_execution(f.session["queue_record"],approved=True)
                 link.attach_existing(approved=True)
                 self.assertTrue(link.execution_allowed())
                 req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
@@ -357,7 +358,7 @@ class ContractInterop(unittest.TestCase):
                 link.stop(approved=True)
                 self.assertTrue((root/cycles.REVOKED).exists())
                 self.assertFalse(link.execution_allowed())
-                print("CQ02_G4_DESKTOP_BINDING PASS existing_consent owner_gate real_tick local_stop_without_pin",flush=True)
+                print("CQ02_G4_DESKTOP_BINDING PASS explicit_setup separate_execution_consent owner_gate real_tick local_stop_without_pin",flush=True)
             finally:
                 link.shutdown()
                 link.lifecycle._drain.join(timeout=15);link.poll()

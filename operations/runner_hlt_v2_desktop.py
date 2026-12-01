@@ -1,14 +1,15 @@
 """Trusted desktop binding for an already approved v2 fixed synthetic session.
 
-No new grant, pairing, journal, consent, scheduler, or GUI auto-start here.
+Explicit local setup and finite consent only; no automatic grant, scheduler or GUI auto-start.
 The desktop owns all writer exclusion and the existing execution lock.
 Only the GUI thread samples token entry widgets; HTTP workers never use Tk.
 """
 import os
+import secrets
 import threading
 from pathlib import Path
 
-from runner_job_controller import _directory, _read
+from runner_job_controller import _directory, _read, _once
 import runner_hlt_desktop as legacy
 import runner_synthetic_cycles as cycles
 import runner_hlt_v2_wire as wire
@@ -18,13 +19,15 @@ import runner_hlt_v2_journal as journal
 import runner_hlt_v2_validators as validators
 from runner_hlt_v2_records import RecordIO
 from runner_hlt_v2_host import Host
-from runner_hlt_v2_control import ControlHost, CombinedHost
+from runner_hlt_v2_control import ControlHost, CombinedHost, provision as provision_control
 from runner_hlt_lifecycle import ListenerLifecycle
 from runner_private_results import _digest
 
 SETUP_CONSENT="hlt_v2_setup_consent.local.json"
 EXECUTION_CONSENT="hlt_v2_execution_consent.local.json"
 FOLDER="hlt_v2"
+SETUP_CLAIM="hlt_v2_setup_claim.local.json"
+EXECUTION_CLAIM="hlt_v2_execution_claim.local.json"
 
 def require(ok,reason):
     if not ok:raise ValueError(reason)
@@ -40,6 +43,43 @@ def execution_record(record,session,binding,token):
         pairing_id=record["pairing_id"],session_id=record["session_id"],
         contract_sha256=binding["contract_sha256"],session_sha256=_digest(session),
         auth_sha256=legacy.auth_digest(token))
+
+def prepare_setup(owner,*,approved=False,port=legacy.PORT,crypto=pairing._crypto):
+    """Explicit local setup only. No execution session, journal or grant.
+
+    The owner thread must have excluded all other writers. A partial setup
+    is preserved, never completed or overwritten by a second call.
+    """
+    require(approved is True,"UNAUTHORIZED:DESKTOP_SETUP")
+    def idle():
+        return not (owner.busy or owner.resident or owner.parquet_busy or owner.catalog_busy
+                    or owner.folder_dialog is not None or owner.closing)
+    def auth():
+        return bool(owner.saved_token) and owner.token.get().strip()==owner.saved_token
+    require(idle() and auth(),"UNAUTHORIZED:DESKTOP_SETUP")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"STALE:DESKTOP_BUSY")
+    try:
+        require(idle() and auth(),"UNAUTHORIZED:DESKTOP_SETUP")
+        base=_directory(Path(owner.path).parent)
+        old=legacy.current_root(base)
+        if os.path.lexists(old/legacy.SETUP):
+            require(legacy.previous_closed(old,legacy.PairingVault),"UNAUTHORIZED:LEGACY_ACTIVE")
+        require(type(port) is int and 1<=port<=65535,"MALFORMED:PORT")
+        root=base/FOLDER
+        root.mkdir(exist_ok=False)
+        _directory(root)
+        record=dict(schema=2,app="Chappy-Trading-Lab",scope=pairing.legacy.SCOPE,
+            port=port,pairing_id=secrets.token_hex(16),session_id=secrets.token_hex(16),
+            key_hex=secrets.token_hex(32),profile_sha256=wire.PROFILE)
+        _once(root/SETUP_CLAIM,dict(schema=2,scope=pairing.legacy.SCOPE,
+            profile_sha256=wire.PROFILE))
+        pairing.provision(root,record,approved=True,crypto=crypto)
+        provision_control(root,record["pairing_id"],record["session_id"],approved=True)
+        require(auth(),"UNAUTHORIZED:DESKTOP_SETUP")
+        _once(root/SETUP_CONSENT,setup_record(record,owner.saved_token))
+        return root/pairing.NAME
+    finally:lock.release()
 
 class DesktopBinding:
     def __init__(self,owner,runtime,*,now,crypto=pairing._crypto):
@@ -112,6 +152,51 @@ class DesktopBinding:
             raise
         finally:lock.release()
 
+    def authorize_execution(self,queue_record,*,approved=False,seconds=1800):
+        """Explicit owner approval for one finite synthetic session.
+
+        A trusted desktop caller supplies its already verified queue record.
+        No remote approval, renewal, fallback or implicit recovery. This
+        saves consent only; attach_existing is a separate operation.
+        """
+        require(approved is True and self.reserved and self.host is None
+                and self.setup_allowed() and not self.cancel.is_set()
+                and self.lifecycle is not None and self.lifecycle.blocks_update(),
+                "UNAUTHORIZED:DESKTOP_EXECUTION")
+        lock=self.owner.runner_execution_lock
+        require(lock.acquire(blocking=False),"STALE:DESKTOP_BUSY")
+        try:
+            self.sample_auth()
+            require(self.setup_allowed(),"UNAUTHORIZED:DESKTOP_EXECUTION")
+            binding=self.control.read_binding()
+            moment=self.now()
+            require(type(moment) is int and moment>=1 and type(seconds) is int
+                and 1<=seconds<=1800 and type(queue_record) is dict
+                and queue_record.get("scope")=="PROPOSAL_ONLY"
+                and queue_record.get("research_access")=="LOCKED"
+                and queue_record.get("holdout")=="LOCKED","MALFORMED:EXECUTION_SCOPE")
+            names=(EXECUTION_CLAIM,EXECUTION_CONSENT,cycles.SESSION,cycles.REVOKED,journal.NAME)
+            require(not any(os.path.lexists(self.root/name) for name in names),
+                "UNCERTAIN_COMMIT:EXECUTION_ALREADY_BOUND")
+            session=dict(schema=1,scope=pairing.legacy.SCOPE,session_id=self.record["session_id"],
+                issued=moment,expires=moment+seconds,max_cycles=2,max_revisions=1,
+                queue_record=queue_record,independent_review="UNVERIFIED",
+                research_access="LOCKED",holdout="LOCKED")
+            # Check canonical size before creating any execution files.
+            wire.decode(wire.canonical(session))
+            io=RecordIO(self.root)
+            _once(self.root/EXECUTION_CLAIM,dict(schema=2,contract_sha256=binding["contract_sha256"],
+                session_sha256=_digest(session)))
+            io.once(self.root/cycles.SESSION,session)
+            journal.provision(self.root,self.record["pairing_id"],self.record["session_id"],40,
+                profile=wire.PROFILE,contract_sha256=binding["contract_sha256"])
+            require(self.setup_allowed() and self.control.read_binding()==binding,
+                "UNAUTHORIZED:DESKTOP_EXECUTION")
+            _once(self.root/EXECUTION_CONSENT,execution_record(self.record,session,binding,self.token))
+            require(io.read(self.root/cycles.SESSION)==session,"UNCERTAIN_COMMIT:SESSION")
+            return session
+        finally:lock.release()
+
     def attach_existing(self,*,approved=False):
         require(approved is True and self.reserved and self.host is None and self.setup_allowed()
                 and self.lifecycle is not None and self.lifecycle.blocks_update(),
@@ -170,6 +255,11 @@ class DesktopBinding:
         require(approved is True,"UNAUTHORIZED:DESKTOP_STOP")
         self.cancel.set()
         try:
+            if self.session is None and os.path.lexists(self.root/cycles.SESSION):
+                self.io=RecordIO(self.root)
+                self.session=self.io.read(self.root/cycles.SESSION)
+                require(self.record is not None and self.session['session_id']==self.record['session_id'],
+                        'STALE:DESKTOP_SESSION')
             if self.session is not None:self.revoke()
         finally:self.shutdown()
 
