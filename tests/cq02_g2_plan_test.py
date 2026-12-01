@@ -9,6 +9,8 @@ import cq02_g1_codec_candidate as codec
 import cq02_g2_plan_candidate as planner
 import cq02_g2_journal_candidate as journal
 import runner_hlt_journal as legacy_journal
+
+CONTRACT='c'*64
 import runner_synthetic_cycles as cycles
 import test_runner_zip_synthetic_cycles as fixture
 
@@ -48,7 +50,7 @@ class Projection(unittest.TestCase):
             pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
             legacy_journal.provision(f.root,pair,sid,40)
             old_bytes=(f.root/legacy_journal.NAME).read_bytes()
-            journal.provision(f.root,pair,sid,40,profile=profile)
+            journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
             bound=f.s["pilot_expected"]()
             answer=None;maximum=0;unknown_refusals=0;steps=0;intents=0
             for seq in range(1,31):
@@ -86,26 +88,26 @@ class Projection(unittest.TestCase):
                 journal_before=(f.root/journal.NAME).read_bytes()
                 with self.assertRaisesRegex(ValueError,"UNAUTHORIZED"):
                     journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
-                                  authorized=lambda:False)
+                                  authorized=lambda:False,contract_sha256=CONTRACT)
                 with self.assertRaisesRegex(ValueError,"STALE:PLAN"):
                     journal.claim(f.root,req,plan,snapshot=lambda:dict(before,**{cycles.REVOKED:b"{}"}),
-                                  now=101,authorized=lambda:True)
+                                  now=101,authorized=lambda:True,contract_sha256=CONTRACT)
                 self.assertEqual((f.root/journal.NAME).read_bytes(),journal_before)
                 sha=journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
-                                  authorized=lambda:True)
+                                  authorized=lambda:True,contract_sha256=CONTRACT)
                 self.assertEqual(sha,codec.request_digest(req))
-                self.assertTrue(journal.status(f.root,pair,sid,profile)["pending_claim"])
+                self.assertTrue(journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)["pending_claim"])
                 out=tick(f.root,f.session,f.s,now=lambda:101,authorized=lambda _:True,
                     execution_lock=f.lock,response=answer)
                 self.assertEqual(out,plan["result"])
                 self.assertEqual(snapshot(),dict(before,**dict(plan["writes"])))
                 self.assertEqual(f.computations-count,len(plan["compute_intents"]))
-                journal.save_receipt(f.root,req,out)
+                journal.save_receipt(f.root,req,out,contract_sha256=CONTRACT)
                 self.assertEqual(journal.receipt(f.root,pair,sid,profile,seq,sha,
-                                  can_read=lambda:True)["result"],out)
+                                  can_read=lambda:True,contract_sha256=CONTRACT)["result"],out)
                 self.assertEqual(journal.receipt(f.root,pair,sid,profile,seq,sha,
-                                  can_read=lambda:False)["state"],"METADATA_ONLY")
-                self.assertFalse(journal.status(f.root,pair,sid,profile)["pending_claim"])
+                                  can_read=lambda:False,contract_sha256=CONTRACT)["state"],"METADATA_ONLY")
+                self.assertFalse(journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)["pending_claim"])
                 self.assertEqual((f.root/legacy_journal.NAME).read_bytes(),old_bytes)
                 maximum=max(maximum,plan["max_envelope"])
                 intents+=len(plan["compute_intents"]);steps+=1
@@ -129,7 +131,7 @@ class Projection(unittest.TestCase):
             self.assertEqual(intents,1)
             self.assertGreater(unknown_refusals,0)
             self.assertEqual(steps,18)
-            self.assertEqual(journal.status(f.root,pair,sid,profile)["next_seq"],19)
+            self.assertEqual(journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)["next_seq"],19)
             print("CQ02_G2_PURE_PLAN "+json.dumps(dict(steps=steps,cycles=2,
                 actual_compute=f.computations,preview_compute=0,unknown_bound_refusals=unknown_refusals,
                 max_envelope=maximum,sqlite_committed=steps,legacy_unchanged=True,fixture_only=True,production_rpc=False),sort_keys=True),flush=True)
@@ -147,25 +149,25 @@ class Projection(unittest.TestCase):
                 return {name:(f.root/name).read_bytes() for name in planner.FILES
                         if (f.root/name).exists()}
             pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
-            journal.provision(f.root,pair,sid,40,profile=profile)
+            journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
             req=dict(capacity.request(1,None),v=2,profile_sha256=profile)
             plan=planner.project(snapshot(),f.session,runtime,req,now=101,
                        authorized=True,key=capacity.KEY)
             before=snapshot()
             sha=journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
-                              authorized=lambda:True)
+                              authorized=lambda:True,contract_sha256=CONTRACT)
             # A mismatched postclaim outcome is never adopted or retried.
             with self.assertRaisesRegex(ValueError,"UNCERTAIN_COMMIT:RESULT_MISMATCH"):
-                journal.save_receipt(f.root,req,{"state":"SAVED"})
+                journal.save_receipt(f.root,req,{"state":"SAVED"},contract_sha256=CONTRACT)
             after=(f.root/journal.NAME).read_bytes()
-            self.assertTrue(journal.status(f.root,pair,sid,profile)["pending_claim"])
+            self.assertTrue(journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)["pending_claim"])
             self.assertEqual(journal.receipt(f.root,pair,sid,profile,1,sha,
-                             can_read=lambda:True)["state"],"NEEDS_REVIEW")
+                             can_read=lambda:True,contract_sha256=CONTRACT)["state"],"NEEDS_REVIEW")
             with self.assertRaisesRegex(ValueError,"UNCERTAIN_COMMIT:PENDING"):
                 journal.claim(f.root,req,plan,snapshot=snapshot,now=101,
-                              authorized=lambda:True)
+                              authorized=lambda:True,contract_sha256=CONTRACT)
             with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):
-                journal.status(f.root,pair,sid,"0"*64)
+                journal.status(f.root,pair,sid,"0"*64,contract_sha256=CONTRACT)
             self.assertEqual(snapshot(),before)
             self.assertEqual((f.root/journal.NAME).read_bytes(),after)
             self.assertEqual(f.computations,0)
@@ -184,7 +186,7 @@ class Projection(unittest.TestCase):
                 rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
                 (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
                 pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
-                journal.provision(f.root,pair,sid,40,profile=profile)
+                journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
                 def snapshot():
                     return {name:(f.root/name).read_bytes() for name in planner.FILES
                             if (f.root/name).exists()}
@@ -204,13 +206,13 @@ class Projection(unittest.TestCase):
                 if mode=="contention":lock.acquire()
                 before=(f.root/journal.NAME).read_bytes()
                 args=dict(root=f.root,key=capacity.KEY,pairing=pair,session=f.session,
-                    runtime=rt,now=lambda:101,pin=lambda:profile,
+                    runtime=rt,now=lambda:101,pin=lambda:dict(profile_sha256=profile,contract_sha256=CONTRACT,pairing_id=pair,session_id=sid),
                     authorized=lambda:active,snapshot=snapshot,
                     transition=transition,mutation_lock=lock)
                 reply=receiver.tick(raw,**args)
                 body=codec.verify_response(reply,req,key=capacity.KEY,
                     pairing_id=pair,session_id=sid)["body"]
-                stat=journal.status(f.root,pair,sid,profile)
+                stat=journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)
                 if mode=="contention":
                     self.assertEqual(body["reason"],"MUTATION_BUSY")
                     self.assertEqual(calls,[])
@@ -229,7 +231,7 @@ class Projection(unittest.TestCase):
                     if mode=="authority_loss":
                         self.assertEqual(body["state"],"STOPPED")
                         self.assertEqual(journal.receipt(f.root,pair,sid,profile,1,
-                            codec.request_digest(req),can_read=lambda:active)["state"],"METADATA_ONLY")
+                            codec.request_digest(req),can_read=lambda:active,contract_sha256=CONTRACT)["state"],"METADATA_ONLY")
                     else:self.assertEqual(body,plan["result"])
                 self.assertEqual(f.computations,0)
             finally:f.doCleanups()
@@ -246,7 +248,7 @@ class Projection(unittest.TestCase):
             rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
             (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
             pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
-            journal.provision(f.root,pair,sid,40,profile=profile)
+            journal.provision(f.root,pair,sid,40,profile=profile,contract_sha256=CONTRACT)
             def snapshot():
                 return {name:(f.root/name).read_bytes() for name in planner.FILES
                         if (f.root/name).exists()}
@@ -262,7 +264,7 @@ class Projection(unittest.TestCase):
                 revokes.append(True)
                 return True
             args=dict(root=f.root,key=capacity.KEY,pairing=pair,session=f.session,
-                runtime=rt,now=lambda:101,pin=lambda:profile,authorized=lambda:True,
+                runtime=rt,now=lambda:101,pin=lambda:dict(profile_sha256=profile,contract_sha256=CONTRACT,pairing_id=pair,session_id=sid),authorized=lambda:True,
                 can_read=lambda:True,snapshot=snapshot,transition=transition,
                 mutation_lock=lock,cancel=cancel,revoke=revoke,
                 public_status=lambda:dict(state="NEED_DECISION",reason=None,completed_cycles=0),
@@ -272,6 +274,14 @@ class Projection(unittest.TestCase):
                 reply=dispatcher.dispatch(raw,**args)
                 return codec.verify_response(reply,request,key=capacity.KEY,
                     pairing_id=pair,session_id=sid)["body"]
+            original_pin=args['pin']
+            args['pin']=lambda:dict(original_pin(),contract_sha256='d'*64)
+            before_db=(f.root/journal.NAME).read_bytes()
+            with self.assertRaisesRegex(ValueError,'PROFILE_MISMATCH'):
+                exchange(req)
+            self.assertEqual((f.root/journal.NAME).read_bytes(),before_db)
+            self.assertEqual(calls,[])
+            args['pin']=original_pin
             self.assertEqual(exchange(req),plan["result"])
             self.assertEqual(len(calls),1)
             # All reads reopen SQLite. Duplicate IDs are rejected across
@@ -293,7 +303,7 @@ class Projection(unittest.TestCase):
             self.assertEqual(exchange(stop)["reason"],"STOP_REPLAY")
             self.assertEqual(len(revokes),1)
             args["cancel"]=threading.Event()
-            self.assertTrue(journal.stopped(f.root,pair,sid,profile))
+            self.assertTrue(journal.stopped(f.root,pair,sid,profile,contract_sha256=CONTRACT))
             self.assertEqual(exchange(dict(receipt,request_id="5"*32))["state"],"METADATA_ONLY")
             self.assertEqual(exchange(dict(status,request_id="6"*32))["state"],"STOPPED")
             self.assertEqual(exchange(dict(req,seq=2,request_id="7"*32))["state"],"STOPPED")

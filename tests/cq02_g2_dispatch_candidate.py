@@ -15,8 +15,13 @@ def dispatch(raw,*,root,key,pairing,session,runtime,now,pin,authorized,
     profile=codec.PROFILE
     def signed(body):
         return codec.sign(planner._envelope(req,body),"response",key=key)
+    binding=receiver.read_binding(pin,pairing,sid)
+    contract=binding['contract_sha256']
     def pin_ok():
-        return pin()==profile
+        return receiver.read_binding(pin,pairing,sid)==binding
+    def pinned():
+        if not pin_ok():raise ValueError('PROFILE_MISMATCH')
+        return dict(binding)
     # Invalid or unavailable new pin does not activate v1 tick. The existing
     # independently authenticated v1 stop remains a separate host route.
     if not pin_ok():raise ValueError("PROFILE_MISMATCH")
@@ -25,25 +30,25 @@ def dispatch(raw,*,root,key,pairing,session,runtime,now,pin,authorized,
         # touching SQLite or the research mutation lock. No research grant.
         cancel.set()
         try:
-            if not journal.accept_fresh(root,req,now=now()):
+            if not journal.accept_fresh(root,req,now=now(),contract_sha256=contract):
                 return signed(dict(state="STOP_PENDING",reason="STOP_REPLAY"))
-            journal.latch_stop(root,pairing,sid,profile)
+            journal.latch_stop(root,pairing,sid,profile,contract_sha256=contract)
             done=revoke() is True
             return signed(dict(state="STOPPED" if done else "STOP_PENDING",
                                reason="REVOKED" if done else "REVOCATION_PENDING"))
         except Exception:
             return signed(dict(state="NEEDS_REVIEW",reason="REVOCATION_UNCERTAIN"))
-    if not journal.accept_fresh(root,req,now=now()):
+    if not journal.accept_fresh(root,req,now=now(),contract_sha256=contract):
         raise ValueError("STALE:REPLAY")
     def live():
         moment=now()
         return (not cancel.is_set() and pin_ok() and authorized() is True
                 and type(moment) is int and session["issued"]<=moment<session["expires"]
-                and not journal.stopped(root,pairing,sid,profile))
+                and not journal.stopped(root,pairing,sid,profile,contract_sha256=contract))
     def readable():
         return live() and can_read() is True
     if req["op"]=="status":
-        stat=journal.status(root,pairing,sid,profile)
+        stat=journal.status(root,pairing,sid,profile,contract_sha256=contract)
         current=public_status()
         active=live()
         pending=stat["pending_claim"]
@@ -58,7 +63,7 @@ def dispatch(raw,*,root,key,pairing,session,runtime,now,pin,authorized,
         seq=req["body"]["seq"];sha=req["body"]["request_sha256"]
         # Avoid nested SQLite access inside journal.receipt callback.
         permitted=readable()
-        out=journal.receipt(root,pairing,sid,profile,seq,sha,can_read=lambda:permitted)
+        out=journal.receipt(root,pairing,sid,profile,seq,sha,can_read=lambda:permitted,contract_sha256=contract)
         if out["state"]=="FOUND" and not readable():
             out=dict(state="METADATA_ONLY",seq=seq,request_sha256=sha)
         return signed(out)
@@ -71,5 +76,5 @@ def dispatch(raw,*,root,key,pairing,session,runtime,now,pin,authorized,
         return (not cancel.is_set() and pin_ok() and authorized() is True and can_read() is True
                 and type(moment) is int and session["issued"]<=moment<session["expires"])
     return receiver.tick(raw,root=root,key=key,pairing=pairing,session=session,
-        runtime=runtime,now=now,pin=pin,authorized=current_authority,snapshot=snapshot,
+        runtime=runtime,now=now,pin=pinned,authorized=current_authority,snapshot=snapshot,
         transition=transition,mutation_lock=mutation_lock,fixed_result_bound=fixed_result_bound)

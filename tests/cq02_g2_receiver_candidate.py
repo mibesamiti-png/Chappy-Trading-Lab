@@ -11,6 +11,16 @@ import cq02_g2_plan_candidate as planner
 import cq02_g2_journal_candidate as journal
 
 
+def read_binding(pin,pairing,session):
+    value=pin()
+    if (type(value) is not dict or set(value)!={"profile_sha256","contract_sha256","pairing_id","session_id"}
+            or value["profile_sha256"]!=codec.PROFILE
+            or value["pairing_id"]!=pairing or value["session_id"]!=session
+            or not codec._hex(value["contract_sha256"],64)):
+        raise ValueError("PROFILE_MISMATCH")
+    return dict(value)
+
+
 def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
          snapshot, transition, mutation_lock, fixed_result_bound=None):
     req=codec.verify_request(raw,key=key,pairing_id=pairing,
@@ -19,12 +29,14 @@ def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
         raise ValueError("MALFORMED:OP")
     def signed(result):
         return codec.sign(planner._envelope(req,result),"response",key=key)
+    binding=read_binding(pin,pairing,session['session_id'])
+    contract=binding['contract_sha256']
     def live():
-        return pin()==codec.PROFILE and authorized() is True
+        return read_binding(pin,pairing,session['session_id'])==binding and authorized() is True
     if not mutation_lock.acquire(blocking=False):
         return signed(dict(state="BLOCKED",reason="MUTATION_BUSY",completed_cycles=None))
     try:
-        if pin()!=codec.PROFILE:raise ValueError("PROFILE_MISMATCH")
+        if read_binding(pin,pairing,session["session_id"])!=binding:raise ValueError("PROFILE_MISMATCH")
         if not live():raise ValueError("UNAUTHORIZED")
         moment=now()
         before=snapshot()
@@ -33,7 +45,7 @@ def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
         def commit_authority():
             t=now()
             return live() and type(t) is int and session["issued"]<=t<session["expires"] and abs(t-req["issued"])<=60
-        journal.claim(root,req,plan,snapshot=snapshot,now=moment,authorized=commit_authority)
+        journal.claim(root,req,plan,snapshot=snapshot,now=moment,authorized=commit_authority,contract_sha256=contract)
         try:
             if not commit_authority():
                 raise ValueError("UNAUTHORIZED:AFTER_CLAIM")
@@ -47,7 +59,7 @@ def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
             # Plan snapshot digest was verified before claim.
             if current!=dict(before,**dict(plan["writes"])):
                 raise ValueError("UNCERTAIN_COMMIT:EFFECT_MISMATCH")
-            journal.save_receipt(root,req,result)
+            journal.save_receipt(root,req,result,contract_sha256=contract)
             if not commit_authority():
                 return signed(dict(state="STOPPED",reason="AUTHORITY_INACTIVE",
                                    completed_cycles=result.get("completed_cycles")))
