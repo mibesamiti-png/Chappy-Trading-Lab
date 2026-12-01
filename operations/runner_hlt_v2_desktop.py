@@ -45,7 +45,7 @@ def execution_record(record,session,binding,token):
         contract_sha256=binding["contract_sha256"],session_sha256=_digest(session),
         auth_sha256=legacy.auth_digest(token))
 
-def prepare_setup(owner,*,approved=False,port=legacy.PORT,crypto=pairing._crypto):
+def prepare_setup(owner,*,approved=False,port=legacy.PORT,crypto=pairing._crypto,fresh=False):
     """Explicit local setup only. No execution session, journal or grant.
 
     The owner thread must have excluded all other writers. A partial setup
@@ -67,9 +67,18 @@ def prepare_setup(owner,*,approved=False,port=legacy.PORT,crypto=pairing._crypto
         if os.path.lexists(old/legacy.SETUP):
             require(legacy.previous_closed(old,legacy.PairingVault),"UNAUTHORIZED:LEGACY_ACTIVE")
         require(type(port) is int and 1<=port<=65535,"MALFORMED:PORT")
-        root=base/FOLDER
-        root.mkdir(exist_ok=False)
-        _directory(root)
+        import runner_hlt_v2_trials as trials
+        require(type(fresh) is bool,"MALFORMED:TRIAL_MODE")
+        history=trials.roots(base)
+        if fresh:
+            link=getattr(owner,"hlt_link",None)
+            require(bool(history) and link is not None and link.root==history[-1]
+                and not link.blocks_update() and link.idle()
+                and not getattr(owner,"hlt_v2_queue_pending",False),
+                "STALE:PREVIOUS_LISTENER")
+        else:
+            require(not history,"UNAUTHORIZED:EXISTING_SETUP")
+        root=trials.allocate_next(base,approved=True,drained=True,crypto=crypto)
         record=dict(schema=2,app="Chappy-Trading-Lab",scope=pairing.legacy.SCOPE,
             port=port,pairing_id=secrets.token_hex(16),session_id=secrets.token_hex(16),
             key_hex=secrets.token_hex(32),profile_sha256=wire.PROFILE)
@@ -86,9 +95,13 @@ class DesktopBinding:
     def __init__(self,owner,runtime,*,now,crypto=pairing._crypto,auto_restore=False):
         self.owner=owner;self.runtime=validators.bind_runtime(runtime)
         self.base=_directory(Path(owner.path).parent)
+        import runner_hlt_v2_trials as trials
         self.root=self.base/FOLDER
-        try:_directory(self.root);root_error=False
+        try:
+            self.root=trials.current_root(self.base)
+            _directory(self.root);root_error=False
         except (ValueError,OSError):root_error=True
+        self.root_error=root_error
         self.now=now;self.crypto=crypto
         self.auth_valid=False;self.token=None;self.record=None
         self.cancel=threading.Event();self.lifecycle=None;self.reserved=False
@@ -110,7 +123,9 @@ class DesktopBinding:
 
     def setup_allowed(self):
         try:
+            import runner_hlt_v2_trials as trials
             return (self.auth_valid and not self.blocked and not self.owner.closing
+                and self.root==trials.current_root(self.base)
                 and self.owner.saved_token==self.token and self.record is not None
                 and not os.path.lexists(self.root/SETUP_STOP)
                 and pairing.load(self.root,crypto=self.crypto)==self.record
@@ -342,7 +357,7 @@ class DesktopBinding:
                 return
             self.evidence_attempted=True
             self.evidence_state,report=evidence.capture(self.base,version=self.runtime["VERSION"],
-                now=self.now(),crypto=self.crypto)
+                now=self.now(),crypto=self.crypto,trial_root=self.root)
             if self.evidence_state in ("SAVED","REPLAY"):
                 self.storage_state=report["db_save"]
                 self.status+=" / "+legacy.DesktopLink.storage_text(self.storage_state)+" / ローカル証拠保存済み"

@@ -80,8 +80,15 @@ def persist_terminal(root,db_path,pid,session,sha,*,authorized):
     require(store.saved_terminal_status(db_path,sid,terminal,expected_binding=baseline)=="SAVED")
     return "SAVED"
 
-def capture(base,*,version,now,read_only=False,crypto=pairing._crypto):
-    root=_directory(_directory(base)/desktop.FOLDER)
+def capture(base,*,version,now,read_only=False,crypto=pairing._crypto,trial_root=None):
+    import runner_hlt_v2_trials as trials
+    history=trials.roots(base)
+    root=trials.current_root(base) if trial_root is None else trial_root
+    require(root in history)
+    root=_directory(root)
+    if not os.path.lexists(root/desktop.EXECUTION_CONSENT):
+        if trials.previous_closed(root,crypto=crypto)=="SETUP_ONLY_CLOSED":
+            return "NOT_FINAL",None
     io=records.RecordIO(root)
     record=pairing.load(root,crypto=crypto)
     require(record is not None)
