@@ -27,7 +27,8 @@ def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
         if pin()!=codec.PROFILE:raise ValueError("PROFILE_MISMATCH")
         if not live():raise ValueError("UNAUTHORIZED")
         moment=now()
-        plan=planner.project(snapshot(),session,runtime,req,now=moment,
+        before=snapshot()
+        plan=planner.project(before,session,runtime,req,now=moment,
             authorized=live(),key=key,fixed_result_bound=fixed_result_bound)
         def commit_authority():
             t=now()
@@ -44,9 +45,8 @@ def tick(raw, *, root, key, pairing, session, runtime, now, pin, authorized,
             current=snapshot()
             # The trusted snapshot reader is called under the same lock.
             # Plan snapshot digest was verified before claim.
-            for path,raw_value in plan["writes"]:
-                if current.get(path)!=raw_value:
-                    raise ValueError("UNCERTAIN_COMMIT:EFFECT_MISMATCH")
+            if current!=dict(before,**dict(plan["writes"])):
+                raise ValueError("UNCERTAIN_COMMIT:EFFECT_MISMATCH")
             journal.save_receipt(root,req,result)
             if not commit_authority():
                 return signed(dict(state="STOPPED",reason="AUTHORITY_INACTIVE",
