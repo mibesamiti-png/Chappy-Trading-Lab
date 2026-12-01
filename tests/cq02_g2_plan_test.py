@@ -171,3 +171,66 @@ class Projection(unittest.TestCase):
             self.assertEqual(f.computations,0)
             print("CQ02_G2_PENDING_MISMATCH_BLOCKED fixture_only",flush=True)
         finally:f.doCleanups()
+
+
+    def test_receiver_contention_and_authority_loss(self):
+        import threading
+        import cq02_g2_receiver_candidate as receiver
+        for mode in ("normal","effect_mismatch","authority_loss","contention"):
+            f=fixture.SyntheticCycleTests(
+                "test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp()
+            try:
+                rt=capacity.experiment_scope(65536,32768,canonical=codec.canonical)
+                (f.root/cycles.SESSION).write_bytes(codec.canonical(f.session))
+                pair="a"*32;sid=f.session["session_id"];profile=codec.PROFILE
+                journal.provision(f.root,pair,sid,40,profile=profile)
+                def snapshot():
+                    return {name:(f.root/name).read_bytes() for name in planner.FILES
+                            if (f.root/name).exists()}
+                req=dict(capacity.request(1,None),v=2,profile_sha256=profile)
+                raw=codec.sign(req,"request",key=capacity.KEY)
+                plan=planner.project(snapshot(),f.session,rt,req,now=101,
+                    authorized=True,key=capacity.KEY)
+                lock=threading.Lock()
+                calls=[];active=True
+                def transition(answer):
+                    nonlocal active
+                    calls.append(answer)
+                    if mode=="effect_mismatch":
+                        (f.root/cycles.REVOKED).write_bytes(b"{}")
+                    if mode=="authority_loss":active=False
+                    return plan["result"]
+                if mode=="contention":lock.acquire()
+                before=(f.root/journal.NAME).read_bytes()
+                args=dict(root=f.root,key=capacity.KEY,pairing=pair,session=f.session,
+                    runtime=rt,now=lambda:101,pin=lambda:profile,
+                    authorized=lambda:active,snapshot=snapshot,
+                    transition=transition,mutation_lock=lock)
+                reply=receiver.tick(raw,**args)
+                body=codec.verify_response(reply,req,key=capacity.KEY,
+                    pairing_id=pair,session_id=sid)["body"]
+                stat=journal.status(f.root,pair,sid,profile)
+                if mode=="contention":
+                    self.assertEqual(body["reason"],"MUTATION_BUSY")
+                    self.assertEqual(calls,[])
+                    self.assertEqual(before,(f.root/journal.NAME).read_bytes())
+                    lock.release()
+                elif mode=="effect_mismatch":
+                    self.assertEqual(body["state"],"NEEDS_REVIEW")
+                    self.assertTrue(stat["pending_claim"])
+                    with self.assertRaisesRegex(ValueError,"UNAUTHORIZED"):
+                        # Persisted revoke prevents another projected transition.
+                        receiver.tick(raw,**args)
+                    self.assertEqual(len(calls),1)
+                else:
+                    self.assertFalse(stat["pending_claim"])
+                    self.assertEqual(len(calls),1)
+                    if mode=="authority_loss":
+                        self.assertEqual(body["state"],"STOPPED")
+                        self.assertEqual(journal.receipt(f.root,pair,sid,profile,1,
+                            codec.request_digest(req),can_read=lambda:active)["state"],"METADATA_ONLY")
+                    else:self.assertEqual(body,plan["result"])
+                self.assertEqual(f.computations,0)
+            finally:f.doCleanups()
+        print("CQ02_G2_RECEIVER PASS contention effect_mismatch authority_loss normal fixture_only",flush=True)
