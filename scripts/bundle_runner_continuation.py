@@ -16,7 +16,19 @@ NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runn
          'runner_continuation_runtime', 'runner_local_cycle_adapter',
          'runner_hlt_wire', 'runner_hlt_journal', 'runner_hlt_rpc', 'runner_hlt_http',
          'runner_hlt_host', 'runner_hlt_lifecycle', 'runner_hlt_pairing',
-         'runner_hlt_desktop', 'runner_migration_preflight', 'runner_research_store')
+         'runner_hlt_desktop', 'runner_migration_preflight', 'runner_research_store',
+         'runner_hlt_v2_wire',
+         'runner_hlt_v2_contract',
+         'runner_hlt_v2_plan',
+         'runner_hlt_v2_validators',
+         'runner_hlt_v2_journal',
+         'runner_hlt_v2_receiver',
+         'runner_hlt_v2_rpc',
+         'runner_hlt_v2_host',
+         'runner_hlt_v2_records',
+         'runner_hlt_v2_pairing',
+         'runner_hlt_v2_control',
+         'runner_hlt_v2_desktop', 'runner_hlt_v2_evidence')
 
 
 def block():

@@ -47,7 +47,12 @@ def provision(root, pairing_id, session_id, max_ticks):
 
 @contextmanager
 def _connection(root, *, write=False):
-    path = _path(root)
+    with _connection_path(_path(root),write=write) as db:
+        yield db
+
+
+@contextmanager
+def _connection_path(path, *, write=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or path.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
         raise ValueError('HLT_JOURNAL_FILE')
@@ -227,8 +232,18 @@ def accept_fresh(root, request, *, now):
             type(issued) is not int or not 1 <= issued <= 2**63-1 or
             abs(now-issued) > 60):
         return False
-    with _connection(root, write=True) as db:
-        _inspect(db, request['pairing_id'], request['session_id'])
+    return _reserve_fresh(root,request,now=now,connection=_connection,inspect=_inspect)
+
+
+def _reserve_fresh(root,request,*,now,connection,inspect):
+    # Trusted callers validate the signed envelope before reserving an ID.
+    # Keep validation here too so both versions use exactly the same rules.
+    rid,issued=request['request_id'],request['issued']
+    if (not _hex(rid,32) or type(now) is not int or now<1 or
+            type(issued) is not int or not 1<=issued<=2**63-1 or abs(now-issued)>60):
+        return False
+    with connection(root, write=True) as db:
+        inspect(db, request['pairing_id'], request['session_id'])
         rows = db.execute('SELECT last_clock FROM replay_clock').fetchall()
         if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] < 0:
             raise ValueError('HLT_REPLAY_CLOCK')

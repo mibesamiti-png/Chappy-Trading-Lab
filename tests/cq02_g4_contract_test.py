@@ -1,0 +1,625 @@
+"""G4 independently implemented peer contract interoperability."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path[:0]=[str(Path(__file__).resolve().parents[1]/"operations"), os.environ["CQ_HUB_ROOT"]]
+import cq02_g4_contract_candidate as lab
+from app import hlt_v2_contract as hub
+from app import hlt_v2_codec as hub_codec
+from app.hlt_local import Pairing
+from app.foundation_store import Store
+from dev_cq02_g3_test import FileFixtureVault
+
+class ContractInterop(unittest.TestCase):
+    def test_bilateral_confirmation_readback_reconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            p=Pairing(8765,"a"*32,"b"*32,b"x"*32)
+            ids=dict(pairing_id=p.pairing_id,session_id=p.session_id)
+            h=hub.offer("HUB","1"*32);l=lab.offer("2"*32)
+            ht=hub.transcript(h,l,**ids)
+            lt=lab.transcript(h,l,p.pairing_id,p.session_id)
+            self.assertEqual(ht,lt)
+            self.assertEqual(hub.digest(ht),lab.digest(lt))
+            hc=hub.confirmation(p.key,"HUB",ht)
+            lc=lab.confirmation(p.key,"LAB",lt)
+            self.assertEqual(hc,lab.confirmation(p.key,"HUB",lt))
+            self.assertEqual(lc,hub.confirmation(p.key,"LAB",ht))
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            hp=hub.pin_candidate(p.key,"HUB",h,l,**ids,hub_confirmation=hc,lab_confirmation=lc)
+            lp=lab.candidate(p.key,h,l,p.pairing_id,p.session_id,hc,lc)
+            hub.save_pin(hs,p.key,"HUB",hp,**ids)
+            lab.save_pin(root,p.key,p.pairing_id,p.session_id,lp)
+            self.assertEqual(lp["body"]["contract"],hp["body"]["contract"])
+            self.assertEqual(lp["body"]["contract"]["authority"],"NOT_ESTABLISHED")
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            a=hub.ConnectionProof(hs,p,"HUB")
+            b=lab.Connection(root,p.key,p.pairing_id,p.session_id)
+            c=a.begin()
+            proof=lab.proof(root,p.key,p.pairing_id,p.session_id,c)
+            self.assertEqual(a.accept(proof)["contract_sha256"],lab.digest(lt))
+            d=b.begin()
+            hp2=hub.proof(hs,p.key,"HUB",challenge=d,**ids)
+            self.assertEqual(b.accept(hp2),a.read())
+            with self.assertRaises(hub_codec.CodecError):a.accept(proof)
+            with self.assertRaises(ValueError):b.accept(hp2)
+            with self.assertRaises(hub_codec.CodecError):a.read()
+            with self.assertRaises(ValueError):b.read()
+            c=a.begin();d=b.begin()
+            a.accept(lab.proof(root,p.key,p.pairing_id,p.session_id,c))
+            b.accept(hub.proof(hs,p.key,"HUB",challenge=d,**ids))
+            self.assertEqual(a.read(),b.read())
+            print("CQ02_G4_BILATERAL PASS contract_sha256="+lab.digest(lt)+" authority=NOT_ESTABLISHED fixture_only",flush=True)
+
+
+    def test_bounded_host_transport_and_wrong_contract_stop(self):
+        import http.client
+        import threading
+        import cq02_g4_host_candidate as host
+        from runner_hlt_lifecycle import ListenerLifecycle
+        import cq02_g1_codec_candidate as lc
+        import cq02_g2_journal_candidate as db
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            binding=dict(profile_sha256=lc.PROFILE,contract_sha256="c"*64,
+                         pairing_id=pair,session_id=sid)
+            db.provision(root,pair,sid,40,profile=lc.PROFILE,contract_sha256="c"*64)
+            cancel=threading.Event();lock=threading.Lock();revokes=[]
+            def revoke():
+                revokes.append(True);return True
+            def forbidden(*args,**kwargs):
+                raise AssertionError("status/stop cannot execute kernel")
+            args=dict(root=root,key=key,pairing=pair,session=dict(session_id=sid,issued=100,expires=700),
+                runtime={},now=lambda:101,pin=lambda:dict(binding),
+                authorized=lambda:True,can_read=lambda:True,
+                snapshot=forbidden,transition=forbidden,mutation_lock=lock,
+                cancel=cancel,revoke=revoke,public_status=lambda:dict(state="WAITING",reason=None,completed_cycles=0),
+                app_version="CQ2_FIXTURE")
+            h=host.Host(fixture_ephemeral=True,**args)
+            lifecycle=ListenerLifecycle(h,0)
+            self.assertFalse(lifecycle.blocks_update())
+            lifecycle.start()
+            self.assertTrue(lifecycle.blocks_update())
+            srv=lifecycle._server
+            try:
+                def request(op,rid):
+                    return dict(v=2,kind="request",profile_sha256=lc.PROFILE,pairing_id=pair,
+                                session_id=sid,request_id=rid*32,issued=101,op=op,seq=None,body={})
+                req=request("status","1")
+                raw=lc.sign(req,"request",key=key)
+                def post_bad(path,headers,body):
+                    conn=http.client.HTTPConnection("127.0.0.1",srv.server_port,timeout=3)
+                    try:
+                        conn.request("POST",path,body=body,headers=headers)
+                        response=conn.getresponse()
+                        self.assertEqual(response.status,400)
+                        self.assertEqual(response.read(),b"REFUSED")
+                    finally:conn.close()
+                headers={"Content-Type":"application/json"}
+                before=(root/db.NAME).read_bytes()
+                post_bad("/hlt/v1/rpc",headers,raw)
+                post_bad(host.PATH,dict(headers,Origin="https://invalid.example"),raw)
+                post_bad(host.PATH,{"Content-Type":"text/plain"},raw)
+                post_bad(host.PATH,headers,b"{}")
+                self.assertEqual((root/db.NAME).read_bytes(),before)
+                result=client.validate_response(client.loopback_post(srv.server_port,raw),key,req)
+                self.assertEqual(result["next_seq"],1)
+                stop=request("stop","2")
+                stop_raw=lc.sign(stop,"request",key=key)
+                binding["contract_sha256"]="d"*64
+                before=(root/db.NAME).read_bytes()
+                post_bad(host.PATH,headers,stop_raw)
+                self.assertFalse(cancel.is_set())
+                self.assertEqual(revokes,[])
+                self.assertEqual((root/db.NAME).read_bytes(),before)
+                with self.assertRaisesRegex(ValueError,"PROFILE_MISMATCH"):host.Host(**args)
+                binding["contract_sha256"]="c"*64
+                with lock:
+                    result=client.validate_response(client.loopback_post(srv.server_port,stop_raw),key,stop)
+                    self.assertEqual(result["state"],"STOPPED")
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(revokes,[True])
+                self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256="c"*64))
+                print("CQ02_G4_HOST PASS actual_loopback strict_headers wrong_contract_stop no_kernel fixture_only",flush=True)
+            finally:
+                lifecycle.begin_drain()
+                lifecycle._drain.join(timeout=15)
+                self.assertTrue(lifecycle.drained())
+                self.assertFalse(lifecycle.blocks_update())
+            self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256='c'*64))
+            print('CQ02_G4_LIFECYCLE PASS existing_drain update_gate durable_stop fixture_only',flush=True)
+
+
+    def test_protected_pairing_format_and_record_paths(self):
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_records as records
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            value=dict(schema=2,app="Chappy-Trading-Lab",scope="LOCAL_FIXED_SYNTHETIC_CYCLES_ONLY",
+                port=47831,pairing_id="a"*32,session_id="b"*32,key_hex="78"*32,profile_sha256=wire.PROFILE)
+            # Reversible test double only, never a production encryption fallback.
+            def crypto(data,protect):
+                if protect:return b"FIXTURE:"+data[::-1]
+                if not data.startswith(b"FIXTURE:"):raise ValueError()
+                return data[8:][::-1]
+            with self.assertRaisesRegex(ValueError,"UNAUTHORIZED"):
+                pairing.provision(root,value,crypto=crypto)
+            self.assertEqual(list(root.iterdir()),[])
+            path=pairing.provision(root,value,approved=True,crypto=crypto)
+            self.assertEqual(path.name,client.PAIRING_FILENAME)
+            result=client.import_protected_pairing(path,unprotect=lambda raw:crypto(raw,False))
+            self.assertEqual((result.pairing_id,result.session_id,result.key),
+                             (value["pairing_id"],value["session_id"],b"x"*32))
+            self.assertEqual(pairing.load(root,crypto=crypto),value)
+            self.assertEqual(list(root.iterdir()),[path])
+            before=path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                pairing.provision(root,value,approved=True,crypto=crypto)
+            self.assertEqual(path.read_bytes(),before)
+            io=records.RecordIO(root)
+            self.assertEqual(io.snapshot(),{})
+            with self.assertRaises(ValueError):io.once(root/"arbitrary.json",{})
+            with self.assertRaises(ValueError):io.read(root/".."/cycles.SESSION)
+            io.once(root/cycles.SESSION,dict(text="判"*1000))
+            self.assertEqual(io.read(root/cycles.SESSION),dict(text="判"*1000))
+            with self.assertRaises(FileExistsError):io.once(root/cycles.SESSION,{})
+            with self.assertRaises(ValueError):io.once(root/cycles.REVOKED,dict(text="a"*65536))
+            self.assertFalse((root/cycles.REVOKED).exists())
+            self.assertEqual(io.snapshot()[cycles.SESSION],wire.canonical(dict(text="判"*1000)))
+            print("CQ02_G4_RECORD_PAIRING PASS bounded_immutable_records hub_schema2 fixture_crypto no_grant",flush=True)
+
+
+    def test_independent_control_http_setup_reopen_and_replay(self):
+        from runner_hlt_v2_control import ControlHost, provision, NAME
+        from runner_hlt_v2_journal import NAME as JOURNAL
+        from runner_synthetic_cycles import SESSION
+        from runner_hlt_lifecycle import ListenerLifecycle
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            provision(root,pair,sid,approved=True)
+            permitted=True
+            allowed=lambda:permitted
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(root)}))
+            h=ControlHost(root,key,pair,sid,allowed=allowed,now=lambda:101,fixture_ephemeral=True)
+            life=ListenerLifecycle(h,0);life.start()
+            calls=[]
+            def transport(port,raw):
+                calls.append(raw)
+                return client.control_post(port,raw)
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                c=hub.ControlClient(hs,p,transport=transport,allowed=allowed,now=lambda:101)
+                with self.assertRaises(ValueError):h.read_binding()
+                self.assertEqual(c.setup("fixture"),h.read_binding())
+                expected=h.read_binding()
+                self.assertEqual(len(calls),4)
+                self.assertFalse((root/JOURNAL).exists())
+                self.assertFalse((root/SESSION).exists())
+                self.assertNotIn("hlt_v2_sessions",hs.read())
+                self.assertEqual(hs.read()[hub.CONTROL_INTENTS][sid]["state"],"CONFIRMED")
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
+            h=ControlHost(root,key,pair,sid,allowed=allowed,now=lambda:101,fixture_ephemeral=True)
+            with self.assertRaises(ValueError):h.read_binding()
+            life=ListenerLifecycle(h,0);life.start()
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                before=(root/NAME).read_bytes()
+                with self.assertRaises(hub_codec.CodecError):client.control_post(p.port,calls[0])
+                self.assertEqual((root/NAME).read_bytes(),before)
+                c=hub.ControlClient(Store(FileFixtureVault(root/"hub.json")),p,
+                                     transport=transport,allowed=allowed,now=lambda:101)
+                self.assertEqual(c.reconnect(),expected)
+                self.assertEqual(h.read_binding(),expected)
+                self.assertEqual(len(calls),6)
+                permitted=False
+                with self.assertRaises(ValueError):h.read_binding()
+                self.assertFalse((root/JOURNAL).exists())
+                self.assertFalse((root/SESSION).exists())
+                print("CQ02_G4_CONTROL_HTTP PASS independent_peer durable_replay restart reconnect no_grant",flush=True)
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
+
+
+    def test_combined_listener_explicit_data_binding(self):
+        import threading
+        import runner_hlt_v2_control as control
+        import runner_hlt_v2_host as data
+        import runner_hlt_v2_wire as wire
+        import runner_hlt_v2_journal as journal
+        from runner_hlt_lifecycle import ListenerLifecycle
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            control.provision(root,pair,sid,approved=True)
+            setup=True;execution=False
+            peer=control.ControlHost(root,key,pair,sid,allowed=lambda:setup,now=lambda:101,fixture_ephemeral=True)
+            combined=control.CombinedHost(peer)
+            life=ListenerLifecycle(combined,0);life.start()
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                hs=Store(FileFixtureVault(root/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(root)}))
+                c=hub.ControlClient(hs,p,transport=client.control_post,allowed=lambda:setup,now=lambda:101)
+                binding=c.setup("fixture")
+                def request(op,rid):
+                    return dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                        session_id=sid,request_id=rid*32,issued=101,op=op,seq=None,body={})
+                req=request("status","1")
+                raw=wire.sign(req,"request",key=key)
+                with self.assertRaises(hub_codec.CodecError):client.loopback_post(p.port,raw)
+                self.assertFalse((root/journal.NAME).exists())
+                # Explicit artificial provisioning only, never triggered by HTTP.
+                journal.provision(root,pair,sid,40,profile=wire.PROFILE,contract_sha256=binding["contract_sha256"])
+                cancel=threading.Event();lock=threading.Lock()
+                def forbidden(*args):raise AssertionError("no research execution")
+                host=data.Host(root=root,key=key,pairing=pair,session=dict(session_id=sid,issued=100,expires=700),
+                    runtime={},now=lambda:101,pin=peer.read_binding,
+                    authorized=lambda:execution,can_read=lambda:execution,snapshot=forbidden,
+                    transition=forbidden,mutation_lock=lock,cancel=cancel,revoke=lambda:True,
+                    public_status=lambda:dict(state="WAITING",reason=None,completed_cycles=0),
+                    app_version="CQ2_FIXTURE")
+                with self.assertRaises(ValueError):combined.attach(host)
+                with self.assertRaises(ValueError):combined.attach(host,approved=True)
+                execution=True
+                combined.attach(host,approved=True)
+                with self.assertRaises(ValueError):combined.attach(host,approved=True)
+                status=client.validate_response(client.loopback_post(p.port,raw),key,req)
+                self.assertTrue(status["authorized"])
+                self.assertEqual(status["next_seq"],1)
+                self.assertEqual(c.reconnect(),binding)
+                execution=False
+                req=request("status","2")
+                status=client.validate_response(client.loopback_post(p.port,wire.sign(req,"request",key=key)),key,req)
+                self.assertFalse(status["authorized"])
+                self.assertEqual(status["state"],"STOPPED")
+                self.assertEqual(journal.status(root,pair,sid,wire.PROFILE,
+                    contract_sha256=binding["contract_sha256"])["next_seq"],1)
+                self.assertEqual(c.reconnect(),binding)
+                self.assertFalse(cancel.is_set())
+                self.assertTrue(life.blocks_update())
+                print("CQ02_G4_COMBINED PASS same_port explicit_attach authority_separate reconnect no_kernel",flush=True)
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
+
+
+    def test_desktop_existing_consent_and_local_stop(self):
+        import threading
+        from types import SimpleNamespace
+        import runner_hlt_v2_desktop as desk
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_control as control
+        import runner_hlt_v2_journal as journal
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        from runner_job_controller import _once
+        from app import hlt_v2_client as client
+        import test_runner_zip_synthetic_cycles as fixture
+        import socket
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();root=base/desk.FOLDER
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            token="fixture-owner"
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,parquet_busy=False,
+                catalog_busy=False,folder_dialog=None,closing=False,saved_token=token,
+                token=SimpleNamespace(get=lambda:token),runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            with self.assertRaises(ValueError):desk.prepare_setup(owner,port=port,crypto=crypto)
+            self.assertFalse(root.exists())
+            desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            record=pairing.load(root,crypto=crypto)
+            pair,sid,key=record["pairing_id"],record["session_id"],bytes.fromhex(record["key_hex"])
+            with self.assertRaises(FileExistsError):desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
+            with self.assertRaises(ValueError):link.start()
+            link.start(approved=True)
+            try:
+                self.assertTrue(link.blocks_update());self.assertTrue(owner.busy and owner.parquet_busy)
+                hs=Store(FileFixtureVault(base/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                p=Pairing(port,pair,sid,key)
+                c=hub.ControlClient(hs,p,transport=client.control_post,allowed=lambda:True,now=lambda:101)
+                b=c.setup("fixture")
+                with self.assertRaises((ValueError,OSError)):link.attach_existing(approved=True)
+                self.assertFalse((root/cycles.SESSION).exists())
+                self.assertFalse((root/journal.NAME).exists())
+                with self.assertRaises(ValueError):link.authorize_execution(f.session["queue_record"])
+                self.assertFalse((root/cycles.SESSION).exists())
+                self.assertFalse((root/journal.NAME).exists())
+                session=link.authorize_execution(f.session["queue_record"],approved=True)
+                self.assertEqual(session["session_id"],sid)
+                with self.assertRaises(ValueError):link.authorize_execution(f.session["queue_record"],approved=True)
+                link.attach_existing(approved=True)
+                self.assertTrue(link.execution_allowed())
+                req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                    session_id=sid,request_id="1"*32,issued=101,op="tick",seq=1,body={"response":None})
+                result=client.validate_response(client.loopback_post(port,wire.sign(req,"request",key=key)),key,req)
+                self.assertEqual(result["state"],"NEED_DECISION")
+                self.assertEqual(f.computations,0)
+                # A normal application close must preserve the original consent,
+                # session, ledger and consumed tick. Reopen without approving again.
+                original={n:(root/n).read_bytes() for n in (
+                    desk.EXECUTION_CLAIM,desk.EXECUTION_CONSENT,cycles.SESSION,journal.NAME)}
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update())
+                self.assertFalse((root/cycles.REVOKED).exists())
+                self.assertFalse((root/desk.SETUP_STOP).exists())
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                    crypto=crypto,auto_restore=True)
+                link.poll()
+                self.assertTrue(link.blocks_update())
+                self.assertIsNone(link.host)
+                self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+                link.poll()
+                self.assertIsNone(link.host)
+                c=hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),p,
+                    transport=client.control_post,allowed=lambda:True,now=lambda:102)
+                self.assertEqual(c.reconnect(),b)
+                link.poll()
+                self.assertIsNotNone(link.host)
+                self.assertTrue(link.execution_allowed())
+                self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+                status=journal.status(root,pair,sid,wire.PROFILE,contract_sha256=b["contract_sha256"])
+                self.assertEqual(status["next_seq"],2)
+                self.assertFalse(status["pending_claim"])
+                self.assertEqual(f.computations,0)
+                link.control.connection.invalidate()
+                link.stop(approved=True)
+                self.assertTrue((root/cycles.REVOKED).exists())
+                self.assertFalse(link.execution_allowed())
+                print("CQ02_G4_DESKTOP_BINDING PASS explicit_setup separate_execution_consent owner_gate real_tick local_stop_without_pin",flush=True)
+            finally:
+                link.shutdown()
+                link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update());self.assertFalse(owner.busy or owner.parquet_busy)
+            self.assertTrue((root/desk.SETUP_STOP).exists())
+            import runner_hlt_v2_evidence as evidence
+            original={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            self.assertEqual(link.evidence_state,"SAVED")
+            with owner.runner_execution_lock:
+                state,report=evidence.capture(base,version="0.8.62",now=103,crypto=crypto)
+            self.assertEqual(state,"REPLAY")
+            self.assertEqual((report["kind"],report["authority"],report["mutations"],report["committed"]),
+                             ("PARTIAL_STOP","REVOKED",1,1))
+            self.assertIsNone(report["completed_cycles"])
+            self.assertNotIn(key.hex(),str(report))
+            self.assertEqual(evidence.capture(base,version="0.8.62",now=104,read_only=True,crypto=crypto),
+                             ("REPLAY",report))
+            self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+            print("CQ02_G4_EVIDENCE PASS historical_pin partial_stop immutable_summary no_regrant",flush=True)
+            before={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            stopped=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:103,
+                crypto=crypto,auto_restore=True)
+            stopped.poll()
+            self.assertFalse(stopped.blocks_update())
+            self.assertIsNone(stopped.lifecycle)
+            self.assertTrue(stopped.blocked)
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("CQ02_G4_DESKTOP_RESTORE PASS same_port fresh_proof persisted_consent tick_preserved durable_stop no_regrant",flush=True)
+
+
+    def test_inactive_owner_stop_without_current_token(self):
+        import threading
+        from types import SimpleNamespace
+        import runner_hlt_v2_desktop as desk
+        import runner_hlt_v2_pairing as pairing
+        import runner_hlt_v2_journal as journal
+        import runner_hlt_v2_wire as wire
+        import runner_synthetic_cycles as cycles
+        import test_runner_zip_synthetic_cycles as fixture
+        from runner_job_controller import _once
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();root=base/desk.FOLDER
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,
+                parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+                saved_token="fixture-owner",token=SimpleNamespace(get=lambda:owner.saved_token),
+                runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            desk.prepare_setup(owner,approved=True,crypto=crypto)
+            record=pairing.load(root,crypto=crypto)
+            session=dict(f.session,session_id=record["session_id"])
+            # Artificial pre-existing local session; no listener or peer proof.
+            (root/cycles.SESSION).write_bytes(wire.canonical(session))
+            source=(root/cycles.SESSION).read_bytes()
+            owner.saved_token=""
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,
+                crypto=crypto,auto_restore=True)
+            with self.assertRaises(ValueError):link.revoke_inactive()
+            self.assertFalse((root/desk.SETUP_STOP).exists())
+            owner.busy=True
+            with self.assertRaises(ValueError):link.revoke_inactive(approved=True)
+            owner.busy=False
+            link.revoke_inactive(approved=True)
+            self.assertTrue((root/desk.SETUP_STOP).exists())
+            self.assertTrue((root/cycles.REVOKED).exists())
+            self.assertEqual((root/cycles.SESSION).read_bytes(),source)
+            self.assertFalse((root/journal.NAME).exists())
+            self.assertFalse((root/desk.EXECUTION_CONSENT).exists())
+            before={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            link.revoke_inactive(approved=True)
+            owner.saved_token="fixture-owner"
+            reopened=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                crypto=crypto,auto_restore=True)
+            reopened.poll()
+            self.assertIsNone(reopened.lifecycle)
+            self.assertTrue(reopened.blocked)
+            self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("CQ02_G4_INACTIVE_STOP PASS no_current_token no_listener immutable_session no_regrant",flush=True)
+
+
+    def test_desktop_auto_db_save_and_drained_evidence(self):
+        import threading
+        import socket
+        from types import SimpleNamespace
+        import ast
+        import hashlib
+        import json
+        # Use the actual reviewed source embedded in the distributed file.
+        # No imported development adapter may stand in for the installed code.
+        root_dir=Path(__file__).resolve().parents[1]
+        source=root_dir/"operations/runner_dist/START_GUI.pyw"
+        # Distribution updater consumes raw committed Git bytes, not the
+        # checkout after Windows core.autocrlf conversion. Reuse verifier.
+        from verify_runner_zip_manifest import committed
+        manifest=json.loads(committed("operations/runner_release.json"))
+        raw=committed("operations/runner_dist/START_GUI.pyw")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),manifest["files"]["START_GUI.pyw"])
+        self.assertEqual(source.read_text(encoding="utf-8"),raw.decode("utf-8"))
+        tree=ast.parse(raw.decode("utf-8"))
+        nodes=[n for n in tree.body if
+            (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules") or
+            (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and
+                t.id=="CONTINUATION_SOURCES" for t in n.targets))]
+        ns={}
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),"exec"),ns)
+        modules=ns["continuation_modules"](include_v2=True)
+        desk=modules["runner_hlt_v2_desktop"]
+        pairing=modules["runner_hlt_v2_pairing"]
+        wire=modules["runner_hlt_v2_wire"]
+        evidence=modules["runner_hlt_v2_evidence"]
+        store=modules["runner_research_store"]
+        journal=modules["runner_hlt_v2_journal"]
+        cycles=modules["runner_synthetic_cycles"]
+        self.assertIs(evidence.desktop,desk)
+        self.assertIs(evidence.journal,journal)
+        self.assertIs(evidence.store,store)
+        self.assertIs(desk.cycles,cycles)
+        self.assertIs(desk.pairing,pairing)
+        self.assertIs(desk.wire,wire)
+        self.assertIsNot(desk,sys.modules.get("runner_hlt_v2_desktop"))
+        self.assertIsNot(store,sys.modules.get("runner_research_store"))
+        import test_runner_migration_preflight as migration
+        import test_runner_zip_synthetic_cycles as fixture
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
+            def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            source=migration.PreflightTests("test_lab_owned_store_direct_pair_no_intermediate")
+            source.setUp();self.addCleanup(source.doCleanups)
+            outputs,approved_data=source.output_pair()
+            db=base/"research_store.sqlite"
+            original=store.import_pair(source.path,outputs,db,approved=True,approved_artifacts=list(approved_data))
+            baseline=store.store_binding(db)
+            f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
+            f.setUp();self.addCleanup(f.doCleanups)
+            owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,
+                parquet_busy=False,catalog_busy=False,folder_dialog=None,closing=False,
+                saved_token="fixture",token=SimpleNamespace(get=lambda:"fixture"),
+                runner_execution_lock=threading.Lock(),buttons=lambda:None)
+            desk.prepare_setup(owner,approved=True,port=port,crypto=crypto)
+            root=base/desk.FOLDER;rec=pairing.load(root,crypto=crypto)
+            pair,sid,key=rec["pairing_id"],rec["session_id"],bytes.fromhex(rec["key_hex"])
+            link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:101,crypto=crypto)
+            link.start(approved=True)
+            try:
+                hs=Store(FileFixtureVault(base/"hub.json"))
+                hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                c=hub.ControlClient(hs,Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:101)
+                c.setup("fixture")
+                link.authorize_execution(f.session["queue_record"],approved=True,storage_approved=True)
+                link.attach_existing(approved=True)
+                self.assertTrue((root/evidence.STORAGE).exists())
+                answer=None
+                for seq in range(1,31):
+                    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                        session_id=sid,request_id="%032x"%seq,issued=101,op="tick",seq=seq,
+                        body={"response":answer})
+                    out=client.validate_response(client.loopback_post(port,wire.sign(req,"request",key=key)),key,req)
+                    if out["state"] in ("COMPLETE","STOPPED"):break
+                    answer=f.answer(out) if out["state"]=="NEED_DECISION" else None
+                else:self.fail("finite terminal missing")
+                self.assertEqual(out["completed_cycles"],2)
+                self.assertEqual(f.computations,1)
+                self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"NOT_SAVED")
+                # Close at the durable receipt / before DB save boundary.
+                # Do not finalize an opted-in terminal as permanently unsaved
+                # while its original execution consent can still recover.
+                names=(desk.EXECUTION_CLAIM,desk.EXECUTION_CONSENT,evidence.STORAGE,
+                       cycles.SESSION,journal.NAME)
+                preserved={n:(root/n).read_bytes() for n in names}
+                prior_db=db.read_bytes()
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertFalse(link.blocks_update())
+                self.assertFalse((root/evidence.NAME).exists())
+                with owner.runner_execution_lock:
+                    self.assertEqual(evidence.capture(base,version="0.8.62",now=102,crypto=crypto),
+                                     ("NOT_FINAL",None))
+                self.assertFalse((root/evidence.NAME).exists())
+                self.assertEqual(db.read_bytes(),prior_db)
+                print("CQ02_G4_EVIDENCE_DEFER PASS manual_capture_preserves_pending_storage_recovery",flush=True)
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:102,
+                    crypto=crypto,auto_restore=True)
+                link.poll()
+                self.assertTrue(link.blocks_update())
+                self.assertIsNone(link.host)
+                self.assertEqual(db.read_bytes(),prior_db)
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                # Fresh proof only: no new execution or storage approval.
+                restored=hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),
+                    Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:102)
+                restored.reconnect()
+                link.poll()
+                self.assertIsNotNone(link.host)
+                self.assertEqual(link.storage_state,"SAVED")
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                self.assertEqual(f.computations,1)
+                print("CQ02_G4_STORAGE_RESTORE PASS committed_receipt fresh_proof original_consent no_recompute",flush=True)
+                self.assertEqual(store.saved_terminal_status(db,sid,out,expected_binding=baseline),"SAVED")
+                saved=db.read_bytes()
+                link.poll();self.assertEqual(db.read_bytes(),saved)
+                self.assertEqual(store.inspect_store(db,verify_artifacts=True),original)
+                # Reopen after DB commit as well; the saved row is verified,
+                # not inserted again. The immutable final evidence is replayed.
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+                self.assertEqual(link.evidence_state,"SAVED")
+                prior_evidence=(root/evidence.NAME).read_bytes()
+                link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:103,
+                    crypto=crypto,auto_restore=True)
+                link.poll()
+                self.assertIsNone(link.host)
+                hub.ControlClient(Store(FileFixtureVault(base/"hub.json")),
+                    Pairing(port,pair,sid,key),transport=client.control_post,
+                    allowed=lambda:True,now=lambda:103).reconnect()
+                link.poll()
+                self.assertEqual(link.storage_state,"SAVED")
+                self.assertEqual(db.read_bytes(),saved)
+                self.assertEqual((root/evidence.NAME).read_bytes(),prior_evidence)
+                self.assertEqual(preserved,{n:(root/n).read_bytes() for n in names})
+                self.assertEqual(f.computations,1)
+            finally:
+                link.shutdown();link.lifecycle._drain.join(timeout=15);link.poll()
+            self.assertFalse(link.blocks_update())
+            self.assertEqual(link.evidence_state,"REPLAY")
+            state,report=evidence.capture(base,version="0.8.62",now=104,read_only=True,crypto=crypto)
+            self.assertEqual((state,report["kind"],report["db_save"],report["completed_cycles"]),
+                             ("REPLAY","TERMINAL","SAVED",2))
+            self.assertEqual(db.read_bytes(),saved)
+            self.assertEqual(f.computations,1)
+            print("CQ02_G4_DESKTOP_STORAGE PASS opt_in actual_http terminal auto_save drained_evidence no_recompute",flush=True)
+            print("CQ02_INSTALLED_LAB PASS manifest_bound embedded_desktop embedded_evidence embedded_db actual_http 2cycles restart_no_regrant",flush=True)
