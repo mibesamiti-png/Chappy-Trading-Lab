@@ -18,24 +18,27 @@ PATH="/hlt/v2/rpc"
 
 
 class Handler(legacy._Handler):
+    route=PATH
+    ceiling=codec.LIMIT
+
     def do_POST(self):
         self.close_connection=True
         expected_host="127.0.0.1:%d"%self.server.server_port
         headers=self.headers
         lengths=headers.get_all("Content-Length",[])
-        if (self.requestline.split()[1:2]!=[PATH] or self.path!=PATH
+        if (self.requestline.split()[1:2]!=[self.route] or self.path!=self.route
                 or headers.get_all("Host",[])!=[expected_host]
                 or headers.get_all("Content-Type",[])!=["application/json"]
                 or any(headers.get_all(name,[]) for name in
                     ("Origin","Transfer-Encoding","Expect","Content-Encoding"))
                 or len(lengths)!=1 or re.fullmatch("[0-9]{1,6}",lengths[0]) is None
-                or not 0<int(lengths[0])<=codec.LIMIT):
+                or not 0<int(lengths[0])<=self.ceiling):
             self.send_error(400);return
         try:
             raw=self.rfile.read(int(lengths[0]))
             if len(raw)!=int(lengths[0]):raise ValueError("MALFORMED:LENGTH")
             reply=self.server.dispatch(raw)
-            if type(reply) is not bytes or not 0<len(reply)<=codec.LIMIT:
+            if type(reply) is not bytes or not 0<len(reply)<=self.ceiling:
                 raise ValueError("CAPACITY:RESPONSE")
         except (ValueError,OSError,RecursionError):
             self.send_error(400);return
@@ -45,13 +48,13 @@ class Handler(legacy._Handler):
 
 
 class LoopbackServer(legacy.LoopbackServer):
-    def __init__(self,port,dispatch,*,fixture_ephemeral=False):
+    def __init__(self,port,dispatch,*,fixture_ephemeral=False,handler=Handler):
         if (type(port) is not int or not (1<=port<=65535 or
                 (port==0 and fixture_ephemeral is True)) or not callable(dispatch)):
             raise ValueError("MALFORMED:LISTENER_CONFIG")
         self.dispatch=dispatch
         self._slots=threading.BoundedSemaphore(4)
-        ThreadingHTTPServer.__init__(self,("127.0.0.1",port),Handler)
+        ThreadingHTTPServer.__init__(self,("127.0.0.1",port),handler)
 
 
 class Host:

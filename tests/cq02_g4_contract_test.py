@@ -175,3 +175,60 @@ class ContractInterop(unittest.TestCase):
             self.assertFalse((root/cycles.REVOKED).exists())
             self.assertEqual(io.snapshot()[cycles.SESSION],wire.canonical(dict(text="判"*1000)))
             print("CQ02_G4_RECORD_PAIRING PASS bounded_immutable_records hub_schema2 fixture_crypto no_grant",flush=True)
+
+
+    def test_independent_control_http_setup_reopen_and_replay(self):
+        from runner_hlt_v2_control import ControlHost, provision, NAME
+        from runner_hlt_v2_journal import NAME as JOURNAL
+        from runner_synthetic_cycles import SESSION
+        from runner_hlt_lifecycle import ListenerLifecycle
+        from app import hlt_v2_client as client
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            pair="a"*32;sid="b"*32;key=b"x"*32
+            provision(root,pair,sid,approved=True)
+            permitted=True
+            allowed=lambda:permitted
+            hs=Store(FileFixtureVault(root/"hub.json"))
+            hs.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(root)}))
+            h=ControlHost(root,key,pair,sid,allowed=allowed,now=lambda:101,fixture_ephemeral=True)
+            life=ListenerLifecycle(h,0);life.start()
+            calls=[]
+            def transport(port,raw):
+                calls.append(raw)
+                return client.control_post(port,raw)
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                c=hub.ControlClient(hs,p,transport=transport,allowed=allowed,now=lambda:101)
+                with self.assertRaises(ValueError):h.read_binding()
+                self.assertEqual(c.setup("fixture"),h.read_binding())
+                expected=h.read_binding()
+                self.assertEqual(len(calls),4)
+                self.assertFalse((root/JOURNAL).exists())
+                self.assertFalse((root/SESSION).exists())
+                self.assertNotIn("hlt_v2_sessions",hs.read())
+                self.assertEqual(hs.read()[hub.CONTROL_INTENTS][sid]["state"],"CONFIRMED")
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
+            h=ControlHost(root,key,pair,sid,allowed=allowed,now=lambda:101,fixture_ephemeral=True)
+            with self.assertRaises(ValueError):h.read_binding()
+            life=ListenerLifecycle(h,0);life.start()
+            try:
+                p=Pairing(life._server.server_port,pair,sid,key)
+                before=(root/NAME).read_bytes()
+                with self.assertRaises(hub_codec.CodecError):client.control_post(p.port,calls[0])
+                self.assertEqual((root/NAME).read_bytes(),before)
+                c=hub.ControlClient(Store(FileFixtureVault(root/"hub.json")),p,
+                                     transport=transport,allowed=allowed,now=lambda:101)
+                self.assertEqual(c.reconnect(),expected)
+                self.assertEqual(h.read_binding(),expected)
+                self.assertEqual(len(calls),6)
+                permitted=False
+                with self.assertRaises(ValueError):h.read_binding()
+                self.assertFalse((root/JOURNAL).exists())
+                self.assertFalse((root/SESSION).exists())
+                print("CQ02_G4_CONTROL_HTTP PASS independent_peer durable_replay restart reconnect no_grant",flush=True)
+            finally:
+                life.begin_drain();life._drain.join(timeout=15)
+                self.assertTrue(life.drained())
