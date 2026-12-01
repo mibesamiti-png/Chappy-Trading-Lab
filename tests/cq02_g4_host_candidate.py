@@ -61,7 +61,9 @@ class Host:
     or different pins fail before calling the dispatcher (including stop).
     Old independently authenticated stop is still a separate host route.
     """
-    def __init__(self,**args):
+    def __init__(self,*,fixture_ephemeral=False,**args):
+        if type(fixture_ephemeral) is not bool:raise ValueError('MALFORMED:LISTENER_CONFIG')
+        self._fixture_ephemeral=fixture_ephemeral
         self._args=dict(args)
         self._pin=args["pin"]
         self._binding=receiver.read_binding(self._pin,args["pairing"],args["session"]["session_id"])
@@ -79,3 +81,9 @@ class Host:
     def dispatch(self,raw):
         self.read_binding()
         return dispatcher.dispatch(raw,**self._args)
+
+    def listener(self,port):
+        # Existing ListenerLifecycle uses this interface. Recheck before bind;
+        # do not provision a pairing, a new journal or a new grant on startup.
+        self.read_binding()
+        return LoopbackServer(port,self.dispatch,fixture_ephemeral=self._fixture_ephemeral)

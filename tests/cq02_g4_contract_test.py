@@ -59,6 +59,7 @@ class ContractInterop(unittest.TestCase):
         import http.client
         import threading
         import cq02_g4_host_candidate as host
+        from runner_hlt_lifecycle import ListenerLifecycle
         import cq02_g1_codec_candidate as lc
         import cq02_g2_journal_candidate as db
         from app import hlt_v2_client as client
@@ -79,10 +80,12 @@ class ContractInterop(unittest.TestCase):
                 snapshot=forbidden,transition=forbidden,mutation_lock=lock,
                 cancel=cancel,revoke=revoke,public_status=lambda:dict(state="WAITING",reason=None,completed_cycles=0),
                 app_version="CQ2_FIXTURE")
-            h=host.Host(**args)
-            srv=host.LoopbackServer(0,h.dispatch,fixture_ephemeral=True)
-            thread=threading.Thread(target=srv.serve_forever,daemon=True)
-            thread.start()
+            h=host.Host(fixture_ephemeral=True,**args)
+            lifecycle=ListenerLifecycle(h,0)
+            self.assertFalse(lifecycle.blocks_update())
+            lifecycle.start()
+            self.assertTrue(lifecycle.blocks_update())
+            srv=lifecycle._server
             try:
                 def request(op,rid):
                     return dict(v=2,kind="request",profile_sha256=lc.PROFILE,pairing_id=pair,
@@ -124,4 +127,9 @@ class ContractInterop(unittest.TestCase):
                 self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256="c"*64))
                 print("CQ02_G4_HOST PASS actual_loopback strict_headers wrong_contract_stop no_kernel fixture_only",flush=True)
             finally:
-                srv.shutdown();srv.server_close();thread.join(timeout=2)
+                lifecycle.begin_drain()
+                lifecycle._drain.join(timeout=15)
+                self.assertTrue(lifecycle.drained())
+                self.assertFalse(lifecycle.blocks_update())
+            self.assertTrue(db.stopped(root,pair,sid,lc.PROFILE,contract_sha256='c'*64))
+            print('CQ02_G4_LIFECYCLE PASS existing_drain update_gate durable_stop fixture_only',flush=True)
