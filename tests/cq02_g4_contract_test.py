@@ -391,6 +391,21 @@ class ContractInterop(unittest.TestCase):
                 link.lifecycle._drain.join(timeout=15);link.poll()
                 self.assertFalse(link.blocks_update());self.assertFalse(owner.busy or owner.parquet_busy)
             self.assertTrue((root/desk.SETUP_STOP).exists())
+            import runner_hlt_v2_evidence as evidence
+            original={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
+            self.assertEqual(evidence.capture(base,version="0.8.62",now=103,read_only=True,crypto=crypto),
+                             ("MISSING",None))
+            with owner.runner_execution_lock:
+                state,report=evidence.capture(base,version="0.8.62",now=103,crypto=crypto)
+            self.assertEqual(state,"SAVED")
+            self.assertEqual((report["kind"],report["authority"],report["mutations"],report["committed"]),
+                             ("PARTIAL_STOP","REVOKED",1,1))
+            self.assertIsNone(report["completed_cycles"])
+            self.assertNotIn(key.hex(),str(report))
+            self.assertEqual(evidence.capture(base,version="0.8.62",now=104,read_only=True,crypto=crypto),
+                             ("REPLAY",report))
+            self.assertEqual(original,{n:(root/n).read_bytes() for n in original})
+            print("CQ02_G4_EVIDENCE PASS historical_pin partial_stop immutable_summary no_regrant",flush=True)
             before={str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()}
             stopped=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:103,
                 crypto=crypto,auto_restore=True)

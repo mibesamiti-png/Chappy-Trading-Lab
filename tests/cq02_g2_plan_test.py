@@ -120,6 +120,16 @@ class Projection(unittest.TestCase):
             self.assertGreater(unknown_refusals,0)
             self.assertEqual(steps,18)
             self.assertEqual(journal.status(f.root,pair,sid,profile,contract_sha256=CONTRACT)["next_seq"],19)
+            from runner_hlt_v2_evidence import counts
+            terminal=io.read(f.root/"synthetic_cycle_terminal.local.json")
+            before=(f.root/journal.NAME).read_bytes()
+            self.assertEqual(counts(f.root,pair,sid,CONTRACT,terminal),
+                dict(max_ticks=40,mutations=18,committed=18,pending=False,terminal_match=True))
+            self.assertFalse(counts(f.root,pair,sid,CONTRACT,None)["terminal_match"])
+            alternate=dict(terminal,state="STOPPED",reason="EVALUATOR_STOP",completed_cycles=1)
+            self.assertFalse(counts(f.root,pair,sid,CONTRACT,alternate)["terminal_match"])
+            self.assertEqual((f.root/journal.NAME).read_bytes(),before)
+            print("CQ02_G2_TERMINAL_EVIDENCE PASS exact_receipt mismatch_refused readonly",flush=True)
             print("CQ02_G2_PURE_PLAN "+json.dumps(dict(steps=steps,cycles=2,
                 actual_compute=f.computations,preview_compute=0,unknown_bound_refusals=unknown_refusals,
                 max_envelope=maximum,sqlite_committed=steps,legacy_unchanged=True,fixture_only=True,production_rpc=False),sort_keys=True),flush=True)
