@@ -287,3 +287,50 @@ class RcvManifest(unittest.TestCase):
         v1=self.evidence()
         with self.assertRaisesRegex(ValueError,"RCV_PROOF_SCHEMA"):
             manifest.fixture_child_proof(v1,self.child_auth(v1),**p)
+
+    def test_atomic_challenge_consumption_and_hold_disposable_sqlite(self):
+        import os,secrets,tempfile
+        from pathlib import Path
+        from runner_hlt_journal import _connection_path
+        e,c,p=self.proof_inputs()
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp).resolve()/"fixture.sqlite3"
+            os.close(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+            with _connection_path(path,write=True) as db:
+                for table in ("challenges","claims"):
+                    db.execute("CREATE TABLE "+table+" (parent TEXT PRIMARY KEY, raw BLOB NOT NULL)")
+            def read(db,table):
+                return {k:wire.decode(v) for k,v in db.execute("SELECT parent,raw FROM "+table)}
+            def issue():
+                with _connection_path(path,write=True) as db:
+                    row=manifest.fixture_challenge_record(read(db,"challenges"),read(db,"claims"),e,c,
+                        hub_challenge=secrets.token_hex(16),lab_challenge=secrets.token_hex(16),now=201)
+                    db.execute("INSERT INTO challenges VALUES (?,?)",(row["parent_use_sha256"],wire.canonical(row)))
+                return row
+            challenge=issue()
+            self.assertEqual(challenge["expires"],261)
+            with self.assertRaisesRegex(ValueError,"ALREADY_ISSUED"):issue()
+            hp=manifest.fixture_child_proof(e,c,**dict(p,challenge=challenge["hub_challenge"]))
+            lp=manifest.fixture_child_proof(e,c,**dict(p,role="LAB",challenge=challenge["lab_challenge"]))
+            def hold(*,key=p["key"],now=202,fail=False,lab_proof=lp):
+                with _connection_path(path,write=True) as db:
+                    consumed,claim=manifest.fixture_verify_hold_records(read(db,"challenges"),read(db,"claims"),
+                        e,c,key=key,hub_proof=hp,lab_proof=lab_proof,now=now)
+                    db.execute("UPDATE challenges SET raw=? WHERE parent=?",
+                        (wire.canonical(consumed),consumed["parent_use_sha256"]))
+                    if fail:raise RuntimeError("injected before second write")
+                    db.execute("INSERT INTO claims VALUES (?,?)",(claim["parent_use_sha256"],wire.canonical(claim)))
+                return consumed,claim
+            for opts in (dict(key=b"z"*32),dict(now=261),dict(lab_proof=hp)):
+                with self.assertRaises(ValueError):hold(**opts)
+            with self.assertRaisesRegex(RuntimeError,"injected"):hold(fail=True)
+            with _connection_path(path) as db:
+                self.assertEqual(read(db,"challenges"),{challenge["parent_use_sha256"]:challenge})
+                self.assertEqual(read(db,"claims"),{})
+            consumed,claim=hold()
+            self.assertEqual((consumed["state"],claim["state"]),("CONSUMED","HOLD_REVIEW"))
+            with self.assertRaisesRegex(ValueError,"CHALLENGE_UNAVAILABLE"):hold()
+            with _connection_path(path) as db:
+                self.assertEqual(read(db,"challenges"),{consumed["parent_use_sha256"]:consumed})
+                self.assertEqual(read(db,"claims"),{claim["parent_use_sha256"]:claim})
+            print("RCV01_ATOMIC_CHALLENGE_HOLD PASS disposable sqlite two records rollback replay refused",flush=True)

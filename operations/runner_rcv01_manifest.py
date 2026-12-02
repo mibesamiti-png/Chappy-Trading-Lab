@@ -226,3 +226,65 @@ def verify_fixture_child_proof(proof,evidence,candidate,*,key,role,challenge,now
         and hmac.compare_digest(proof["mac"],expected["mac"]),"RCV_PROOF_MISMATCH")
     return dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",
         automatic_retry=False)
+
+def _validate_challenges(rows):
+    require(type(rows) is dict and len(rows)<=40,"RCV_CHALLENGE_REGISTRY")
+    for parent,row in rows.items():
+        require(wire._hex(parent,64)
+            and exact(row,"schema parent_use_sha256 candidate_sha256 hub_challenge lab_challenge issued expires state record_sha256")
+            and type(row["schema"]) is int and row["schema"]==1
+            and row["parent_use_sha256"]==parent
+            and wire._hex(row["candidate_sha256"],64)
+            and all(wire._hex(row[k],32) and row[k]!="0"*32 for k in ("hub_challenge","lab_challenge"))
+            and row["hub_challenge"]!=row["lab_challenge"]
+            and integer(row["issued"],1,2**63-1)
+            and integer(row["expires"],row["issued"]+1,min(row["issued"]+60,2**63-1))
+            and row["state"] in ("ISSUED","CONSUMED")
+            and row["record_sha256"]==digest("RCV01-FIXTURE-CHALLENGE-V1",
+                {k:v for k,v in row.items() if k!="record_sha256"}),
+            "RCV_CHALLENGE_REGISTRY")
+
+def fixture_challenge_record(rows,claims,evidence,candidate,*,hub_challenge,lab_challenge,now):
+    """Pure matching challenge row; caller supplies fresh random nonces.
+    Caller owns transaction and storage; this function cannot grant work.
+    """
+    _validate_challenges(rows)
+    require(type(claims) is dict,"RCV_FIXTURE_CLAIMS")
+    body=_fixture_proof_body(evidence,candidate,role="HUB",challenge=hub_challenge,
+        now=now,consumed_parent_ids=frozenset(claims))
+    parent=body["parent_use_sha256"]
+    require(parent not in rows and len(rows)<40,"RCV_CHALLENGE_ALREADY_ISSUED")
+    require(wire._hex(lab_challenge,32) and lab_challenge!="0"*32
+        and hub_challenge!=lab_challenge,"RCV_PROOF_CHALLENGE")
+    row=dict(schema=1,parent_use_sha256=parent,candidate_sha256=body["candidate_sha256"],
+        hub_challenge=hub_challenge,lab_challenge=lab_challenge,issued=now,
+        expires=min(candidate["expires"],now+60),state="ISSUED")
+    row["record_sha256"]=digest("RCV01-FIXTURE-CHALLENGE-V1",row)
+    return row
+
+def fixture_verify_hold_records(rows,claims,evidence,candidate,*,key,hub_proof,lab_proof,now):
+    """Pure pair of records to commit together, never actual authority.
+
+    The transaction owner MUST read and write both tables under one
+    exclusive durable transaction. No release/reissue or retry.
+    """
+    _validate_challenges(rows)
+    require(type(claims) is dict,"RCV_FIXTURE_CLAIMS")
+    require(type(evidence) is dict,"RCV_PROOF_SCHEMA")
+    parent=evidence.get("parent_use_sha256")
+    require(wire._hex(parent,64) and parent in rows,"RCV_CHALLENGE_MISSING")
+    row=dict(rows[parent])
+    require(row["state"]=="ISSUED" and integer(now,row["issued"],row["expires"]-1),
+        "RCV_CHALLENGE_UNAVAILABLE")
+    require(row["candidate_sha256"]==digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+        "RCV_CHALLENGE_CANDIDATE")
+    for role,proof,k in (("HUB",hub_proof,"hub_challenge"),("LAB",lab_proof,"lab_challenge")):
+        verify_fixture_child_proof(proof,evidence,candidate,key=key,role=role,
+            challenge=row[k],now=now,consumed_parent_ids=frozenset(claims))
+    hold=fixture_claim_record(claims,evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],now=now)
+    row["state"]="CONSUMED"
+    row["record_sha256"]=digest("RCV01-FIXTURE-CHALLENGE-V1",
+        {k:v for k,v in row.items() if k!="record_sha256"})
+    return row,hold
