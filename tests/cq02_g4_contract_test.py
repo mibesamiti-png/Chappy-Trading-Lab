@@ -298,7 +298,10 @@ class ContractInterop(unittest.TestCase):
                 self.assertTrue(life.drained())
 
 
-    def test_desktop_existing_consent_and_local_stop(self):
+    def test_recovery_controller_single_command(self):
+        self.test_desktop_existing_consent_and_local_stop(_controller=True)
+
+    def test_desktop_existing_consent_and_local_stop(self,_controller=False):
         import threading
         from types import SimpleNamespace
         import runner_hlt_v2_desktop as desk
@@ -593,6 +596,53 @@ class ContractInterop(unittest.TestCase):
             lp=manifest.fixture_child_proof(ev,auth,role="LAB",challenge=ch["lab_challenge"],**pp)
             used,hold=manifest.fixture_verify_hold_records({ch["parent_use_sha256"]:ch},{},ev,auth,
                 key=cp_peer.key,hub_proof=hp,lab_proof=lp,now=105)
+            if _controller:
+                # Reuse the actual parent/child/peer setup above. The whole
+                # normal sequence is now one Lab owner-thread command.
+                command=recovery.RecoveryControllerFixture(child_link,rt)
+                command_args=dict(args,challenge=ch,hub_proof=hp,lab_proof=lp)
+                with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_APPROVAL"):
+                    command.start(**command_args)
+                with self.assertRaises(ValueError):
+                    command.start(approved=True,**dict(command_args,hub_proof=dict(hp,mac="0"*64)))
+                self.assertFalse((base/recovery.STAGE_FOLDER).exists())
+                self.assertFalse((base/recovery.ACTIVATION_REGISTRY_FIXTURE).exists())
+                self.assertEqual(command.start(approved=True,**command_args),"WAITING_FRESH_PROOF")
+                try:
+                    self.assertEqual(command.poll(),"WAITING_FRESH_PROOF")
+                    self.assertFalse(child_link.execution_allowed())
+                    self.assertEqual(command.ready["state"],"READY")
+                    self.assertEqual(command.bound["authority"],"NOT_ESTABLISHED")
+                    self.assertTrue(owner.busy and child_link.blocks_update())
+                    with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_ALREADY_ATTEMPTED"):
+                        command.start(approved=True,**command_args)
+                    other=recovery.RecoveryControllerFixture(child_link,rt)
+                    with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_EXISTING_ATTEMPT"):
+                        other.start(approved=True,**command_args)
+                    server=command.listener.lifecycle._server
+                    fresh_peer=Pairing(server.server_port,identity["pairing_id"],identity["session_id"],cp_peer.key)
+                    reconnect=hub.ControlClient(child_store,fresh_peer,transport=client.control_post,
+                        allowed=lambda:True,now=lambda:105)
+                    self.assertEqual(reconnect.reconnect(),identity)
+                    self.assertEqual(command.poll(),"ACTIVE")
+                    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,
+                        pairing_id=identity["pairing_id"],session_id=identity["session_id"],
+                        request_id="a"*32,issued=105,op="tick",seq=1,body={"response":None})
+                    raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
+                    self.assertEqual(client.validate_response(raw,cp_peer.key,req)["state"],"NEED_DECISION")
+                    req=dict(req,request_id="d"*32,op="stop",seq=None,body={})
+                    raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
+                    self.assertEqual(client.validate_response(raw,cp_peer.key,req)["state"],"STOPPED")
+                finally:
+                    command.stop()
+                    command.listener.lifecycle._drain.join(timeout=15)
+                    self.assertEqual(command.poll(),"DRAINED")
+                self.assertFalse(owner.busy or owner.parquet_busy or child_link.blocks_update())
+                self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+                self.assertFalse((child_link.root/desk.EXECUTION_CONSENT).exists())
+                self.assertEqual(f.computations,0)
+                print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS one command proofs stage anchor ready fresh listener tick stop no retry",flush=True)
+                return
             staged=dict(args,challenge=used,hold=hold)
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_CHALLENGE"):
                 recovery.stage_child_fixture(child_link,rt,**dict(staged,challenge=ch))

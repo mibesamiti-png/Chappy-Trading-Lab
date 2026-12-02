@@ -1511,3 +1511,107 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
         and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
         "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     if fresh:require_empty_fresh_baseline(root)
+
+
+class RecoveryControllerFixture:
+    """Single owner-thread recovery command for the unsigned review build.
+
+    Existing independently verified synthetic stages only. The trusted
+    fixture caller supplies explicit approval and both fresh proofs; this
+    is NOT a real owner-consent UI, provider authorization or installed
+    command transport. No retry, automatic reattach or new trial allocation.
+    All calls occur on the same owner thread; each existing stage takes
+    the common writer lock. No nested GUI event loop between stages.
+    """
+    def __init__(self,link,runtime):
+        import threading
+        self.link=link
+        self.runtime=runtime
+        self.owner_thread=threading.get_ident()
+        self.attempted=False
+        self.listener=None
+        self.state="IDLE"
+        self.header=None
+        self.intent=None
+        self.ready=None
+        self.bound=None
+
+    def _owner(self):
+        import threading
+        require(threading.get_ident()==self.owner_thread
+            and self.link.owner.hlt_link is self.link,"RCV_CONTROLLER_OWNER")
+
+    def start(self,*,prior_parent,evidence,candidate,child_session,challenge,
+              hub_proof,lab_proof,approved=False,port=0):
+        import runner_rcv01_manifest as manifest
+        import runner_hlt_v2_pairing as pairing
+        self._owner()
+        require(approved is True,"RCV_CONTROLLER_APPROVAL")
+        require(not self.attempted,"RCV_CONTROLLER_ALREADY_ATTEMPTED")
+        require(type(port) is int and 0<=port<=65535,"RCV_CONTROLLER_PORT")
+        link=self.link
+        # A partial earlier attempt cannot become a new controller run.
+        require(not any(os.path.lexists(p) for p in
+            (_anchor_path(link.base),_activation_registry_path(link.base),
+             _activation_registry_path(link.base).parent/STAGE_FOLDER)),
+            "RCV_CONTROLLER_EXISTING_ATTEMPT")
+        args=dict(prior_parent=prior_parent,evidence=evidence,candidate=candidate,
+            child_session=child_session)
+        preview=preview_after_child_setup(link,self.runtime,**args)
+        rec=pairing.load(link.root,crypto=link.crypto)
+        require(rec is not None and preview["child"]==candidate["child"]
+            and rec["pairing_id"]==candidate["child"]["pairing_id"]
+            and rec["session_id"]==candidate["child"]["session_id"],
+            "RCV_CONTROLLER_PAIRING")
+        # Verify proof envelopes rather than trusting caller-supplied
+        # consumed/HOLD rows. Local durable single-use intent is still
+        # required before any child installation or host construction.
+        parent=evidence["parent_use_sha256"]
+        used,hold=manifest.fixture_verify_hold_records({parent:challenge},{},
+            evidence,candidate,key=bytes.fromhex(rec["key_hex"]),
+            hub_proof=hub_proof,lab_proof=lab_proof,now=link.now())
+        self.attempted=True
+        self.state="PREPARING"
+        try:
+            staged=dict(args,challenge=used,hold=hold)
+            self.header=stage_child_fixture(link,self.runtime,**staged)
+            provision_activation_registry_fixture(link.base,approved=True)
+            activation=dict(staged,header=self.header)
+            self.intent=reserve_activation_intent_fixture(link,self.runtime,
+                approved=True,**activation)
+            self.ready=install_ready_fixture(link,self.runtime,approved=True,**activation)
+            consent=dict(evidence=evidence,candidate=candidate,child_session=child_session,
+                challenge=used,hold=hold,header=self.header)
+            self.bound=bind_ready_consent_fixture(link,self.runtime,approved=True,**consent)
+            host=build_ready_host_fixture(link,self.runtime,approved=True,**consent)
+            self.listener=ReadyListenerFixture(link,host)
+            self.listener.start(approved=True,port=port,fresh_reconnect=True)
+            self.state="WAITING_FRESH_PROOF"
+            return self.state
+        except BaseException:
+            self.state="HOLD_REVIEW"
+            if self.listener is not None and self.listener.started and self.listener.lifecycle is not None:
+                self.listener.stop()
+            raise
+
+    def poll(self):
+        self._owner()
+        if self.listener is None:return self.state
+        try:
+            state=self.listener.poll()
+        except BaseException:
+            self.state="HOLD_REVIEW"
+            self.listener.stop()
+            raise
+        if self.state=="HOLD_REVIEW":
+            # Drain without upgrading a failed start to success.
+            return self.state
+        self.state=state
+        return state
+
+    def stop(self):
+        self._owner()
+        require(self.listener is not None and self.listener.started
+            and self.listener.lifecycle is not None,"RCV_CONTROLLER_NOT_STARTED")
+        self.listener.stop()
+        if self.state!="HOLD_REVIEW":self.state="DRAINING"
