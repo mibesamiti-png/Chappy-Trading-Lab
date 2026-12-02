@@ -268,6 +268,17 @@ def unsigned_rcv01_review_source():
         finally:self.hlt_setup_prompt=False
 
     def hlt_v2_settings(self):''')
+    # Tk's modal loop can run scheduled update callbacks while the
+    # setup listener is already drained. Defer update application only
+    # during the recovery proposal; do not block normal idle/HOLD updates.
+    after=replace_once(after,
+        '        if link is not None and link.blocks_update():\n            return False\n        if self.folder_dialog',
+        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False)):\n            return False\n        if self.folder_dialog')
+    # The normal Stop action (also called by the base close path) must
+    # cancel a recovery modal even when it has no listener reservation.
+    after=replace_once(after,
+        '        if link is not None and link.blocks_update():\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)',
+        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False)):\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)')
     candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate

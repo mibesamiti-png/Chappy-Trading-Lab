@@ -298,6 +298,53 @@ class ContractInterop(unittest.TestCase):
                 self.assertTrue(life.drained())
 
 
+    def test_recovery_modal_update_and_stop_guards(self):
+        # Exercise the actual generated desktop methods, not copies.
+        import ast, importlib.util
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        repo=Path(__file__).resolve().parents[1]
+        spec=importlib.util.spec_from_file_location("rcv_modal_lifecycle",repo/"scripts/bundle_runner_continuation.py")
+        bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
+        tree=ast.parse(bundler.unsigned_rcv01_review_source())
+        cls=next(n for n in tree.body if isinstance(n,ast.ClassDef)
+            and any(isinstance(m,ast.FunctionDef) and m.name=="hlt_recovery_review_confirm" for m in n.body))
+        names={"update_tick","stop","close"}
+        methods=[m for m in cls.body if isinstance(m,ast.FunctionDef) and m.name in names]
+        self.assertEqual({m.name for m in methods},names)
+        class Base:
+            def update_tick(self):self.updated+=1;return True
+            def stop(self):self.base_stops+=1
+            def close(self):self.closing=True;self.stop()
+        node=ast.parse("class Candidate(Base): pass").body[0]
+        node.body=methods
+        ns=dict(Base=Base)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[node],type_ignores=[])),
+            "<candidate-lifecycle>","exec"),ns)
+        owner=ns["Candidate"]()
+        owner.updated=owner.base_stops=0
+        owner.closing=owner.parquet_busy=owner.catalog_busy=False
+        owner.folder_dialog=None
+        owner.hlt_v2_selected=True
+        owner.hlt_link=SimpleNamespace(blocks_update=lambda:False,
+            recovery_proposal_prompt=True,stop=Mock())
+        self.assertFalse(owner.update_tick())
+        self.assertEqual(owner.updated,0)
+        owner.stop()
+        owner.hlt_link.stop.assert_called_once_with(approved=True)
+        self.assertEqual(owner.base_stops,0)
+        owner.hlt_link.stop.reset_mock()
+        owner.close()
+        self.assertTrue(owner.closing)
+        owner.hlt_link.stop.assert_called_once_with(approved=True)
+        owner.closing=False
+        owner.hlt_link.recovery_proposal_prompt=False
+        self.assertTrue(owner.update_tick())
+        self.assertEqual(owner.updated,1)
+        owner.stop()
+        self.assertEqual(owner.base_stops,1)
+        print("RCV01_MODAL_LIFECYCLE PASS update deferred during consent, stop/close cancel, idle update retained",flush=True)
+
     def test_recovery_controller_single_command(self):
         self.test_desktop_existing_consent_and_local_stop(_controller=True)
 
