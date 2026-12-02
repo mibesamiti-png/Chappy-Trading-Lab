@@ -238,3 +238,52 @@ class RcvManifest(unittest.TestCase):
             manifest.quota(v2["budget"],schema=1)
         with self.assertRaises(ValueError):
             manifest.quota(v1["budget"],schema=2)
+
+    def proof_inputs(self):
+        e=self.evidence_v2()
+        candidate=manifest.child_authorization(e,self.child,
+            consumed_parent_ids=frozenset(),**self.params_v2())
+        params=dict(key=b"k"*32,role="HUB",challenge="8"*32,now=201,
+            consumed_parent_ids=frozenset())
+        return e,candidate,params
+    def test_fresh_proof_matches_independent_hmac_bytes(self):
+        import hashlib,hmac,json
+        e,c,p=self.proof_inputs()
+        body=dict(schema=1,purpose="RCV01_FRESH_CHILD_PROOF_FIXTURE",
+            role="HUB",challenge=p["challenge"],child=c["child"],
+            parent_use_sha256=c["parent_use_sha256"],
+            evidence_sha256=c["checkpoint_evidence_sha256"],
+            candidate_sha256=manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",c))
+        raw=json.dumps(body,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")
+        tag=hmac.new(p["key"],b"RCV01-FRESH-CHILD-PROOF-HUB-V1\x00"+raw,
+            hashlib.sha256).hexdigest()
+        proof=manifest.fixture_child_proof(e,c,**p)
+        self.assertEqual(proof,dict(body=body,mac=tag))
+        self.assertEqual(manifest.verify_fixture_child_proof(proof,e,c,**p),
+            dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",automatic_retry=False))
+        lp=dict(p,role="LAB")
+        other=manifest.fixture_child_proof(e,c,**lp)
+        self.assertNotEqual(other["mac"],tag)
+        self.assertEqual(manifest.verify_fixture_child_proof(other,e,c,**lp)["authority"],"NOT_ESTABLISHED")
+    def test_fresh_proof_refuses_wrong_key_role_challenge_and_state(self):
+        e,c,p=self.proof_inputs()
+        proof=manifest.fixture_child_proof(e,c,**p)
+        for changed in (dict(key=b"z"*32),dict(key=b"z"*31),dict(role="LAB"),
+                        dict(role="INVALID"),dict(challenge="9"*32),dict(challenge="0"*32),
+                        dict(now=c["expires"]),dict(consumed_parent_ids=frozenset({c["parent_use_sha256"]}))):
+            with self.subTest(changed=tuple(changed)):
+                with self.assertRaises(ValueError):
+                    manifest.verify_fixture_child_proof(proof,e,c,**dict(p,**changed))
+        for bad in (dict(proof,mac="0"*64),
+                    dict(proof,body=dict(proof["body"],evidence_sha256="0"*64)),
+                    dict(proof,body=dict(proof["body"],schema=True)),
+                    dict(proof,extra=True)):
+            with self.assertRaises(ValueError):
+                manifest.verify_fixture_child_proof(bad,e,c,**p)
+        for bad in (dict(c,authority="GRANTED"),dict(c,expires=c["expires"]-1),
+                    dict(c,checkpoint_evidence_sha256="0"*64)):
+            with self.assertRaises(ValueError):
+                manifest.verify_fixture_child_proof(proof,e,bad,**p)
+        v1=self.evidence()
+        with self.assertRaisesRegex(ValueError,"RCV_PROOF_SCHEMA"):
+            manifest.fixture_child_proof(v1,self.child_auth(v1),**p)

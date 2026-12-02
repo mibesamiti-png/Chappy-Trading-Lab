@@ -4,6 +4,7 @@ Only compare independently verified local evidence and finite candidate consent.
 No I/O, cryptographic authentication, durable claim, grant, import or execution.
 """
 import hashlib
+import hmac
 import runner_hlt_v2_wire as wire
 
 def require(ok, reason):
@@ -178,3 +179,50 @@ def fixture_claim_record(rows, evidence, child, **kwargs):
         child_candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V%d"%candidate["schema"],candidate))
     row["record_sha256"]=digest("RCV01-FIXTURE-CLAIM-V1",row)
     return row
+
+def _fixture_proof_body(evidence,candidate,*,role,challenge,now,consumed_parent_ids):
+    require(role in ("HUB","LAB") and wire._hex(challenge,32)
+        and challenge!="0"*32,"RCV_PROOF_CHALLENGE")
+    require(type(evidence) is dict and evidence.get("schema")==2
+        and type(candidate) is dict and candidate.get("schema")==2,
+        "RCV_PROOF_SCHEMA")
+    require(exact(candidate,"schema purpose parent_use_sha256 checkpoint_evidence_sha256 child consent_sha256 issued expires allowances authority"),
+        "RCV_PROOF_CANDIDATE")
+    expected=child_authorization(evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],
+        now=now,consumed_parent_ids=consumed_parent_ids)
+    require(wire.canonical(expected)==wire.canonical(candidate),"RCV_PROOF_CANDIDATE")
+    return dict(schema=1,purpose="RCV01_FRESH_CHILD_PROOF_FIXTURE",
+        role=role,challenge=challenge,child=expected["child"],
+        parent_use_sha256=expected["parent_use_sha256"],
+        evidence_sha256=expected["checkpoint_evidence_sha256"],
+        candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V2",expected))
+
+def fixture_child_proof(evidence,candidate,*,key,role,challenge,now,consumed_parent_ids):
+    """Offline role-bound canonical HMAC proof; NOT a new wire or grant.
+
+    Existing wire canonical serializer and HMAC-SHA256 construction reused.
+    Fresh protected key, independently verified evidence, challenge lifecycle
+    and durable claim remain external prerequisites.
+    """
+    require(type(key) is bytes and len(key)==32,"RCV_PROOF_KEY")
+    body=_fixture_proof_body(evidence,candidate,role=role,challenge=challenge,
+        now=now,consumed_parent_ids=consumed_parent_ids)
+    domain=("RCV01-FRESH-CHILD-PROOF-"+role+"-V1").encode("ascii")
+    return dict(body=body,mac=hmac.new(key,domain+b"\x00"+wire.canonical(body),
+        hashlib.sha256).hexdigest())
+
+def verify_fixture_child_proof(proof,evidence,candidate,*,key,role,challenge,now,consumed_parent_ids):
+    """Constant-time tag verification against independently reproduced bytes.
+
+    Does not consume a challenge, acquire a claim, install authority or
+    establish that the caller's key belongs to a protected fresh pairing.
+    """
+    expected=fixture_child_proof(evidence,candidate,key=key,role=role,
+        challenge=challenge,now=now,consumed_parent_ids=consumed_parent_ids)
+    require(exact(proof,"body mac") and wire._hex(proof["mac"],64)
+        and wire.canonical(proof["body"])==wire.canonical(expected["body"])
+        and hmac.compare_digest(proof["mac"],expected["mac"]),"RCV_PROOF_MISMATCH")
+    return dict(state="PROOF_MATCH_FIXTURE_ONLY",authority="NOT_ESTABLISHED",
+        automatic_retry=False)
