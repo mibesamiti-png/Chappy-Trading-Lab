@@ -105,6 +105,13 @@ def _local_checkpoint(rebuilt, rows, session, runtime, *, pairing_id, session_id
 
 
 def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256, describe=False):
+    """Original first-generation audit, with no inherited starting records."""
+    return _audit_prefix(root,runtime,pairing_id=pairing_id,session_id=session_id,
+        contract_sha256=contract_sha256,describe=describe)
+
+
+def _audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256,
+                  describe=False, baseline=None):
     """Audit the committed Lab projection only, using no actual computation.
 
     The caller verifies protected local pairing, pin, consent and exclusivity
@@ -141,7 +148,13 @@ def audit_prefix(root, runtime, *, pairing_id, session_id, contract_sha256, desc
     # Rebuild the historical *logical* state using the existing pure planner.
     # Only original saved decisions are supplied; no provider, live grant,
     # disk writes or kernel computation. A synthetic envelope is local only.
-    rebuilt = {cycles.SESSION: actual[cycles.SESSION]}
+    require(baseline is None or (describe is False and type(baseline) is dict
+        and baseline.get(cycles.SESSION)==actual[cycles.SESSION]
+        and cycles.REVOKED not in baseline
+        and "synthetic_cycle_terminal.local.json" not in baseline
+        and all(actual.get(name)==raw for name,raw in baseline.items())),
+        "RCV_INHERITED_BASELINE")
+    rebuilt = {cycles.SESSION: actual[cycles.SESSION]} if baseline is None else dict(baseline)
     last = None
     result_bound = runtime["pilot_expected"]()
     for seq, rid, request_sha, before_sha, expected_sha, raw, receipt_sha in rows:
@@ -649,3 +662,57 @@ def stage_child_fixture(link,runtime,*,prior_parent,evidence,candidate,child_ses
         require(inspect_stage_fixture(root,header,child_session)==inherited,"RCV_STAGE_READBACK")
         return header
     finally:lock.release()
+
+def audit_staged_child_fixture(parent_root,stage_root,child_root,runtime,*,
+                              evidence,candidate,child_session,challenge,hold,header):
+    """Audit a disposable child from an independently reverified stage.
+
+    Historical comparison uses original challenge issuance, not a renewal.
+    No authority, second-generation descriptor, repair or provider accounting.
+    Caller excludes all writers. Existing first-generation audit is unchanged.
+    """
+    import runner_rcv01_manifest as manifest
+    require(type(challenge) is dict and type(challenge.get("issued")) is int,
+        "RCV_CHILD_CHALLENGE")
+    moment=challenge["issued"]
+    p=manifest.identity(evidence["parent"]);c=manifest.identity(candidate["child"])
+    args=dict(pairing_id=p["pairing_id"],session_id=p["session_id"],
+        contract_sha256=p["contract_sha256"])
+    def observe():
+        parent=audit_prefix(parent_root,runtime,describe=True,**args)
+        require(parent["state"]=="PREFIX_VERIFIED_LOCAL_ONLY","RCV_CHILD_PARENT")
+        require(evidence["storage_binding_sha256"] is None,"RCV_CHILD_STORAGE_REVIEW")
+        preview=preview_child_baseline(parent_root,runtime,evidence=evidence,
+            candidate=candidate,child_session=child_session,now=moment,**args)
+        expected=_stage_header(parent,evidence,candidate,dict(preview=preview),
+            challenge,hold,moment)
+        require(wire.canonical(expected)==wire.canonical(header),"RCV_CHILD_STAGE_HEADER")
+        inherited=inspect_stage_fixture(stage_root,expected,child_session)
+        baseline=dict(inherited,**{cycles.SESSION:wire.canonical(child_session)})
+        info=_audit_prefix(child_root,runtime,pairing_id=c["pairing_id"],
+            session_id=c["session_id"],contract_sha256=c["contract_sha256"],
+            baseline=baseline)
+        require(info["max_ticks"]==candidate["allowances"]["mutations"],"RCV_CHILD_CEILING")
+        total=evidence["budget"]["mutations_used"]+info["mutations"]
+        require(total<=evidence["budget"]["mutations_limit"],"RCV_CHILD_CUMULATIVE")
+        if info["pending"]:
+            return dict(state="HOLD_REVIEW",reason="PENDING_MUTATION",
+                authority="NOT_ESTABLISHED",cumulative_mutations=total,
+                provider_accounting="REQUIRED",further_continuation="NOT_AUTHORIZED")
+        actual=records.RecordIO(child_root).snapshot()
+        new=set(actual)-set(baseline)-{cycles.REVOKED,"synthetic_cycle_terminal.local.json"}
+        decisions=sum("/" in name for name in new)
+        require(decisions<=candidate["allowances"]["judgments"]
+            and evidence["budget"]["judgments_used"]+decisions<=evidence["budget"]["judgments_limit"],
+            "RCV_CHILD_JUDGMENT_LIMIT")
+        require(inspect_stage_fixture(stage_root,expected,child_session)==inherited
+            and audit_prefix(parent_root,runtime,describe=True,**args)==parent,
+            "RCV_CHILD_LINEAGE_CHANGED")
+        return dict(state="INHERITED_PREFIX_VERIFIED_LOCAL_ONLY",authority="NOT_ESTABLISHED",
+            child_prefix=info,baseline_sha256=expected["baseline_sha256"],
+            cumulative_mutations=total,cumulative_saved_decisions=evidence["budget"]["judgments_used"]+decisions,
+            inherited_records=len(inherited),new_saved_decisions=decisions,
+            provider_accounting="REQUIRED",further_continuation="NOT_AUTHORIZED")
+    first=observe()
+    require(observe()==first,"RCV_CHILD_AUDIT_CHANGED")
+    return first

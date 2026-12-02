@@ -630,6 +630,28 @@ class Rcv01Audit(unittest.TestCase):
             self.assertEqual((root/journal.NAME).read_bytes(),db_before)
             self.assertEqual(io.snapshot(),current)
             self.assertEqual(audit.inspect_stage_fixture(stage,header,session),inherited)
+            audit_args=dict(evidence=e,candidate=c,child_session=session,challenge=used,hold=hold,header=header)
+            # An ordinary fresh-session audit cannot reconstruct inherited bytes.
+            with self.assertRaisesRegex(ValueError,"RCV_SNAPSHOT_PREFIX"):
+                audit.audit_prefix(root,runtime,pairing_id=pair,session_id=sid,contract_sha256=sha)
+            proof=audit.audit_staged_child_fixture(self.root,stage,root,runtime,**audit_args)
+            self.assertEqual(proof["state"],"INHERITED_PREFIX_VERIFIED_LOCAL_ONLY")
+            self.assertEqual(proof["child_prefix"]["committed"],2)
+            self.assertEqual(proof["child_prefix"]["snapshot_sha256"],plan.snapshot_digest(current))
+            self.assertEqual(proof["new_saved_decisions"],1)
+            self.assertEqual(proof["cumulative_saved_decisions"],cp["saved_decisions"]+1)
+            self.assertEqual(proof["cumulative_mutations"],cp["committed"]+2)
+            self.assertEqual(proof["provider_accounting"],"REQUIRED")
+            self.assertEqual(proof["further_continuation"],"NOT_AUTHORIZED")
+            self.assertEqual((root/journal.NAME).read_bytes(),db_before)
+            # Tamper a copied logical record; no silent reconstruction/repair.
+            target=root/next(iter(inherited))
+            target.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError,"RCV_INHERITED_BASELINE"):
+                audit.audit_staged_child_fixture(self.root,stage,root,runtime,**audit_args)
+            target.write_bytes(inherited[target.relative_to(root).as_posix()])
+            self.assertEqual(audit.audit_staged_child_fixture(self.root,stage,root,runtime,**audit_args),proof)
+            print("RCV01_INHERITED_PREFIX_AUDIT PASS original stage child receipts cumulative local proof no authority",flush=True)
         self.assertEqual(self.bytes(),before)
         self.assertEqual(self.f.computations,1)
         print("RCV01_CHILD_JOURNAL_FIXTURE PASS staged fixed result reused two receipts cumulative cap replay refused",flush=True)
