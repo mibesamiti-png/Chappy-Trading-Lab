@@ -512,3 +512,124 @@ class Rcv01Audit(unittest.TestCase):
         self.assertEqual(audit.preview_storage_baseline(*args),result)
         self.assertEqual(self.f.computations,0)
         print("RCV01_STORAGE_BASELINE PASS opt_in fixed_path read_only missing_dirty_mismatch_refused",flush=True)
+
+    def test_staged_nonempty_baseline_real_child_journal_bounded_progress(self):
+        """Disposable continuation, not an installed activation or authority."""
+        import tempfile,hashlib
+        from pathlib import Path
+        import runner_rcv01_manifest as manifest
+        self.drive(stop_at_fixture=True)
+        self.revoke_for_descriptor()
+        self.assertEqual(self.f.computations,1)
+        before=self.bytes()
+        cp=self.descriptor()["checkpoint"]
+        args=self.preview_inputs(mutations=2)
+        e=args["evidence"];c=args["candidate"];session=args["child_session"]
+        child=c["child"];now=args["now"]
+        preview=audit.preview_child_baseline(self.root,self.runtime,**args)
+        self.assertEqual(preview["next_step"]["stage"],"ANALYSIS")
+        inherited={name:self.io.snapshot()[name] for name in cp["inheritable_records"]}
+        self.assertTrue(inherited)
+        self.assertIn("synthetic_cycle_fixture.local.json",inherited)
+        pp=dict(key=b"x"*32,now=now,consumed_parent_ids=frozenset())
+        ch=manifest.fixture_challenge_record({}, {},e,c,
+            hub_challenge="a"*32,lab_challenge="b"*32,now=now)
+        hp=manifest.fixture_child_proof(e,c,role="HUB",challenge=ch["hub_challenge"],**pp)
+        lp=manifest.fixture_child_proof(e,c,role="LAB",challenge=ch["lab_challenge"],**pp)
+        used,hold=manifest.fixture_verify_hold_records({ch["parent_use_sha256"]:ch},{},e,c,
+            key=pp["key"],hub_proof=hp,lab_proof=lp,now=now)
+        header=audit._stage_header(dict(checkpoint=cp),e,c,dict(preview=preview),used,hold,now)
+        self.assertEqual(header["records"],{name:hashlib.sha256(raw).hexdigest()
+            for name,raw in inherited.items()})
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve()
+            stage=base/"stage";stage.mkdir()
+            # Construct a disposable stage from independently audited bytes.
+            # Actual protected-child staging is covered in the peer fixture.
+            for name,raw in inherited.items():
+                p=stage/name;p.parent.mkdir(exist_ok=True);p.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
+                audit.inspect_stage_fixture(stage,header,session)
+            (stage/audit.STAGE_MARKER).write_bytes(wire.canonical(header))
+            self.assertEqual(audit.inspect_stage_fixture(stage,header,session),inherited)
+            name=next(iter(inherited));p=stage/name
+            p.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_DIGEST"):
+                audit.inspect_stage_fixture(stage,header,session)
+            p.write_bytes(inherited[name])
+            extra=stage/"unexpected.local.json";extra.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_RECORD_SET"):
+                audit.inspect_stage_fixture(stage,header,session)
+            extra.unlink()
+            root=base/"child";root.mkdir()
+            for name,raw in audit.inspect_stage_fixture(stage,header,session).items():
+                p=root/name;p.parent.mkdir(exist_ok=True);p.write_bytes(raw)
+            (root/cycles.SESSION).write_bytes(wire.canonical(session))
+            io=records.RecordIO(root)
+            self.assertEqual(plan.snapshot_digest(io.snapshot()),header["baseline_sha256"])
+            pair,sid,sha=child["pairing_id"],child["session_id"],child["contract_sha256"]
+            ceiling=c["allowances"]["mutations"]
+            journal.provision(root,pair,sid,ceiling,profile=wire.PROFILE,contract_sha256=sha)
+            # The fixture's consent is not a product grant. The existing
+            # journal enforces the child mutation allowance, not a renewed cap.
+            runtime=dict(self.runtime)
+            def forbidden_compute(*a,**k):raise AssertionError("inherited result recomputed")
+            runtime["pilot_compare"]=forbidden_compute
+            def request(seq,response):
+                return dict(v=2,kind="request",profile_sha256=wire.PROFILE,pairing_id=pair,
+                    session_id=sid,request_id="%032x"%seq,issued=now,op="tick",seq=seq,
+                    body={"response":response})
+            def project(req):
+                return plan.project(io.snapshot(),session,runtime,req,now=now,
+                    authorized=True,key=pp["key"],fixed_result_bound=runtime["pilot_expected"]())
+            def tick(req):
+                projection=project(req)
+                self.assertEqual(projection["compute_intents"],())
+                journal.claim(root,req,projection,snapshot=io.snapshot,now=now,
+                    authorized=lambda:True,contract_sha256=sha)
+                result=cycles.tick(root,session,runtime,now=lambda:now,authorized=lambda _:True,
+                    execution_lock=threading.Lock(),response=req["body"]["response"],record_io=io)
+                self.assertEqual(result,projection["result"])
+                journal.save_receipt(root,req,result,contract_sha256=sha)
+                return result
+            q=tick(request(1,None))
+            self.assertEqual(q["state"],"NEED_DECISION")
+            self.assertEqual(q["request"]["stage"],"ANALYSIS")
+            answer=self.f.answer(q)
+            replay_projection=project(request(2,answer))
+            result=tick(request(2,answer))
+            self.assertEqual((result["state"],result["stage"]),("SAVED","ANALYSIS"))
+            with journal._connection(root) as db:
+                limit,_,rows=journal._inspect(db,pair,sid,wire.PROFILE,sha)
+            self.assertEqual(limit,2)
+            self.assertEqual(len(rows),2)
+            self.assertTrue(all(row[5] is not None for row in rows))
+            self.assertEqual(e["budget"]["mutations_used"]+len(rows),
+                e["budget"]["mutations_used"]+c["allowances"]["mutations"])
+            self.assertLessEqual(e["budget"]["mutations_used"]+len(rows),e["budget"]["mutations_limit"])
+            self.assertEqual(e["budget"]["judgments_used"]+1,
+                e["budget"]["judgments_used"]+c["allowances"]["judgments"])
+            current=io.snapshot()
+            self.assertEqual({k:current[k] for k in inherited},inherited)
+            self.assertEqual(set(current)-set(inherited)-{cycles.SESSION},
+                {"synthetic_cycle_01/analysis.local.json"})
+            # A lost response is read back from the committed child journal.
+            req=request(2,answer)
+            receipt=journal.receipt(root,pair,sid,wire.PROFILE,2,wire.request_digest(req),
+                can_read=lambda:True,contract_sha256=sha)
+            self.assertEqual(receipt["result"],result)
+            db_before=(root/journal.NAME).read_bytes()
+            with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                journal.claim(root,req,replay_projection,snapshot=io.snapshot,now=now,
+                    authorized=lambda:True,contract_sha256=sha)
+            # Sequence 3 would otherwise be a valid logical transition.
+            req3=request(3,None)
+            with self.assertRaisesRegex(ValueError,"STALE:SEQUENCE"):
+                journal.claim(root,req3,project(req3),snapshot=io.snapshot,now=now,
+                    authorized=lambda:True,contract_sha256=sha)
+            self.assertEqual((root/journal.NAME).read_bytes(),db_before)
+            self.assertEqual(io.snapshot(),current)
+            self.assertEqual(audit.inspect_stage_fixture(stage,header,session),inherited)
+        self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,1)
+        print("RCV01_CHILD_JOURNAL_FIXTURE PASS staged fixed result reused two receipts cumulative cap replay refused",flush=True)
