@@ -622,6 +622,41 @@ class ContractInterop(unittest.TestCase):
                 recovery.reserve_activation_intent_fixture(child_link,rt,approved=True,**activation)
             self.assertEqual(recovery.read_activation_intent_fixture(base,ev["parent_use_sha256"]),intent)
             print("RCV01_ACTIVATION_INTENT_FIXTURE PASS durable local HOLD no grant readback no reserve replay",flush=True)
+            # Read-only reconciliation bound to actual protected fresh key
+            # and peer-selected nonce, even after original execution expiry.
+            import hmac,hashlib
+            status_args=dict(parent_use_sha256=ev["parent_use_sha256"],
+                candidate_sha256=intent["candidate_sha256"],challenge="7"*32,issued=105)
+            db_path=base/recovery.ACTIVATION_REGISTRY_FIXTURE
+            before_registry=db_path.read_bytes()
+            status=recovery.activation_status_fixture(child_link,**status_args)
+            expected=dict(schema=1,purpose="RCV01_ACTIVATION_STATUS_FIXTURE",authority="NOT_ESTABLISHED",
+                parent_use_sha256=ev["parent_use_sha256"],candidate_sha256=intent["candidate_sha256"],
+                child=identity,challenge="7"*32,request_issued=105,
+                intent_sha256=intent["record_sha256"],state="HOLD_REVIEW",automatic_retry=False)
+            self.assertEqual(status["body"],expected)
+            tag=hmac.new(cp_peer.key,b"RCV01-ACTIVATION-STATUS-FIXTURE-V1\x00"+wire.canonical(expected),
+                hashlib.sha256).hexdigest()
+            self.assertEqual(status["mac"],tag)
+            self.assertNotEqual(status["mac"],hmac.new(peer.key,
+                b"RCV01-ACTIVATION-STATUS-FIXTURE-V1\x00"+wire.canonical(expected),hashlib.sha256).hexdigest())
+            for change in (dict(challenge="0"*32),dict(issued=106),
+                           dict(candidate_sha256="0"*64),dict(parent_use_sha256="0"*64)):
+                with self.assertRaises(ValueError):
+                    recovery.activation_status_fixture(child_link,**dict(status_args,**change))
+            previous_now=child_link.now
+            try:
+                child_link.now=lambda:auth["expires"]+1
+                with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_STATUS_TIME"):
+                    recovery.activation_status_fixture(child_link,**status_args)
+                late=recovery.activation_status_fixture(child_link,**dict(status_args,
+                    issued=auth["expires"]+1,challenge="8"*32))
+                self.assertEqual(late["body"]["state"],"HOLD_REVIEW")
+                self.assertEqual(late["body"]["authority"],"NOT_ESTABLISHED")
+                self.assertFalse(late["body"]["automatic_retry"])
+            finally:child_link.now=previous_now
+            self.assertEqual(db_path.read_bytes(),before_registry)
+            print("RCV01_ACTIVATION_STATUS_FIXTURE PASS protected fresh key nonce bound HOLD read only expiry no renewal",flush=True)
             marker=stage/recovery.STAGE_MARKER
             marker.unlink() # fixture only: simulate incomplete stage
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):

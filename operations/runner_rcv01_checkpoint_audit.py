@@ -827,3 +827,71 @@ def read_activation_intent_fixture(base,parent_use_sha256):
         "RCV_ACTIVATION_DIRTY")
     with _connection_path(path) as db:
         return _activation_rows(db).get(parent_use_sha256)
+
+def activation_status_fixture(link,*,parent_use_sha256,candidate_sha256,challenge,issued):
+    """Authenticated readback proposal for existing local HOLD only.
+
+    Uses the current drained setup-only child's protected key and durable
+    registry. No new claim, grant, response to an absent row, or live wire.
+    A peer must generate and track its own single-use challenge; this
+    fixture does not implement request transport or challenge consumption.
+    Readback after expiry remains diagnostic and cannot renew authority.
+    """
+    import hmac
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_control as control
+    import runner_hlt_v2_desktop as desktop
+    from runner_job_controller import _read
+    require(wire._hex(parent_use_sha256,64) and wire._hex(candidate_sha256,64)
+        and wire._hex(challenge,32) and challenge!="0"*32
+        and type(issued) is int,"RCV_ACTIVATION_STATUS_REQUEST")
+    owner=link.owner
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        def observe():
+            history=trials.roots(link.base)
+            now=link.now()
+            require(type(now) is int and 1<=issued<=now<2**63
+                and now-issued<=60,"RCV_ACTIVATION_STATUS_TIME")
+            require(len(history)>=2 and history[-1]==link.root
+                and owner.hlt_link is link and link.idle() and not link.blocks_update()
+                and link.lifecycle is not None and link.lifecycle.drained()
+                and not getattr(link,"root_error",False)
+                and not getattr(owner,"hlt_v2_queue_pending",False),
+                "RCV_CHILD_NOT_DRAINED")
+            rec=pairing.load(link.root,crypto=link.crypto)
+            require(rec is not None and bool(owner.saved_token)
+                and owner.token.get().strip()==owner.saved_token
+                and _read(link.root/desktop.SETUP_CONSENT)==desktop.setup_record(rec,owner.saved_token),
+                "RCV_ACTIVATION_STATUS_PAIRING")
+            path=link.root/control.NAME
+            trials._clean_database(path)
+            with control._db(link.root) as db:
+                _,state,_,sha=control._inspect(db,rec["pairing_id"],rec["session_id"])
+            trials._clean_database(path)
+            key=bytes.fromhex(rec["key_hex"])
+            pin=contract.read_pin(link.root,key,rec["pairing_id"],rec["session_id"])
+            require(state=="CONFIRMED" and pin["body"]["contract"]["contract_sha256"]==sha,
+                "RCV_CHILD_PIN")
+            identity=dict(profile_sha256=wire.PROFILE,pairing_id=rec["pairing_id"],
+                session_id=rec["session_id"],contract_sha256=sha)
+            row=read_activation_intent_fixture(link.base,parent_use_sha256)
+            require(row is not None and row["child"]==identity
+                and row["candidate_sha256"]==candidate_sha256,
+                "RCV_ACTIVATION_STATUS_MISMATCH")
+            body=dict(schema=1,purpose="RCV01_ACTIVATION_STATUS_FIXTURE",authority="NOT_ESTABLISHED",
+                parent_use_sha256=parent_use_sha256,candidate_sha256=candidate_sha256,
+                child=identity,challenge=challenge,request_issued=issued,
+                intent_sha256=row["record_sha256"],state="HOLD_REVIEW",
+                automatic_retry=False)
+            tag=hmac.new(key,b"RCV01-ACTIVATION-STATUS-FIXTURE-V1\x00"+wire.canonical(body),
+                hashlib.sha256).hexdigest()
+            return dict(body=body,mac=tag)
+        first=observe()
+        require(observe()==first,"RCV_ACTIVATION_STATUS_CHANGED")
+        return first
+    finally:lock.release()
