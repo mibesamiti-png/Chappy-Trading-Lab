@@ -410,3 +410,57 @@ class Rcv01Audit(unittest.TestCase):
         self.assertEqual(self.f.computations,0)
         self.assertEqual(self.bytes(),original)
         print("RCV01_PURE_CONTINUATION PASS 17 boundaries logical equality single projected compute no real compute no writes",flush=True)
+
+    def preview_inputs(self, *, mutations=20):
+        import runner_rcv01_manifest as manifest
+        parent=self.descriptor()["checkpoint"]
+        common=dict(schema=1,committed=parent["committed"],common_prefix_sha256=parent["common_prefix_sha256"])
+        budget=dict(policy="REPORTED_USAGE_STOP",issued=100,expires=700,
+            mutations_limit=40,judgments_limit=10,tokens_limit=30000,reservations_limit=11,
+            mutations_used=parent["committed"],judgments_used=parent["saved_decisions"],
+            reservations_used=parent["saved_decisions"],tokens_used=100,unknown_liability=False)
+        evidence=manifest.checkpoint_evidence(parent,common=common,
+            provider_lineage_sha256="3"*64,kernel_sha256="4"*64,storage_binding_sha256=None,
+            budget=budget,schema=2)
+        child=dict(profile_sha256=wire.PROFILE,pairing_id="c"*32,session_id="d"*32,contract_sha256="f"*64)
+        auth=manifest.child_authorization(evidence,child,consent_sha256="5"*64,
+            issued=102,expires=699,now=103,allowances=dict(mutations=mutations,judgments=1,tokens=100,reservations=1),
+            consumed_parent_ids=frozenset())
+        session=dict(self.f.session,session_id=child["session_id"],issued=102,expires=699)
+        return dict(pairing_id=self.pair,session_id=self.sid,contract_sha256=self.contract,
+            evidence=evidence,candidate=auth,child_session=session,now=103)
+    def test_preview_inherited_baseline_keeps_fixed_result_and_next_question(self):
+        self.drive(stop_at_fixture=True)
+        self.revoke_for_descriptor()
+        args=self.preview_inputs()
+        before=self.bytes()
+        result=audit.preview_child_baseline(self.root,self.runtime,**args)
+        self.assertEqual(result["state"],"BASELINE_PREVIEW_ONLY")
+        self.assertEqual(result["authority"],"NOT_ESTABLISHED")
+        self.assertEqual(result["next_step"]["stage"],"ANALYSIS")
+        self.assertTrue(result["fixed_result_reused"])
+        self.assertEqual(result["minimum_next_mutations"],2)
+        self.assertEqual(result["repeated_question_ticks"],0)
+        self.assertEqual(self.f.computations,1)
+        self.assertEqual(self.bytes(),before)
+        for changed in (dict(child_session=dict(args["child_session"],queue_record={})),
+                        dict(child_session=dict(args["child_session"],expires=700)),
+                        dict(evidence=dict(args["evidence"],checkpoint_sha256="0"*64)),
+                        dict(candidate=dict(args["candidate"],authority="GRANTED"))):
+            with self.assertRaises(ValueError):
+                audit.preview_child_baseline(self.root,self.runtime,**dict(args,**changed))
+            self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,1)
+    def test_preview_repeated_question_charged_and_insufficient_ticks_refused(self):
+        self.tick()
+        self.revoke_for_descriptor()
+        before=self.bytes()
+        result=audit.preview_child_baseline(self.root,self.runtime,**self.preview_inputs(mutations=2))
+        self.assertEqual(result["next_step"]["stage"],"PLAN")
+        self.assertEqual(result["repeated_question_ticks"],1)
+        self.assertEqual(result["minimum_next_mutations"],2)
+        self.assertFalse(result["fixed_result_reused"])
+        with self.assertRaisesRegex(ValueError,"RCV_PREVIEW_INSUFFICIENT_NEXT_TICKS"):
+            audit.preview_child_baseline(self.root,self.runtime,**self.preview_inputs(mutations=1))
+        self.assertEqual(self.bytes(),before)
+        self.assertEqual(self.f.computations,0)

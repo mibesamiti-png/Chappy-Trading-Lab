@@ -45,6 +45,21 @@ def common_prefix_proof(*, pairing_id, session_id, contract_sha256, entries):
     return dict(schema=1,committed=len(entries),common_prefix_sha256=digest)
 
 
+def _next_step(next_result):
+    if next_result["state"]=="NEED_DECISION":
+        question=next_result["request"]
+        next_step=dict(kind="NEED_DECISION",cycle=question["cycle"],stage=question["stage"],
+            context_sha256=question["request_sha256"])
+    elif next_result["state"]=="SAVED" and next_result.get("stage")=="FIXED_COMPUTATION":
+        next_step=dict(kind="FIXED_COMPUTATION",cycle=next_result["cycle"],
+            stage="FIXED_COMPUTATION",context_sha256=None)
+    elif next_result["state"] in ("COMPLETE","STOPPED"):
+        next_step=dict(kind="TERMINAL_FINALIZATION",cycle=None,stage=None,context_sha256=None)
+    else:
+        raise ValueError("RCV_CHECKPOINT_NEXT_STEP")
+    return next_step
+
+
 def _local_checkpoint(rebuilt, rows, session, runtime, *, pairing_id, session_id,
                       contract_sha256, ceiling, common):
     """Local-only candidate descriptor from a verified nonterminal prefix.
@@ -60,17 +75,7 @@ def _local_checkpoint(rebuilt, rows, session, runtime, *, pairing_id, session_id
         op="tick",seq=len(rows)+1,body={"response":None})
     next_result=plan.project(rebuilt,session,runtime,req,now=session["issued"],
         authorized=True,key=b"\x00"*32,fixed_result_bound=runtime["pilot_expected"]())["result"]
-    if next_result["state"]=="NEED_DECISION":
-        question=next_result["request"]
-        next_step=dict(kind="NEED_DECISION",cycle=question["cycle"],stage=question["stage"],
-            context_sha256=question["request_sha256"])
-    elif next_result["state"]=="SAVED" and next_result.get("stage")=="FIXED_COMPUTATION":
-        next_step=dict(kind="FIXED_COMPUTATION",cycle=next_result["cycle"],
-            stage="FIXED_COMPUTATION",context_sha256=None)
-    elif next_result["state"] in ("COMPLETE","STOPPED"):
-        next_step=dict(kind="TERMINAL_FINALIZATION",cycle=None,stage=None,context_sha256=None)
-    else:
-        raise ValueError("RCV_CHECKPOINT_NEXT_STEP")
+    next_step=_next_step(next_result)
     inherited={name:hashlib.sha256(raw).hexdigest() for name,raw in sorted(rebuilt.items())
                if name not in (cycles.SESSION,cycles.REVOKED,"synthetic_cycle_terminal.local.json")}
     claim="synthetic_cycle_fixture_claim.local.json"
@@ -288,3 +293,73 @@ def finalize_remote_setup_stop(link, runtime, *, approved=False):
         return "CLOSED"
     finally:
         lock.release()
+
+def preview_child_baseline(root,runtime,*,pairing_id,session_id,contract_sha256,
+                           evidence,candidate,child_session,now):
+    """Offline V2 compatibility preview only; caller excludes all writers.
+
+    No copy/import, actual compute, authentication, claim, or new authority.
+    Provider/kernel/storage digests remain independently verified inputs.
+    Never use this summary to authorize any execution.
+    """
+    import runner_rcv01_manifest as manifest
+    args=dict(pairing_id=pairing_id,session_id=session_id,contract_sha256=contract_sha256)
+    parent=audit_prefix(root,runtime,describe=True,**args)
+    require(parent["state"]=="PREFIX_VERIFIED_LOCAL_ONLY","RCV_PREVIEW_PARENT")
+    cp=parent["checkpoint"]
+    require(type(evidence) is dict and evidence.get("schema")==2
+            and type(candidate) is dict and candidate.get("schema")==2,
+            "RCV_PREVIEW_V2")
+    common=dict(schema=1,committed=cp["committed"],common_prefix_sha256=cp["common_prefix_sha256"])
+    expected=manifest.checkpoint_evidence(cp,common=common,
+        provider_lineage_sha256=evidence["provider_lineage_sha256"],
+        kernel_sha256=evidence["kernel_sha256"],storage_binding_sha256=evidence["storage_binding_sha256"],
+        budget=evidence["budget"],schema=2)
+    require(wire.canonical(expected)==wire.canonical(evidence),"RCV_PREVIEW_EVIDENCE")
+    # Empty claim set is for pure projection ONLY, not registry validation.
+    auth=manifest.child_authorization(expected,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],expires=candidate["expires"],
+        allowances=candidate["allowances"],now=now,consumed_parent_ids=frozenset())
+    require(wire.canonical(auth)==wire.canonical(candidate),"RCV_PREVIEW_CANDIDATE")
+    actual=records.RecordIO(root).snapshot()
+    old=wire.decode(actual[cycles.SESSION])
+    historical={n:raw for n,raw in actual.items() if n!=cycles.REVOKED}
+    require(plan.snapshot_digest(historical)==cp["snapshot_sha256"]
+        and wire.decode(actual[cycles.REVOKED])=={"session_sha256":_digest(old)},
+        "RCV_PREVIEW_CHANGED")
+    require(type(child_session) is dict and set(child_session)==set(old),
+        "RCV_PREVIEW_CHILD_SESSION")
+    expected_child=dict(old,session_id=auth["child"]["session_id"],
+        issued=auth["issued"],expires=auth["expires"])
+    require(wire.canonical(child_session)==wire.canonical(expected_child)
+        and old["issued"]<=auth["issued"]<=now<auth["expires"]<=old["expires"],
+        "RCV_PREVIEW_CHILD_SESSION")
+    inherited={n:raw for n,raw in historical.items() if n!=cycles.SESSION}
+    require({n:hashlib.sha256(raw).hexdigest() for n,raw in inherited.items()}
+        ==cp["inheritable_records"],"RCV_PREVIEW_RECORDS")
+    memory=dict(inherited,**{cycles.SESSION:wire.canonical(child_session)})
+    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,
+        pairing_id=auth["child"]["pairing_id"],session_id=auth["child"]["session_id"],
+        request_id="0"*32,issued=now,op="tick",seq=1,body={"response":None})
+    step=plan.project(memory,child_session,runtime,req,now=now,authorized=True,
+        key=b"\x00"*32,fixed_result_bound=runtime["pilot_expected"]())
+    next_step=_next_step(step["result"])
+    require(next_step==cp["next_step"],"RCV_PREVIEW_STAGE")
+    if next_step["kind"]=="NEED_DECISION":
+        require(not step["writes"] and not step["compute_intents"],"RCV_PREVIEW_QUESTION_EFFECT")
+    require(cp["fixed_result"] is None or not step["compute_intents"],"RCV_PREVIEW_RECOMPUTE")
+    # Minimum to make the next meaningful step, not a forecast of all
+    # future decisions. A question requires one read/acquisition tick plus
+    # one answer tick, even if the question was already asked by parent.
+    needed=2 if next_step["kind"]=="NEED_DECISION" else 1
+    repeated=int(parent["last_state"]=="NEED_DECISION")
+    require(not repeated or next_step["kind"]=="NEED_DECISION","RCV_PREVIEW_STAGE")
+    require(auth["allowances"]["mutations"]>=needed,"RCV_PREVIEW_INSUFFICIENT_NEXT_TICKS")
+    require(audit_prefix(root,runtime,describe=True,**args)==parent
+        and records.RecordIO(root).snapshot()==actual,"RCV_PREVIEW_CHANGED")
+    return dict(schema=1,state="BASELINE_PREVIEW_ONLY",authority="NOT_ESTABLISHED",
+        baseline_sha256=plan.snapshot_digest(memory),inherited_count=len(inherited),
+        parent_use_sha256=auth["parent_use_sha256"],next_step=next_step,
+        minimum_next_mutations=needed,repeated_question_ticks=repeated,
+        fixed_result_reused=cp["fixed_result"] is not None,
+        remaining_full_run="NOT_ESTABLISHED")
