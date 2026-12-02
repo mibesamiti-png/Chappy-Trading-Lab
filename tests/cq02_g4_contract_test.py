@@ -444,6 +444,22 @@ class ContractInterop(unittest.TestCase):
                 self.assertFalse((new_root/journal.NAME).exists())
                 with self.assertRaises(ValueError):fresh.authorize_execution(f.session["queue_record"])
                 self.assertFalse((new_root/cycles.SESSION).exists())
+                # An interrupted inherited-copy attempt cannot be promoted
+                # into an ordinary fresh 40-tick grant.
+                partial=new_root/"synthetic_cycle_fixture.local.json"
+                partial.write_bytes(wire.canonical({"fixture":"partial inherited copy"}))
+                partial_before={x.relative_to(new_root).as_posix():x.read_bytes()
+                    for x in new_root.rglob("*") if x.is_file()}
+                with self.assertRaisesRegex(ValueError,"NONEMPTY_FRESH_BASELINE"):
+                    fresh.authorize_execution(f.session["queue_record"],approved=True)
+                self.assertEqual(partial_before,{x.relative_to(new_root).as_posix():x.read_bytes()
+                    for x in new_root.rglob("*") if x.is_file()})
+                self.assertFalse((new_root/desk.EXECUTION_CLAIM).exists())
+                self.assertFalse((new_root/desk.EXECUTION_CONSENT).exists())
+                self.assertFalse((new_root/cycles.SESSION).exists())
+                self.assertFalse((new_root/journal.NAME).exists())
+                partial.unlink() # fixture-only cleanup; never product repair
+                print("RCV01_FRESH_GRANT_BASELINE_GATE PASS inherited partial cannot acquire fresh quota",flush=True)
                 granted=fresh.authorize_execution(f.session["queue_record"],approved=True)
                 self.assertEqual(granted["session_id"],new["session_id"])
                 fresh.attach_existing(approved=True)

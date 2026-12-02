@@ -213,6 +213,11 @@ class DesktopBinding:
             # Check canonical size before creating any execution files.
             wire.decode(wire.canonical(session))
             io=RecordIO(self.root)
+            # The standard fresh grant MUST NOT adopt pre-existing logical
+            # records, including an interrupted continuation import. It
+            # provisions 40 ticks, not the inherited remaining allowance.
+            # Continuation activation requires a separate reviewed gate.
+            require(not io.snapshot(),"UNCERTAIN_COMMIT:NONEMPTY_FRESH_BASELINE")
             _once(self.root/EXECUTION_CLAIM,dict(schema=2,contract_sha256=binding["contract_sha256"],
                 session_sha256=_digest(session)))
             io.once(self.root/cycles.SESSION,session)
