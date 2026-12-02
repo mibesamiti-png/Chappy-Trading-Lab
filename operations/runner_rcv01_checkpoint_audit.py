@@ -912,12 +912,17 @@ def _install_row(intent,phase,attempt=None):
 def _install_rows(db,intents):
     rows={}
     for parent,phase,raw in db.execute("SELECT parent,phase,raw FROM activation_install ORDER BY parent,phase"):
-        require(parent in intents and phase in ("INSTALL_ATTEMPT","READY"),"RCV_INSTALL_RECORD")
+        require(parent in intents and phase in ("INSTALL_ATTEMPT","READY","READY_CONSENT"),"RCV_INSTALL_RECORD")
         group=rows.setdefault(parent,{})
         attempt=group.get("INSTALL_ATTEMPT")
-        require((phase=="INSTALL_ATTEMPT" and attempt is None)
-            or (phase=="READY" and attempt is not None),"RCV_INSTALL_ORDER")
-        expected=_install_row(intents[parent],phase,attempt)
+        if phase=="READY_CONSENT":
+            require("READY" in group,"RCV_INSTALL_ORDER")
+            saved=wire.decode(raw)
+            expected=_ready_consent_row(intents[parent],group["READY"],saved)
+        else:
+            require((phase=="INSTALL_ATTEMPT" and attempt is None)
+                or (phase=="READY" and attempt is not None),"RCV_INSTALL_ORDER")
+            expected=_install_row(intents[parent],phase,attempt)
         require(raw==wire.canonical(expected),"RCV_INSTALL_RECORD")
         group[phase]=expected
     return rows
@@ -1023,4 +1028,128 @@ def install_ready_fixture(link,runtime,*,prior_parent,evidence,candidate,child_s
             db.execute("INSERT INTO activation_install VALUES (?,?,?)",
                 (parent,"READY",wire.canonical(ready)))
         return ready
+    finally:lock.release()
+
+def _ready_consent_row(intent,ready,source):
+    """Canonical finite consent-binding candidate; not a product grant."""
+    import runner_rcv01_manifest as manifest
+    require(type(source) is dict
+        and wire._hex(source.get("session_sha256"),64)
+        and wire._hex(source.get("setup_consent_sha256"),64)
+        and manifest.integer(source.get("issued"),intent["issued"],intent["expires"]-1),
+        "RCV_READY_CONSENT_FIELDS")
+    row=dict(schema=1,purpose="RCV01_READY_CONSENT_FIXTURE",
+        state="READY_CONSENT",authority="NOT_ESTABLISHED",
+        parent_use_sha256=intent["parent_use_sha256"],
+        intent_sha256=intent["record_sha256"],ready_sha256=ready["record_sha256"],
+        candidate_sha256=intent["candidate_sha256"],consent_sha256=intent["consent_sha256"],
+        child=intent["child"],baseline_sha256=intent["baseline_sha256"],
+        session_sha256=source["session_sha256"],setup_consent_sha256=source["setup_consent_sha256"],
+        issued=source["issued"],expires=intent["expires"],allowances=intent["allowances"])
+    row["record_sha256"]=manifest.digest("RCV01-READY-CONSENT-FIXTURE-V1",row)
+    return row
+
+def bind_ready_consent_fixture(link,runtime,*,evidence,candidate,child_session,challenge,
+                               hold,header,approved=False):
+    """One-shot fixture consent binding after verified READY.
+
+    The explicit trusted fixture approval is not proof of real owner
+    authorization. No normal consent/claim files, listener, dispatch,
+    production authority or automatic retry. Requires independent Hub
+    accounting and a separately reviewed attach gate before product use.
+    """
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_control as control
+    import runner_hlt_v2_desktop as desktop
+    import runner_hlt_v2_evidence as storage
+    from runner_hlt_journal import _connection_path
+    from runner_job_controller import _read
+    require(approved is True,"RCV_READY_CONSENT_APPROVAL")
+    owner=link.owner
+    require(owner.hlt_link is link,"RCV_CHILD_LINK")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        parent=evidence["parent_use_sha256"]
+        path=_activation_registry_path(link.base)
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+            "RCV_ACTIVATION_DIRTY")
+        with _connection_path(path,write=True) as db:
+            intents=_activation_rows(db)
+            require(parent in intents,"RCV_INSTALL_NO_INTENT")
+            intent=intents[parent];group=_install_rows(db,intents).get(parent,{})
+            require("READY" in group,"RCV_READY_REQUIRED")
+            require("READY_CONSENT" not in group,"RCV_READY_CONSENT_ALREADY_BOUND")
+            ready=group["READY"]
+            def observe():
+                history=trials.roots(link.base);now=link.now()
+                require(len(history)>=2 and history[-1]==link.root
+                    and owner.hlt_link is link and link.idle() and not link.blocks_update()
+                    and link.lifecycle is not None and link.lifecycle.drained()
+                    and not getattr(link,"root_error",False)
+                    and not getattr(owner,"hlt_v2_queue_pending",False),
+                    "RCV_CHILD_NOT_DRAINED")
+                require(type(now) is int and intent["issued"]<=now<intent["expires"],
+                    "RCV_READY_CONSENT_EXPIRED")
+                require(not any(os.path.lexists(link.root/n) for n in
+                    (desktop.EXECUTION_CLAIM,desktop.EXECUTION_CONSENT,desktop.SETUP_STOP,
+                     storage.STORAGE,storage.NAME,cycles.REVOKED)),
+                    "RCV_READY_CONSENT_UNEXPECTED_AUTHORITY")
+                for root in history[:-1]:trials.previous_closed(root,crypto=link.crypto)
+                rec=pairing.load(link.root,crypto=link.crypto)
+                require(rec is not None and bool(owner.saved_token)
+                    and owner.token.get().strip()==owner.saved_token,
+                    "RCV_READY_CONSENT_PAIRING")
+                setup=_read(link.root/desktop.SETUP_CONSENT)
+                require(setup==desktop.setup_record(rec,owner.saved_token)
+                    and _read(link.root/desktop.SETUP_CLAIM)==dict(schema=2,
+                        scope=pairing.legacy.SCOPE,profile_sha256=wire.PROFILE),
+                    "RCV_READY_CONSENT_PAIRING")
+                trials._clean_database(link.root/control.NAME)
+                with control._db(link.root) as control_db:
+                    _,state,_,sha=control._inspect(control_db,rec["pairing_id"],rec["session_id"])
+                trials._clean_database(link.root/control.NAME)
+                pin=contract.read_pin(link.root,bytes.fromhex(rec["key_hex"]),
+                    rec["pairing_id"],rec["session_id"])
+                identity=dict(profile_sha256=wire.PROFILE,pairing_id=rec["pairing_id"],
+                    session_id=rec["session_id"],contract_sha256=sha)
+                require(state=="CONFIRMED" and pin["body"]["contract"]["contract_sha256"]==sha
+                    and identity==intent["child"]==candidate["child"],
+                    "RCV_READY_CONSENT_PIN")
+                expected=manifest.child_authorization(evidence,identity,
+                    consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+                    expires=candidate["expires"],allowances=candidate["allowances"],now=now,
+                    consumed_parent_ids=frozenset())
+                require(wire.canonical(expected)==wire.canonical(candidate)
+                    and intent["candidate_sha256"]==manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",candidate)
+                    and intent["consent_sha256"]==candidate["consent_sha256"]
+                    and intent["expires"]==candidate["expires"]
+                    and intent["allowances"]==candidate["allowances"]
+                    and intent["stage_sha256"]==manifest.digest("RCV01-ACTIVATION-STAGE-FIXTURE-V1",header)
+                    and intent["hold_sha256"]==hold["record_sha256"],
+                    "RCV_READY_CONSENT_INTENT")
+                audit=audit_staged_child_fixture(history[-2],link.base/STAGE_FOLDER,link.root,runtime,
+                    evidence=evidence,candidate=candidate,child_session=child_session,
+                    challenge=challenge,hold=hold,header=header)
+                info=audit["child_prefix"]
+                require(audit["state"]=="INHERITED_PREFIX_VERIFIED_LOCAL_ONLY"
+                    and audit["baseline_sha256"]==intent["baseline_sha256"]
+                    and info["snapshot_sha256"]==intent["baseline_sha256"]
+                    and info["mutations"]==info["committed"]==0
+                    and info["max_ticks"]==intent["allowances"]["mutations"]
+                    and not info["journal_stopped"] and not info["revoked"],
+                    "RCV_READY_CONSENT_BASELINE")
+                return dict(session_sha256=_digest(child_session),setup_consent_sha256=_digest(setup))
+            first=observe()
+            require(observe()==first,"RCV_READY_CONSENT_CHANGED")
+            first["issued"]=link.now()
+            row=_ready_consent_row(intent,ready,first)
+            db.execute("INSERT INTO activation_install VALUES (?,?,?)",
+                (parent,"READY_CONSENT",wire.canonical(row)))
+            require(_install_rows(db,intents)[parent]["READY_CONSENT"]==row,
+                "RCV_READY_CONSENT_READBACK")
+        return row
     finally:lock.release()

@@ -690,6 +690,35 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("RCV01_READY_INSTALL_FIXTURE PASS actual child exact ceiling permanent attempt no grant",flush=True)
+            # READY alone is not authorization. Bind a separate finite
+            # fixture approval after rechecking actual child and journal.
+            consent_args=dict(evidence=ev,candidate=auth,child_session=child_session,
+                challenge=used,hold=hold,header=header)
+            with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_APPROVAL"):
+                recovery.bind_ready_consent_fixture(child_link,rt,**consent_args)
+            previous_now=child_link.now
+            try:
+                child_link.now=lambda:auth["expires"]
+                with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_EXPIRED"):
+                    recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+            finally:child_link.now=previous_now
+            installed_before={x.relative_to(child_link.root).as_posix():x.read_bytes()
+                for x in child_link.root.rglob("*") if x.is_file()}
+            bound=recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+            self.assertEqual(bound["state"],"READY_CONSENT")
+            self.assertEqual(bound["authority"],"NOT_ESTABLISHED")
+            self.assertEqual(bound["ready_sha256"],ready["record_sha256"])
+            self.assertEqual(bound["allowances"],auth["allowances"])
+            self.assertEqual(bound["expires"],auth["expires"])
+            self.assertEqual(recovery.read_install_fixture(base,ev["parent_use_sha256"])["records"]["READY_CONSENT"],bound)
+            with self.assertRaisesRegex(ValueError,"RCV_READY_CONSENT_ALREADY_BOUND"):
+                recovery.bind_ready_consent_fixture(child_link,rt,approved=True,**consent_args)
+            self.assertEqual(installed_before,{x.relative_to(child_link.root).as_posix():x.read_bytes()
+                for x in child_link.root.rglob("*") if x.is_file()})
+            self.assertFalse(child_link.execution_allowed())
+            self.assertIsNone(child_link.host)
+            self.assertEqual(f.computations,0)
+            print("RCV01_READY_CONSENT_FIXTURE PASS explicit finite binding ready journal no renewal no product grant",flush=True)
 
 
 
