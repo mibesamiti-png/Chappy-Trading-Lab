@@ -153,18 +153,36 @@ def unsigned_rcv01_review_source():
             if self.lifecycle is None or self.blocked or getattr(self,"recovery_command_attempted",False):
                 self.blocked=True
                 self.status='RCV-01 HOLD_REVIEW / 自動再開なし'
+                # An earlier invalid/early proposal may already have
+                # requested shutdown. Preserve evidence and release only
+                # after the existing listener has completely drained.
+                if self.lifecycle is not None and self.reserved:
+                    if not self.lifecycle.drained():
+                        self.shutdown()
+                    else:
+                        self.capture_evidence()
+                        lock=self.owner.runner_execution_lock
+                        if lock.acquire(blocking=False):
+                            try:
+                                if self.lifecycle.drained() and self.reserved:
+                                    self.reserved=False
+                                    self.owner.busy=self.owner.parquet_busy=False
+                                    self.owner.buttons()
+                            finally:lock.release()
                 return
             if getattr(self,"recovery_proposal_prompt",False):
                 return
             if (os.path.lexists(_proposal_path(self.base))
                     and not os.path.lexists(_local_approval_path(self.base))):
                 if os.path.lexists(_command_path(self.base)) or os.path.lexists(_ack_path(self.base)):
-                    self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 同意なし';return
+                    self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 同意なし'
+                    self.shutdown();return
                 if not self.lifecycle.drained():
                     # Only a confirmed setup-only listener may be drained.
                     # Ordinary grant already refuses a surviving proposal.
                     try:
                         from runner_hlt_v2_records import RecordIO
+                        self.sample_auth()
                         proposal=read_activation_proposal_review(self)
                         require(self.host is None and self.reserved and self.setup_allowed()
                             and self.control.read_binding()==proposal["child"]

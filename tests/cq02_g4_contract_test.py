@@ -661,6 +661,41 @@ class ContractInterop(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"RCV_PROPOSAL_DECLINED"):
                     er.review_activation_proposal(child_link,child_link.runtime,lambda _:False)
                 self.assertFalse(er._local_approval_path(base).exists())
+                # The same actual unsigned candidate must drain a live
+                # setup-only listener before requesting approval. Reopen
+                # setup only in the disposable test, not a product retry.
+                proposal_path.unlink()
+                child_link.lifecycle=None
+                child_link.start(approved=True)
+                try:
+                    live_setup=hub.ControlClient(child_store,cp_peer,transport=client.control_post,
+                        allowed=lambda:True,now=lambda:105)
+                    self.assertEqual(live_setup.reconnect(),identity)
+                    proposal_path.write_bytes(frame(proposal))
+                    self.assertTrue(child_link.blocks_update())
+                    child_link.poll()
+                    self.assertTrue(child_link.reserved)
+                    self.assertFalse(er._local_approval_path(base).exists())
+                    child_link.lifecycle._drain.join(timeout=15)
+                    child_link.poll()
+                    self.assertFalse(child_link.blocks_update())
+                    self.assertFalse(owner.busy or owner.parquet_busy)
+                    self.assertFalse(er._local_approval_path(base).exists())
+                finally:
+                    if child_link.reserved:
+                        child_link.shutdown()
+                        child_link.lifecycle._drain.join(timeout=15)
+                        child_link.poll()
+                # Cancellation during confirmation must not persist consent.
+                def cancelled(_):
+                    child_link.cancel.set()
+                    return True
+                with self.assertRaisesRegex(ValueError,"RCV_PROPOSAL_CANCELLED"):
+                    er.review_activation_proposal(child_link,child_link.runtime,cancelled)
+                self.assertFalse(er._local_approval_path(base).exists())
+                # Reset only the artificial cancellation latch for the
+                # positive test; the actual owner poll never retries.
+                child_link.cancel.clear()
                 confirmations=[]
                 def confirm(summary):
                     confirmations.append(summary)
@@ -675,6 +710,7 @@ class ContractInterop(unittest.TestCase):
                 child_link.poll()
                 child_link.poll()
                 self.assertEqual(len(confirmations),1)
+                print("RCV01_ACTIVE_SETUP_DRAIN PASS actual candidate live setup drains before one confirmation; cancelled modal cannot approve",flush=True)
                 local=er._read_local_approval(child_link,ev,auth,child_session)
                 self.assertEqual(local["context"]["prior_parent"],proof)
                 self.assertEqual(local["hub_consent"],hub_consent)

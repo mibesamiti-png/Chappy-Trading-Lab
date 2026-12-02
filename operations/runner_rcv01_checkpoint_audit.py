@@ -1960,6 +1960,7 @@ def review_activation_proposal(link,runtime,confirm):
     A declined/expired proposal is retained; never silently refresh it.
     """
     require(callable(confirm),"RCV_PROPOSAL_UI")
+    require(not link.blocked and not link.cancel.is_set(),"RCV_PROPOSAL_CANCELLED")
     body,args=preview_activation_proposal_review(link,runtime)
     c=body["candidate"];e=body["evidence"]
     summary=dict(scope="ONE_STORAGE_UNBOUND_SYNTHETIC_CONTINUATION",
@@ -1967,6 +1968,7 @@ def review_activation_proposal(link,runtime,confirm):
         expires=c["expires"],proposal_expires=body["expires"],
         roles=body["hub_consent"]["body"]["roles"])
     require(confirm(summary) is True,"RCV_PROPOSAL_DECLINED")
+    require(not link.blocked and not link.cancel.is_set(),"RCV_PROPOSAL_CANCELLED")
     require(preview_activation_proposal_review(link,runtime)==(body,args),
         "RCV_PROPOSAL_CHANGED")
     return approve_local_recovery_review(link,runtime,approved=True,
