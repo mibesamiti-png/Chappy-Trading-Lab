@@ -417,3 +417,44 @@ def closed_parent_checkpoint(link,runtime):
         return first
     finally:
         lock.release()
+
+def preview_storage_baseline(base,root,session,contract_sha256):
+    """Offline local fixture: compare original opted-in storage baseline.
+
+    Caller must have established parent closure and exclusive access. Use
+    only the released fixed database path and existing read-only validator;
+    no arbitrary path, artifact scan, repair, migration, write or grant.
+    This proves baseline metadata identity, NOT physical file identity or
+    full artifact byte equality. No production call site.
+    """
+    import os
+    from runner_job_controller import _directory
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_evidence as evidence
+    import runner_research_store as store
+    base=_directory(base)
+    require(root==trials.current_root(base),"RCV_STORAGE_ROOT")
+    def observe():
+        require(root==trials.current_root(base)
+            and records.RecordIO(root).read(root/cycles.SESSION)==session,
+            "RCV_STORAGE_SESSION")
+        baseline=evidence.storage_binding(root,session,contract_sha256)
+        if baseline is None:
+            return dict(state="NOT_BOUND",storage_binding_sha256=None,
+                authority="NOT_ESTABLISHED",physical_file_identity="NOT_VERIFIED")
+        path=base/"research_store.sqlite"
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+            "RCV_STORAGE_DIRTY")
+        try:
+            observed=store.store_binding(path)
+        except Exception as exc:
+            raise ValueError("RCV_STORAGE_UNAVAILABLE") from exc
+        require(observed==baseline,"RCV_STORAGE_BASELINE_CHANGED")
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal"))
+            and evidence.storage_binding(root,session,contract_sha256)==baseline,
+            "RCV_STORAGE_CHANGED")
+        return dict(state="BASELINE_MATCH_LOCAL_ONLY",storage_binding_sha256=baseline,
+            authority="NOT_ESTABLISHED",physical_file_identity="NOT_VERIFIED")
+    first=observe()
+    require(observe()==first,"RCV_STORAGE_CHANGED")
+    return first

@@ -464,3 +464,51 @@ class Rcv01Audit(unittest.TestCase):
             audit.preview_child_baseline(self.root,self.runtime,**self.preview_inputs(mutations=1))
         self.assertEqual(self.bytes(),before)
         self.assertEqual(self.f.computations,0)
+
+    def test_storage_preview_original_opt_in_read_only_and_fail_closed(self):
+        import runner_hlt_v2_desktop as desktop
+        import runner_hlt_v2_evidence as evidence
+        import runner_research_store as store
+        import test_runner_migration_preflight as migration
+        from pathlib import Path
+        source=migration.PreflightTests("test_lab_owned_store_direct_pair_no_intermediate")
+        source.setUp();self.addCleanup(source.doCleanups)
+        base=Path(source.root).resolve()
+        root=base/desktop.FOLDER;root.mkdir()
+        io=records.RecordIO(root)
+        io.once(root/cycles.SESSION,self.f.session)
+        args=(base,root,self.f.session,self.contract)
+        db=base/"research_store.sqlite"
+        # No opt-in: do not access even a missing database.
+        with patch.object(store,"store_binding",side_effect=AssertionError("not opted in")):
+            self.assertEqual(audit.preview_storage_baseline(*args)["state"],"NOT_BOUND")
+        outputs,data=source.output_pair()
+        store.import_pair(source.path,outputs,db,approved=True,approved_artifacts=list(data))
+        baseline=store.store_binding(db)
+        consent=root/evidence.STORAGE
+        io_before=(root/cycles.SESSION).read_bytes()
+        consent.write_bytes(wire.canonical(evidence.storage_record(self.f.session,self.contract,baseline)))
+        before=(db.read_bytes(),consent.read_bytes())
+        result=audit.preview_storage_baseline(*args)
+        self.assertEqual(result,dict(state="BASELINE_MATCH_LOCAL_ONLY",
+            storage_binding_sha256=baseline,authority="NOT_ESTABLISHED",physical_file_identity="NOT_VERIFIED"))
+        self.assertEqual((db.read_bytes(),consent.read_bytes()),before)
+        self.assertEqual((root/cycles.SESSION).read_bytes(),io_before)
+        # Different validly shaped recorded baseline must not be accepted.
+        changed="0"*64 if baseline!="0"*64 else "1"*64
+        consent.write_bytes(wire.canonical(evidence.storage_record(self.f.session,self.contract,changed)))
+        with self.assertRaisesRegex(ValueError,"RCV_STORAGE_BASELINE_CHANGED"):
+            audit.preview_storage_baseline(*args)
+        consent.write_bytes(before[1])
+        dirty=Path(str(db)+"-journal");dirty.write_bytes(b"fixture")
+        with self.assertRaisesRegex(ValueError,"RCV_STORAGE_DIRTY"):
+            audit.preview_storage_baseline(*args)
+        dirty.unlink()
+        moved=base/"fixture-held.sqlite";db.rename(moved)
+        with self.assertRaisesRegex(ValueError,"RCV_STORAGE_UNAVAILABLE"):
+            audit.preview_storage_baseline(*args)
+        moved.rename(db)
+        self.assertEqual((db.read_bytes(),consent.read_bytes()),before)
+        self.assertEqual(audit.preview_storage_baseline(*args),result)
+        self.assertEqual(self.f.computations,0)
+        print("RCV01_STORAGE_BASELINE PASS opt_in fixed_path read_only missing_dirty_mismatch_refused",flush=True)
