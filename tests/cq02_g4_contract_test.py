@@ -622,6 +622,50 @@ class ContractInterop(unittest.TestCase):
                 recovery.reserve_activation_intent_fixture(child_link,rt,approved=True,**activation)
             self.assertEqual(recovery.read_activation_intent_fixture(base,ev["parent_use_sha256"]),intent)
             print("RCV01_ACTIVATION_INTENT_FIXTURE PASS durable local HOLD no grant readback no reserve replay",flush=True)
+            # Test the actual unsigned embedded candidate against the
+            # real durable intent before INSTALL_ATTEMPT or child writes.
+            import ast,importlib.util,sys
+            repo_root=Path(__file__).resolve().parents[1]
+            bundle_file=repo_root/"scripts/bundle_runner_continuation.py"
+            spec=importlib.util.spec_from_file_location("rcv_bundle_review",bundle_file)
+            bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
+            signed_path=repo_root/"operations/runner_dist/START_GUI.pyw"
+            manifest_path=repo_root/"operations/runner_release.json"
+            signed_before=(signed_path.read_bytes(),manifest_path.read_bytes())
+            tree=ast.parse(bundler.unsigned_rcv01_review_source())
+            nodes=[n for n in tree.body if
+                (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules")
+                or (isinstance(n,ast.Assign) and any(isinstance(x,ast.Name)
+                    and x.id=="CONTINUATION_SOURCES" for x in n.targets))]
+            ns={}
+            exec(compile(ast.Module(body=nodes,type_ignores=[]),"<unsigned-review>","exec"),ns)
+            self.assertFalse(any(n.startswith("runner_rcv01_") for n in ns["continuation_modules"]()))
+            prior_modules=dict(sys.modules)
+            embedded=ns["continuation_modules"](include_v2=True)
+            self.assertEqual(set(embedded),set(ns["CONTINUATION_SOURCES"]))
+            er=embedded["runner_rcv01_checkpoint_audit"]
+            self.assertIs(er.wire,embedded["runner_hlt_v2_wire"])
+            self.assertIs(er.records,embedded["runner_hlt_v2_records"])
+            self.assertTrue(all(sys.modules.get(n) is prior_modules.get(n) for n in embedded))
+            self.assertEqual(signed_before,(signed_path.read_bytes(),manifest_path.read_bytes()))
+            with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                er.require_ordinary_path_fixture(base,child_link.root,identity["session_id"],fresh=True)
+            # Call the actual patched ordinary grant and attach methods
+            # using a trusted artificial desktop state, with no real listener.
+            ed=embedded["runner_hlt_v2_desktop"]
+            from types import SimpleNamespace
+            import threading
+            fake=SimpleNamespace(owner=SimpleNamespace(runner_execution_lock=threading.Lock()),
+                base=base,root=child_link.root,record=child_rec,reserved=True,host=None,
+                cancel=threading.Event(),lifecycle=SimpleNamespace(blocks_update=lambda:True),
+                setup_allowed=lambda:True,sample_auth=lambda:None)
+            with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                ed.DesktopBinding.authorize_execution(fake,child_session["queue_record"],approved=True)
+            with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                ed.DesktopBinding.attach_existing(fake,approved=True)
+            self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes()
+                for x in child_link.root.rglob("*") if x.is_file()})
+            print("RCV01_UNSIGNED_BUNDLE_REVIEW PASS embedded modules ordinary grant and attach refuse preinstall intent",flush=True)
             # Read-only reconciliation bound to actual protected fresh key
             # and peer-selected nonce, even after original execution expiry.
             import hmac,hashlib

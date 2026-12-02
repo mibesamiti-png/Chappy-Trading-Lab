@@ -66,3 +66,53 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def unsigned_rcv01_review_source():
+    """In-memory review-only source; never update signed files or manifest.
+
+    Preserve the normal bundle exactly except narrow ordinary-path exclusion
+    and appended reviewed RCV modules. No recovery GUI activation, real grant,
+    release, executable download or runtime installation. The signed --check
+    path above is unchanged.
+    """
+    source=ROOT/'operations/runner_dist/START_GUI.pyw'
+    raw=source.read_text(encoding='utf-8')
+    if raw.split(START,1)[1].split(END,1)[0] != block().split(START,1)[1].split(END,1)[0]:
+        raise ValueError("RCV_REVIEW_SIGNED_BASELINE_MISMATCH")
+    sources={name:(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8') for name in NAMES}
+    desktop=sources['runner_hlt_v2_desktop']
+    def replace_once(value,old,new):
+        if value.count(old)!=1:raise ValueError("RCV_REVIEW_PATCH_ANCHOR")
+        return value.replace(old,new,1)
+    # Reuse existing common lock at fresh grant/attach; the ordinary path
+    # must not bypass an intent committed before any child record exists.
+    desktop=replace_once(desktop,
+        '            binding=self.control.read_binding()\n            moment=self.now()',
+        '            from runner_rcv01_checkpoint_audit import require_ordinary_path_fixture\n'
+        '            require_ordinary_path_fixture(self.base,self.root,self.record["session_id"],fresh=True)\n'
+        '            binding=self.control.read_binding()\n            moment=self.now()')
+    desktop=replace_once(desktop,
+        '            self.io=RecordIO(self.root)\n            self.binding=self.control.read_binding()',
+        '            from runner_rcv01_checkpoint_audit import require_ordinary_path_fixture\n'
+        '            require_ordinary_path_fixture(self.base,self.root,self.record["session_id"])\n'
+        '            self.io=RecordIO(self.root)\n            self.binding=self.control.read_binding()')
+    # Defense in depth: existing ordinary host authority cannot stay valid
+    # if its child appears in the recovery registry.
+    desktop=replace_once(desktop,
+        '    def execution_allowed(self):\n        try:\n            moment=self.now()',
+        '    def execution_allowed(self):\n        try:\n'
+        '            from runner_rcv01_checkpoint_audit import require_ordinary_path_fixture\n'
+        '            require_ordinary_path_fixture(self.base,self.root,self.record["session_id"])\n'
+        '            moment=self.now()')
+    sources['runner_hlt_v2_desktop']=desktop
+    for name in ('runner_rcv01_manifest','runner_rcv01_checkpoint_audit'):
+        sources[name]=(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8')
+    before,tail=raw.split(START,1)
+    _,after=tail.split(END,1)
+    before=replace_once(before,
+        "        if name.startswith('runner_hlt_v2_') and not include_v2:",
+        "        if name.startswith(('runner_hlt_v2_','runner_rcv01_')) and not include_v2:")
+    candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
+    compile(candidate,'<unsigned-rcv01-review>','exec')
+    return candidate

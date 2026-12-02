@@ -1439,3 +1439,25 @@ class ReadyListenerFixture:
             owner.buttons()
             return "DRAINED"
         finally:lock.release()
+
+def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
+    """Ordinary path exclusion for the unsigned integration candidate.
+
+    Reject any current child with a durable recovery intent, even before
+    INSTALL_ATTEMPT/session writes. Never use the normal 40-tick grant or
+    ordinary attach for recovery. Malformed/dirty registry fails closed.
+    This fixture registry is NOT yet production-protected against deletion
+    or replacement; absence is valid only in the disposable candidate.
+    """
+    from runner_hlt_journal import _connection_path
+    require(type(fresh) is bool and wire._hex(session_id,32),"RCV_ORDINARY_IDENTITY")
+    path=_activation_registry_path(base)
+    require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+        "RCV_ACTIVATION_DIRTY")
+    if os.path.lexists(path):
+        with _connection_path(path) as db:
+            rows=_activation_rows(db)
+            _install_rows(db,rows)
+            require(all(row["child"]["session_id"]!=session_id for row in rows.values()),
+                "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
+    if fresh:require_empty_fresh_baseline(root)
