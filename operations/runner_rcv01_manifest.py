@@ -34,8 +34,11 @@ def parent_use_id(parent):
     # remaining quotas, evidence digest or attempt. Durable use registry TBD.
     return digest("RCV01-PARENT-CONSUMPTION-V1",identity(parent))
 
-def quota(value):
-    require(exact(value,"policy issued expires mutations_limit judgments_limit tokens_limit mutations_used judgments_used tokens_used unknown_liability")
+def quota(value, *, schema=1):
+    require(type(schema) is int and schema in (1,2),"RCV_MANIFEST_SCHEMA")
+    fields="policy issued expires mutations_limit judgments_limit tokens_limit mutations_used judgments_used tokens_used unknown_liability"
+    if schema==2:fields+=" reservations_limit reservations_used"
+    require(exact(value,fields)
         and value["policy"] in ("STRICT_PRE_SEND_TOTAL","REPORTED_USAGE_STOP")
         and integer(value["issued"],1,2**63-1)
         and integer(value["expires"],value["issued"]+1,min(value["issued"]+1800,2**63-1))
@@ -49,12 +52,19 @@ def quota(value):
     require(not value["unknown_liability"],"RCV_MANIFEST_UNKNOWN_LIABILITY")
     require(value["policy"]!="STRICT_PRE_SEND_TOTAL" or value["tokens_used"]<=value["tokens_limit"],
         "RCV_MANIFEST_STRICT_OVERSHOOT")
+    names=("mutations","judgments","tokens")
+    if schema==2:
+        require(integer(value["reservations_limit"],2,11)
+            and value["reservations_limit"]==value["judgments_limit"]+1
+            and integer(value["reservations_used"],0,value["reservations_limit"])
+            and value["reservations_used"]==value["judgments_used"],
+            "RCV_MANIFEST_RESERVATION_LINEAGE")
+        names+=("reservations",)
     # Reported threshold may have been exceeded by the final response.
-    return {name:max(0,value[name+"_limit"]-value[name+"_used"])
-            for name in ("mutations","judgments","tokens")}
+    return {name:max(0,value[name+"_limit"]-value[name+"_used"]) for name in names}
 
 def checkpoint_evidence(checkpoint, *, common, provider_lineage_sha256,
-                        kernel_sha256, storage_binding_sha256, budget):
+                        kernel_sha256, storage_binding_sha256, budget, schema=1):
     """Proposed immutable evidence; caller independently verifies local inputs.
     First-generation child only until ancestry audit/claim design is approved.
     """
@@ -76,14 +86,17 @@ def checkpoint_evidence(checkpoint, *, common, provider_lineage_sha256,
     require(wire._hex(provider_lineage_sha256,64) and wire._hex(kernel_sha256,64)
         and (storage_binding_sha256 is None or wire._hex(storage_binding_sha256,64)),
         "RCV_MANIFEST_EVIDENCE")
-    remaining=quota(budget)
+    remaining=quota(budget,schema=schema)
     require(integer(checkpoint.get("saved_decisions"),0,10)
         and integer(checkpoint.get("original_mutation_limit"),1,40)
         and budget["mutations_used"]==common["committed"]
         and budget["mutations_limit"]==checkpoint["original_mutation_limit"]
         and budget["judgments_used"]>=checkpoint["saved_decisions"],
         "RCV_MANIFEST_CUMULATIVE")
-    result=dict(schema=1,purpose="RCV01_FIXED_SYNTHETIC_CHECKPOINT",
+    if schema==2:
+        require(budget["judgments_used"]==checkpoint["saved_decisions"],
+            "RCV_MANIFEST_RESERVATION_LINEAGE")
+    result=dict(schema=schema,purpose="RCV01_FIXED_SYNTHETIC_CHECKPOINT",
         parent=p,parent_use_sha256=parent_use_id(p),
         checkpoint_sha256=digest("RCV01-LOCAL-CHECKPOINT-V1",checkpoint),
         common=dict(common),kernel_sha256=kernel_sha256,
@@ -100,7 +113,7 @@ def child_authorization(evidence, child, *, consent_sha256, issued, expires,
     durable atomic claim and independent authenticated evidence are required.
     """
     require(exact(evidence,"schema purpose parent parent_use_sha256 checkpoint_sha256 common kernel_sha256 storage_binding_sha256 provider_lineage_sha256 budget remaining")
-        and type(evidence["schema"]) is int and evidence["schema"]==1
+        and type(evidence["schema"]) is int and evidence["schema"] in (1,2)
         and evidence["purpose"]=="RCV01_FIXED_SYNTHETIC_CHECKPOINT",
         "RCV_MANIFEST_EVIDENCE_SHAPE")
     p=identity(evidence["parent"]);c=identity(child)
@@ -111,8 +124,10 @@ def child_authorization(evidence, child, *, consent_sha256, issued, expires,
         "RCV_MANIFEST_CLAIMS")
     require(evidence["parent_use_sha256"] not in consumed_parent_ids,
         "RCV_MANIFEST_PARENT_CONSUMED")
-    remain=quota(evidence["budget"])
-    require(exact(evidence["remaining"],"mutations judgments tokens")
+    schema=evidence["schema"]
+    remain=quota(evidence["budget"],schema=schema)
+    count_fields="mutations judgments tokens"+(" reservations" if schema==2 else "")
+    require(exact(evidence["remaining"],count_fields)
         and all(type(evidence["remaining"][k]) is int and evidence["remaining"][k]==remain[k]
                 for k in remain),"RCV_MANIFEST_REMAINING")
     common=evidence["common"]
@@ -132,12 +147,15 @@ def child_authorization(evidence, child, *, consent_sha256, issued, expires,
         "RCV_MANIFEST_EXPIRED_OR_CONSENT")
     # Conservative initial scope: no new dispatch if any quota is exhausted.
     # Closure-only operations are separately authorized; not covered here.
-    require(exact(allowances,"mutations judgments tokens")
+    require(exact(allowances,count_fields)
         and all(integer(allowances[k],1,remain[k]) for k in remain),
         "RCV_MANIFEST_EXHAUSTED_OR_EXPANDED")
-    return dict(schema=1,purpose="RCV01_CHILD_AUTHORIZATION_CANDIDATE",
+    if schema==2:
+        require(allowances["reservations"]<=allowances["judgments"],
+            "RCV_MANIFEST_RESERVATION_ALLOWANCE")
+    return dict(schema=schema,purpose="RCV01_CHILD_AUTHORIZATION_CANDIDATE",
         parent_use_sha256=evidence["parent_use_sha256"],
-        checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V1",evidence),
+        checkpoint_evidence_sha256=digest("RCV01-CHECKPOINT-EVIDENCE-V%d"%schema,evidence),
         child=c,consent_sha256=consent_sha256,issued=issued,expires=expires,
         allowances=dict(allowances),authority="NOT_ESTABLISHED")
 
@@ -157,6 +175,6 @@ def fixture_claim_record(rows, evidence, child, **kwargs):
                 {k:v for k,v in row.items() if k!="record_sha256"}),"RCV_FIXTURE_CLAIMS")
     candidate=child_authorization(evidence,child,consumed_parent_ids=frozenset(rows),**kwargs)
     row=dict(schema=1,state="HOLD_REVIEW",parent_use_sha256=candidate["parent_use_sha256"],
-        child_candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V1",candidate))
+        child_candidate_sha256=digest("RCV01-CHILD-AUTHORIZATION-V%d"%candidate["schema"],candidate))
     row["record_sha256"]=digest("RCV01-FIXTURE-CLAIM-V1",row)
     return row

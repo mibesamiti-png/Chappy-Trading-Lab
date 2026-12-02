@@ -172,3 +172,69 @@ class RcvManifest(unittest.TestCase):
             for child in (self.child,other):
                 with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):claim(child)
             print("RCV01_CLAIM_CONTENTION PASS rollback_before_commit one_winner two_connections no_reclaim",flush=True)
+
+    def evidence_v2(self, **changes):
+        budget=dict(self.budget,reservations_limit=11,reservations_used=4)
+        budget.update(changes)
+        return manifest.checkpoint_evidence(self.cp,common=self.common,
+            provider_lineage_sha256="3"*64,kernel_sha256="4"*64,
+            storage_binding_sha256=None,budget=budget,schema=2)
+    def params_v2(self):
+        return dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900,reservations=6))
+    def test_v2_reservations_distinct_and_canonical_domains(self):
+        import hashlib,json
+        v1=self.evidence()
+        v2=self.evidence_v2()
+        self.assertEqual(v2["schema"],2)
+        self.assertEqual(v2["remaining"],dict(mutations=31,judgments=6,tokens=29900,reservations=7))
+        self.assertEqual(v1["parent_use_sha256"],v2["parent_use_sha256"])
+        self.assertEqual(v1["checkpoint_sha256"],v2["checkpoint_sha256"])
+        candidate=manifest.child_authorization(v2,self.child,
+            consumed_parent_ids=frozenset(),**self.params_v2())
+        self.assertEqual(candidate["schema"],2)
+        self.assertEqual(candidate["authority"],"NOT_ESTABLISHED")
+        raw=json.dumps(v2,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")
+        self.assertEqual(candidate["checkpoint_evidence_sha256"],
+            hashlib.sha256(b"RCV01-CHECKPOINT-EVIDENCE-V2\x00"+raw).hexdigest())
+        self.assertNotEqual(candidate["checkpoint_evidence_sha256"],
+            self.child_auth(v1)["checkpoint_evidence_sha256"])
+        # No reset or bypass of the old stable single-use parent identifier.
+        p1=dict(consent_sha256="5"*64,issued=200,expires=900,now=201,
+            allowances=dict(mutations=31,judgments=6,tokens=29900))
+        row1=manifest.fixture_claim_record({},v1,self.child,**p1)
+        row2=manifest.fixture_claim_record({},v2,self.child,**self.params_v2())
+        self.assertEqual(row1["parent_use_sha256"],row2["parent_use_sha256"])
+        self.assertNotEqual(row1["child_candidate_sha256"],row2["child_candidate_sha256"])
+        self.assertEqual(row2["child_candidate_sha256"],
+            manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",candidate))
+        for row,evidence,params in ((row1,v2,self.params_v2()),(row2,v1,p1)):
+            with self.assertRaisesRegex(ValueError,"PARENT_CONSUMED"):
+                manifest.fixture_claim_record({row["parent_use_sha256"]:row},evidence,self.child,**params)
+    def test_v2_rejects_unresolved_or_inconsistent_reservations(self):
+        for changes in (dict(reservations_limit=12),dict(reservations_limit=True),
+                        dict(reservations_used=5),dict(reservations_used=3),
+                        dict(reservations_used=True),dict(judgments_used=5,reservations_used=5)):
+            with self.assertRaisesRegex(ValueError,"RESERVATION_LINEAGE"):
+                self.evidence_v2(**changes)
+        with self.assertRaisesRegex(ValueError,"UNKNOWN_LIABILITY"):
+            self.evidence_v2(unknown_liability=True)
+        e=self.evidence_v2()
+        for extra in (0,7,True):
+            p=self.params_v2()
+            p["allowances"]["reservations"]=extra
+            with self.assertRaises(ValueError):
+                manifest.child_authorization(e,self.child,consumed_parent_ids=frozenset(),**p)
+        p=self.params_v2()
+        del p["allowances"]["reservations"]
+        with self.assertRaises(ValueError):
+            manifest.child_authorization(e,self.child,consumed_parent_ids=frozenset(),**p)
+    def test_schema_downgrade_and_mixed_budget_refused(self):
+        v1=self.evidence();v2=self.evidence_v2()
+        for evidence in (dict(v2,schema=1),dict(v1,schema=2),dict(v2,schema=True)):
+            with self.assertRaises(ValueError):
+                manifest.child_authorization(evidence,self.child,consumed_parent_ids=frozenset(),**self.params_v2())
+        with self.assertRaises(ValueError):
+            manifest.quota(v2["budget"],schema=1)
+        with self.assertRaises(ValueError):
+            manifest.quota(v1["budget"],schema=2)
