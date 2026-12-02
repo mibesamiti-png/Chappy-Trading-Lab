@@ -1515,6 +1515,7 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
     require(not os.path.lexists(_anchor_path(base))
         and not os.path.lexists(_local_approval_path(base))
         and not os.path.lexists(_command_path(base))
+        and not os.path.lexists(_ack_path(base))
         and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
         "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     if fresh:require_empty_fresh_baseline(root)
@@ -1636,7 +1637,7 @@ def _local_approval_path(base):
     from runner_job_controller import _directory
     return _directory(base)/LOCAL_APPROVAL_REVIEW
 
-def _local_approval_record(link,evidence,candidate,child_session,issued,hub_consent=None):
+def _local_approval_record(link,evidence,candidate,child_session,issued,hub_consent=None,context=None):
     import runner_rcv01_manifest as manifest
     import runner_hlt_v2_desktop as desktop
     from runner_job_controller import _read
@@ -1654,9 +1655,20 @@ def _local_approval_record(link,evidence,candidate,child_session,issued,hub_cons
         issued=issued,expires=candidate["expires"])
     if hub_consent is not None:
         row["hub_consent"]=verify_hub_consent_review(hub_consent,evidence,candidate)
+    if context is not None:
+        require(manifest.exact(context,"prior_parent evidence candidate child_session challenge")
+            and context["evidence"]==evidence and context["candidate"]==candidate
+            and context["child_session"]==child_session,"RCV_LOCAL_CONTEXT")
+        parent=evidence["parent_use_sha256"]
+        challenge=context["challenge"]
+        manifest._validate_challenges({parent:challenge})
+        require(challenge["state"]=="ISSUED"
+            and challenge["candidate_sha256"]==row["candidate_sha256"]
+            and challenge["issued"]<=issued<challenge["expires"],"RCV_LOCAL_CONTEXT_CHALLENGE")
+        row["context"]=context
     return row
 
-def _read_local_approval(link,evidence,candidate,child_session):
+def _load_local_approval(link):
     """Read-only exact protected approval; not proof of real human action."""
     import stat
     path=_local_approval_path(link.base)
@@ -1668,15 +1680,22 @@ def _read_local_approval(link,evidence,candidate,child_session):
     require(1<=len(blob)<=16384,"RCV_LOCAL_APPROVAL_SIZE")
     try:
         raw=link.crypto(blob,False)
-        row=wire.decode(raw)
-        require(row==_local_approval_record(link,evidence,candidate,child_session,row["issued"],row.get("hub_consent"))
+        return wire.decode(raw)
+    except Exception:
+        raise ValueError("RCV_LOCAL_APPROVAL_MISMATCH") from None
+
+def _read_local_approval(link,evidence,candidate,child_session):
+    row=_load_local_approval(link)
+    try:
+        require(wire.canonical(row)==wire.canonical(_local_approval_record(link,evidence,candidate,
+            child_session,row["issued"],row.get("hub_consent"),row.get("context")))
             and row["issued"]<=link.now()<row["expires"],"RCV_LOCAL_APPROVAL_MISMATCH")
         return row
     except Exception:
         raise ValueError("RCV_LOCAL_APPROVAL_MISMATCH") from None
 
 def approve_local_recovery_review(link,runtime,*,prior_parent,evidence,candidate,
-                                  child_session,approved=False,hub_consent=None):
+                                  child_session,approved=False,hub_consent=None,challenge=None):
     """Trusted local owner-thread approval boundary for unsigned review.
 
     A reviewed UI/caller must obtain actual finite owner approval before
@@ -1690,12 +1709,14 @@ def approve_local_recovery_review(link,runtime,*,prior_parent,evidence,candidate
     try:
         path=_local_approval_path(link.base)
         require(not any(os.path.lexists(x) for x in
-            (path,_command_path(link.base),_anchor_path(link.base),_activation_registry_path(link.base),
+            (path,_command_path(link.base),_ack_path(link.base),_anchor_path(link.base),_activation_registry_path(link.base),
              _activation_registry_path(link.base).parent/STAGE_FOLDER)),
             "RCV_LOCAL_APPROVAL_ALREADY_BOUND")
         _preview_after_child_setup_locked(link,runtime,prior_parent=prior_parent,
             evidence=evidence,candidate=candidate,child_session=child_session)
-        row=_local_approval_record(link,evidence,candidate,child_session,link.now(),hub_consent)
+        context=None if challenge is None else dict(prior_parent=prior_parent,evidence=evidence,
+            candidate=candidate,child_session=child_session,challenge=challenge)
+        row=_local_approval_record(link,evidence,candidate,child_session,link.now(),hub_consent,context)
         blob=link.crypto(wire.canonical(row),True)
         require(type(blob) is bytes and 1<=len(blob)<=16384,"RCV_LOCAL_APPROVAL_SIZE")
         with path.open("xb") as stream:
@@ -1707,6 +1728,14 @@ def approve_local_recovery_review(link,runtime,*,prior_parent,evidence,candidate
 
 
 ACTIVATION_COMMAND_REVIEW="rcv01-activation-command-review.json"
+ACTIVATION_ACK_REVIEW="rcv01-activation-ack-review.json"
+ACTIVATION_START_BYTES=8192
+_START_DOMAIN="RCV01-ACTIVATION-START-REVIEW-V1"
+_ACK_DOMAIN="RCV01-ACTIVATION-ACK-REVIEW-V1"
+
+def _ack_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/ACTIVATION_ACK_REVIEW
 
 def _command_path(base):
     from runner_job_controller import _directory
@@ -1739,12 +1768,12 @@ def verify_hub_consent_review(envelope,evidence,candidate):
         manifest.digest("RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",body),"RCV_HUB_CONSENT_DIGEST")
     return envelope
 
-def read_activation_command_review(link):
-    """Read one fixed, immutable authenticated local IPC command.
 
-    Peer publishes a bounded canonical envelope without overwrite. Owner
-    thread alone executes; no network worker, arbitrary path or remote grant.
-    This first-generation review retains command and approval on all outcomes.
+def read_activation_command_review(link):
+    """Verify Hub's narrow START ticket against local protected context.
+
+    No command arguments, paths, grants or owner approval from the peer.
+    Read-only; owner-thread enqueue is the separate durable ACK step.
     """
     import hmac,stat
     import runner_rcv01_manifest as manifest
@@ -1753,31 +1782,81 @@ def read_activation_command_review(link):
     info=path.lstat()
     require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
         and not getattr(info,"st_file_attributes",0)&0x400,"RCV_COMMAND_FILE")
-    with path.open("rb") as stream:raw=stream.read(wire.LIMIT+1)
+    with path.open("rb") as stream:raw=stream.read(ACTIVATION_START_BYTES+1)
+    require(len(raw)<=ACTIVATION_START_BYTES,"RCV_ACTIVATION_FRAME")
     envelope=wire.decode(raw)
     require(manifest.exact(envelope,"body mac") and wire._hex(envelope["mac"],64),
         "RCV_COMMAND_SHAPE")
     body=envelope["body"]
-    require(manifest.exact(body,"schema purpose child issued request_id args")
+    require(manifest.exact(body,"schema purpose child parent_use_sha256 candidate_sha256 consent_sha256 challenge_sha256 hub_proof lab_proof request_id issued expires")
         and type(body["schema"]) is int and body["schema"]==1
-        and body["purpose"]=="RCV01_ACTIVATION_COMMAND_REVIEW"
+        and body["purpose"]=="RCV01_ACTIVATION_START_REVIEW"
         and wire._hex(body["request_id"],32) and body["request_id"]!="0"*32,
         "RCV_COMMAND_SHAPE")
     now=link.now()
-    require(manifest.integer(body["issued"],max(1,now-60),now),"RCV_COMMAND_TIME")
+    require(manifest.integer(body["issued"],max(1,now-60),now)
+        and manifest.integer(body["expires"],now+1,body["issued"]+60),"RCV_COMMAND_TIME")
     rec=pairing.load(link.root,crypto=link.crypto)
     require(rec is not None,"RCV_COMMAND_PAIRING")
     child=manifest.identity(body["child"])
     require(child["pairing_id"]==rec["pairing_id"] and child["session_id"]==rec["session_id"],
         "RCV_COMMAND_PAIRING")
     key=bytes.fromhex(rec["key_hex"])
-    expected=hmac.new(key,b"RCV01-ACTIVATION-COMMAND-REVIEW-V1"+bytes([0])+wire.canonical(body),
+    expected=hmac.new(key,_START_DOMAIN.encode("ascii")+bytes([0])+wire.canonical(body),
         hashlib.sha256).hexdigest()
     require(hmac.compare_digest(expected,envelope["mac"]),"RCV_COMMAND_MAC")
-    args=body["args"]
-    require(manifest.exact(args,"prior_parent evidence candidate child_session challenge hub_proof lab_proof")
-        and args["candidate"]["child"]==child,"RCV_COMMAND_BINDING")
-    saved=_read_local_approval(link,args["evidence"],args["candidate"],args["child_session"])
-    require("hub_consent" in saved,"RCV_HUB_CONSENT_REQUIRED")
-    verify_hub_consent_review(saved["hub_consent"],args["evidence"],args["candidate"])
+    row=_load_local_approval(link)
+    require(type(row.get("context")) is dict and "hub_consent" in row,"RCV_LOCAL_CONTEXT")
+    context=row["context"]
+    require(manifest.exact(context,"prior_parent evidence candidate child_session challenge"),"RCV_LOCAL_CONTEXT")
+    evidence=context["evidence"];candidate=context["candidate"];challenge=context["challenge"]
+    saved=_read_local_approval(link,evidence,candidate,context["child_session"])
+    require(saved==row and child==candidate["child"]
+        and body["parent_use_sha256"]==saved["parent_use_sha256"]
+        and body["candidate_sha256"]==saved["candidate_sha256"]
+        and body["consent_sha256"]==saved["hub_consent_sha256"]
+        and body["challenge_sha256"]==challenge["record_sha256"]
+        and body["expires"]==min(candidate["expires"],challenge["expires"],body["issued"]+60)
+        and challenge["issued"]<=body["issued"],"RCV_COMMAND_BINDING")
+    manifest.fixture_verify_hold_records({body["parent_use_sha256"]:challenge},{},
+        evidence,candidate,key=key,hub_proof=body["hub_proof"],lab_proof=body["lab_proof"],now=now)
+    args=dict(context,hub_proof=body["hub_proof"],lab_proof=body["lab_proof"])
     return args
+
+def queue_activation_command_review(link,runtime):
+    """One durable QUEUED_REVIEW ACK before the owner starts the controller.
+
+    No grant is implied. Missing ACK, stale ticket or partial durable file
+    is HOLD, not a new send or retry. Caller is the trusted owner thread.
+    """
+    import hmac
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_pairing as pairing
+    lock=link.owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        path=_ack_path(link.base)
+        require(not os.path.lexists(path),"RCV_ACTIVATION_ALREADY_QUEUED")
+        args=read_activation_command_review(link)
+        _preview_after_child_setup_locked(link,runtime,
+            **{k:args[k] for k in ("prior_parent","evidence","candidate","child_session")})
+        with _command_path(link.base).open("rb") as stream:raw=stream.read(ACTIVATION_START_BYTES+1)
+        body=wire.decode(raw)["body"]
+        # A second complete observation checks the retained exact ticket.
+        require(read_activation_command_review(link)==args,"RCV_COMMAND_CHANGED")
+        with _command_path(link.base).open("rb") as stream:
+            require(stream.read(ACTIVATION_START_BYTES+1)==raw,"RCV_COMMAND_CHANGED")
+        require(link.now()<body["expires"],"RCV_COMMAND_TIME")
+        rec=pairing.load(link.root,crypto=link.crypto)
+        key=bytes.fromhex(rec["key_hex"])
+        ack=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=body["child"],
+            parent_use_sha256=body["parent_use_sha256"],
+            request_sha256=manifest.digest(_START_DOMAIN,body),state="QUEUED_REVIEW",
+            authority="NOT_ESTABLISHED",automatic_retry=False)
+        encoded=wire.canonical(dict(body=ack,mac=hmac.new(key,_ACK_DOMAIN.encode("ascii")
+            +bytes([0])+wire.canonical(ack),hashlib.sha256).hexdigest()))
+        with path.open("xb") as stream:
+            stream.write(encoded);stream.flush();os.fsync(stream.fileno())
+        require(path.read_bytes()==encoded,"RCV_ACTIVATION_ACK_READBACK")
+        return args
+    finally:lock.release()

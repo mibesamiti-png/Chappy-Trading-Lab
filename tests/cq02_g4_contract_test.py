@@ -641,14 +641,14 @@ class ContractInterop(unittest.TestCase):
                     child_link.approve_recovery_review(approved=True,**args)
                 with self.assertRaises(ValueError):
                     child_link.approve_recovery_review(approved=True,
-                        hub_consent=dict(hub_consent,sha256="0"*64),**args)
-                local=child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,**args)
+                        hub_consent=dict(hub_consent,sha256="0"*64),challenge=ch,**args)
+                local=child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,challenge=ch,**args)
                 self.assertEqual(local["hub_consent"],hub_consent)
                 self.assertEqual(local["allowances"],auth["allowances"])
                 self.assertEqual(local["hub_consent_sha256"],auth["consent_sha256"])
                 self.assertEqual(local["authority"],"NOT_ESTABLISHED")
                 with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_ALREADY_BOUND"):
-                    child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,**args)
+                    child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,challenge=ch,**args)
                 with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
                     protected.start(approved=True,**command_args)
                 with self.assertRaises(ValueError):
@@ -659,10 +659,14 @@ class ContractInterop(unittest.TestCase):
                 # Independent peer publishes one immutable authenticated IPC
                 # command; no direct Python call supplies execution arguments.
                 import hmac,hashlib
-                body=dict(schema=1,purpose="RCV01_ACTIVATION_COMMAND_REVIEW",
-                    child=identity,issued=105,request_id="8"*32,args=command_args)
+                body=dict(schema=1,purpose="RCV01_ACTIVATION_START_REVIEW",
+                    child=identity,parent_use_sha256=ev["parent_use_sha256"],
+                    candidate_sha256=manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",auth),
+                    consent_sha256=auth["consent_sha256"],challenge_sha256=ch["record_sha256"],
+                    hub_proof=hp,lab_proof=lp,issued=105,expires=min(auth["expires"],ch["expires"],165),
+                    request_id="8"*32)
                 envelope=dict(body=body,mac=hmac.new(cp_peer.key,
-                    b"RCV01-ACTIVATION-COMMAND-REVIEW-V1"+bytes([0])+wire.canonical(body),
+                    b"RCV01-ACTIVATION-START-REVIEW-V1"+bytes([0])+wire.canonical(body),
                     hashlib.sha256).hexdigest())
                 command_file=base/er.ACTIVATION_COMMAND_REVIEW
                 # Same-directory exclusive publication, no overwrite.
@@ -676,6 +680,17 @@ class ContractInterop(unittest.TestCase):
                 command=child_link.recovery_review
                 self.assertIsNotNone(command)
                 self.assertEqual(command.state,"WAITING_FRESH_PROOF")
+                ack_file=base/er.ACTIVATION_ACK_REVIEW
+                ack=dict(schema=1,purpose="RCV01_ACTIVATION_ACK_REVIEW",child=identity,
+                    parent_use_sha256=ev["parent_use_sha256"],
+                    request_sha256=manifest.digest("RCV01-ACTIVATION-START-REVIEW-V1",body),
+                    state="QUEUED_REVIEW",authority="NOT_ESTABLISHED",automatic_retry=False)
+                ack_expected=wire.canonical(dict(body=ack,mac=hmac.new(cp_peer.key,
+                    b"RCV01-ACTIVATION-ACK-REVIEW-V1"+bytes([0])+wire.canonical(ack),
+                    hashlib.sha256).hexdigest()))
+                self.assertEqual(ack_file.read_bytes(),ack_expected)
+                with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ALREADY_QUEUED"):
+                    er.queue_activation_command_review(child_link,child_link.runtime)
                 try:
                     child_link.poll()
                     self.assertEqual(command.state,"WAITING_FRESH_PROOF")
@@ -715,7 +730,8 @@ class ContractInterop(unittest.TestCase):
                 self.assertTrue(restarted.blocked)
                 self.assertIsNone(restarted.lifecycle)
                 self.assertEqual(command_file.read_bytes(),wire.canonical(envelope))
-                print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS embedded protected finite consent authenticated IPC owner poll stop restart HOLD",flush=True)
+                self.assertEqual(ack_file.read_bytes(),ack_expected)
+                print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS shared START ACK protected context IPC owner poll stop restart HOLD",flush=True)
                 return
             staged=dict(args,challenge=used,hold=hold)
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_CHALLENGE"):

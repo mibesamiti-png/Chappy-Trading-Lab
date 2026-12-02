@@ -107,14 +107,15 @@ def unsigned_rcv01_review_source():
         '            moment=self.now()')
     desktop=replace_once(desktop,
         '    def poll(self):\n        self.sample_auth()',
-        '''    def approve_recovery_review(self,*,approved=False,hub_consent=None,**args):
+        '''    def approve_recovery_review(self,*,approved=False,hub_consent=None,challenge=None,**args):
         from runner_rcv01_checkpoint_audit import approve_local_recovery_review
         require(approved is True,"RCV_LOCAL_APPROVAL_REQUIRED")
         require(hub_consent is not None,"RCV_HUB_CONSENT_REQUIRED")
-        return approve_local_recovery_review(self,self.runtime,approved=True,hub_consent=hub_consent,**args)
+        require(challenge is not None,"RCV_LOCAL_CONTEXT_CHALLENGE")
+        return approve_local_recovery_review(self,self.runtime,approved=True,hub_consent=hub_consent,challenge=challenge,**args)
 
     def start_recovery_review(self):
-        from runner_rcv01_checkpoint_audit import RecoveryControllerFixture,read_activation_command_review
+        from runner_rcv01_checkpoint_audit import RecoveryControllerFixture,queue_activation_command_review
         require(getattr(self,"recovery_review",None) is None
             and not getattr(self,"recovery_command_attempted",False),"RCV_CONTROLLER_ALREADY_ATTEMPTED")
         # An invalid or ambiguous command is never silently reread.
@@ -122,7 +123,7 @@ def unsigned_rcv01_review_source():
         try:
             require(self.idle() and not self.blocks_update() and not self.blocked
                 and self.lifecycle is not None and self.lifecycle.drained(),"RCV_CHILD_NOT_DRAINED")
-            args=read_activation_command_review(self)
+            args=queue_activation_command_review(self,self.runtime)
             record=pairing.load(self.root,crypto=self.crypto)
             require(record is not None,"RCV_CONTROLLER_PAIRING")
             controller=RecoveryControllerFixture(self,self.runtime)
@@ -145,9 +146,9 @@ def unsigned_rcv01_review_source():
             return
         # On application restart never restore a recovery listener as an
         # ordinary setup/grant. Separate reviewed recovery is required.
-        from runner_rcv01_checkpoint_audit import _local_approval_path,_command_path,_anchor_path,_activation_registry_path,STAGE_FOLDER
+        from runner_rcv01_checkpoint_audit import _local_approval_path,_command_path,_ack_path,_anchor_path,_activation_registry_path,STAGE_FOLDER
         if any(os.path.lexists(p) for p in (_local_approval_path(self.base),
-            _command_path(self.base),_anchor_path(self.base),_activation_registry_path(self.base),
+            _command_path(self.base),_ack_path(self.base),_anchor_path(self.base),_activation_registry_path(self.base),
             self.base/STAGE_FOLDER)):
             if self.lifecycle is None or self.blocked or getattr(self,"recovery_command_attempted",False):
                 self.blocked=True
