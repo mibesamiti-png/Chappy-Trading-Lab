@@ -755,6 +755,29 @@ class ContractInterop(unittest.TestCase):
                     child_link.poll()
                     self.assertEqual(command.state,"DRAINED")
                 self.assertFalse(owner.busy or owner.parquet_busy or child_link.blocks_update())
+                closure_file=base/er.RECOVERY_CLOSURE_REVIEW
+                closure_bytes=closure_file.read_bytes()
+                closure=wire.decode(closure_bytes)
+                self.assertEqual(closure,command.closure)
+                closed=closure["body"]
+                self.assertEqual(closed["state"],"CLOSED_LOCAL_ONLY")
+                self.assertEqual(closed["authority"],"NOT_ESTABLISHED")
+                self.assertEqual(closed["committed"],1)
+                self.assertEqual(closed["max_ticks"],2)
+                self.assertEqual(closed["cumulative_mutations"],budget["mutations_used"]+1)
+                self.assertEqual(closed["cumulative_saved_decisions"],0)
+                self.assertEqual(closed["last_state"],"NEED_DECISION")
+                self.assertIsNone(closed["terminal_sha256"])
+                self.assertEqual(closed["provider_accounting"],"REQUIRED")
+                self.assertEqual(closed["further_continuation"],"NOT_AUTHORIZED")
+                self.assertEqual(closure["mac"],hmac.new(cp_peer.key,
+                    b"RCV01-RECOVERY-CLOSURE-REVIEW-V1"+bytes([0])+wire.canonical(closed),
+                    hashlib.sha256).hexdigest())
+                child_link.poll()
+                self.assertEqual(closure_file.read_bytes(),closure_bytes)
+                with self.assertRaisesRegex(ValueError,"RCV_CLOSURE_ALREADY_RECORDED"):
+                    er.finalize_recovery_closure_review(command)
+                print("RCV01_RECOVERY_CLOSURE PASS drained signed stop exact inherited prefix no further authority",flush=True)
                 self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
                 self.assertFalse((child_link.root/desk.EXECUTION_CONSENT).exists())
                 self.assertEqual(f.computations,0)

@@ -1517,6 +1517,7 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
         and not os.path.lexists(_proposal_path(base))
         and not os.path.lexists(_command_path(base))
         and not os.path.lexists(_ack_path(base))
+        and not os.path.lexists(_closure_path(base))
         and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
         "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     if fresh:require_empty_fresh_baseline(root)
@@ -1544,6 +1545,9 @@ class RecoveryControllerFixture:
         self.intent=None
         self.ready=None
         self.bound=None
+        self.closure=None
+        self.closure_attempted=False
+        self._closure_context=None
 
     def _owner(self):
         import threading
@@ -1600,6 +1604,8 @@ class RecoveryControllerFixture:
             self.bound=bind_ready_consent_fixture(link,self.runtime,approved=True,**consent)
             host=build_ready_host_fixture(link,self.runtime,approved=True,local_approval=local_approval,**consent)
             self.listener=ReadyListenerFixture(link,host)
+            if protected_approval:
+                self._closure_context=wire.decode(wire.canonical(consent))
             self.listener.start(approved=True,port=port,fresh_reconnect=True)
             self.state="WAITING_FRESH_PROOF"
             return self.state
@@ -1621,6 +1627,13 @@ class RecoveryControllerFixture:
         if self.state=="HOLD_REVIEW":
             # Drain without upgrading a failed start to success.
             return self.state
+        if state=="DRAINED" and self._closure_context is not None and not self.closure_attempted:
+            self.closure_attempted=True
+            try:
+                self.closure=finalize_recovery_closure_review(self)
+            except Exception:
+                self.state="HOLD_REVIEW"
+                return self.state
         self.state=state
         return state
 
@@ -1958,3 +1971,106 @@ def review_activation_proposal(link,runtime,confirm):
         "RCV_PROPOSAL_CHANGED")
     return approve_local_recovery_review(link,runtime,approved=True,
         hub_consent=body["hub_consent"],challenge=body["challenge"],**args)
+
+
+RECOVERY_CLOSURE_REVIEW="rcv01-recovery-closure-review.json"
+_CLOSURE_DOMAIN="RCV01-RECOVERY-CLOSURE-REVIEW-V1"
+
+def _closure_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/RECOVERY_CLOSURE_REVIEW
+
+def finalize_recovery_closure_review(controller):
+    """One final local closure after signed stop and complete listener drain.
+
+    Reuse the inherited-prefix audit; do not compute, repair, renew consent
+    or write into either trial. A signed report is not a provider accounting
+    proof, second-generation continuation, or ordinary-trial authorization.
+    An unsigned local cancellation or pending mutation is HOLD.
+    """
+    import hmac
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_desktop as desktop
+    import runner_hlt_v2_evidence as storage
+    controller._owner()
+    link=controller.link;owner=link.owner
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        require(controller.listener is not None and controller.listener.released
+            and controller.listener.lifecycle.drained() and link.idle()
+            and not link.blocks_update() and not getattr(owner,"hlt_v2_queue_pending",False),
+            "RCV_CLOSURE_NOT_DRAINED")
+        path=_closure_path(link.base)
+        require(not os.path.lexists(path),"RCV_CLOSURE_ALREADY_RECORDED")
+        args=controller._closure_context
+        require(type(args) is dict,"RCV_LOCAL_CONTEXT")
+        e=args["evidence"];candidate=args["candidate"];child=candidate["child"]
+        history=trials.roots(link.base)
+        require(len(history)>=2 and history[-1]==link.root,"RCV_CHILD_LINK")
+        parent=e["parent_use_sha256"]
+        def observe():
+            intent=read_activation_intent_fixture(link.base,parent)
+            require(intent==controller.intent,"RCV_CLOSURE_INTENT")
+            _verify_activation_anchor(link,intent)
+            group=read_install_fixture(link.base,parent)["records"]
+            require(group.get("READY")==controller.ready
+                and group.get("READY_CONSENT")==controller.bound
+                and "READY_HOST_ATTEMPT" in group,"RCV_CLOSURE_INTENT")
+            # Historical approval stays verifiable after the finite deadline.
+            approval=_load_local_approval(link)
+            require(wire.canonical(approval)==wire.canonical(_local_approval_record(
+                link,e,candidate,args["child_session"],approval["issued"],
+                approval.get("hub_consent"),approval.get("context"))),
+                "RCV_CLOSURE_APPROVAL")
+            require(approval["context"]["candidate"]==candidate
+                and approval["context"]["child_session"]==args["child_session"],
+                "RCV_CLOSURE_APPROVAL")
+            rec=pairing.load(link.root,crypto=link.crypto)
+            require(rec is not None and rec["pairing_id"]==child["pairing_id"]
+                and rec["session_id"]==child["session_id"],"RCV_CLOSURE_PAIRING")
+            key=bytes.fromhex(rec["key_hex"])
+            pin=contract.read_pin(link.root,key,child["pairing_id"],child["session_id"])
+            require(pin["body"]["contract"]["contract_sha256"]==child["contract_sha256"],
+                "RCV_CLOSURE_PIN")
+            require(not any(os.path.lexists(link.root/n) for n in
+                (desktop.EXECUTION_CLAIM,desktop.EXECUTION_CONSENT,storage.STORAGE,storage.NAME)),
+                "RCV_CLOSURE_UNEXPECTED_AUTHORITY")
+            audit=audit_staged_child_fixture(history[-2],link.base/STAGE_FOLDER,link.root,
+                controller.runtime,**args)
+            require(audit["state"]=="INHERITED_PREFIX_VERIFIED_LOCAL_ONLY",
+                "RCV_CLOSURE_PENDING")
+            info=audit["child_prefix"]
+            require(info["journal_stopped"] and info["revoked"] and not info["pending"]
+                and info["mutations"]==info["committed"],"RCV_CLOSURE_STOP_REQUIRED")
+            io=records.RecordIO(link.root)
+            terminal=None
+            if info["terminal"]:
+                terminal=io.read(link.root/"synthetic_cycle_terminal.local.json")
+                require(terminal["state"] in ("COMPLETE","STOPPED"),"RCV_CLOSURE_TERMINAL")
+            body=dict(schema=1,purpose="RCV01_RECOVERY_CLOSURE_REVIEW",
+                authority="NOT_ESTABLISHED",state="CLOSED_LOCAL_ONLY",
+                parent_use_sha256=parent,child=child,intent_sha256=intent["record_sha256"],
+                ready_host_sha256=group["READY_HOST_ATTEMPT"]["record_sha256"],
+                baseline_sha256=audit["baseline_sha256"],
+                common_prefix_sha256=info["common_prefix_sha256"],
+                snapshot_sha256=info["snapshot_sha256"],
+                committed=info["committed"],max_ticks=info["max_ticks"],
+                cumulative_mutations=audit["cumulative_mutations"],
+                cumulative_saved_decisions=audit["cumulative_saved_decisions"],
+                last_state=info["last_state"],terminal_sha256=None if terminal is None else _digest(terminal),
+                provider_accounting="REQUIRED",further_continuation="NOT_AUTHORIZED",
+                automatic_retry=False)
+            return dict(body=body,mac=hmac.new(key,_CLOSURE_DOMAIN.encode("ascii")+bytes([0])
+                +wire.canonical(body),hashlib.sha256).hexdigest())
+        result=observe()
+        require(observe()==result,"RCV_CLOSURE_CHANGED")
+        raw=wire.canonical(result)
+        require(len(raw)<=8192,"RCV_CLOSURE_SIZE")
+        with path.open("xb") as stream:
+            stream.write(raw);stream.flush();os.fsync(stream.fileno())
+        require(path.read_bytes()==raw,"RCV_CLOSURE_READBACK")
+        return result
+    finally:lock.release()
