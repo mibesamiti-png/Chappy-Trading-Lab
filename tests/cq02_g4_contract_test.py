@@ -935,7 +935,7 @@ class ContractInterop(unittest.TestCase):
             print("RCV01_ACTIVATION_INTENT_FIXTURE PASS durable local HOLD no grant readback no reserve replay",flush=True)
             # Test the actual unsigned embedded candidate against the
             # real durable intent before INSTALL_ATTEMPT or child writes.
-            import ast,importlib.util,sys
+            import ast,importlib.util
             repo_root=Path(__file__).resolve().parents[1]
             bundle_file=repo_root/"scripts/bundle_runner_continuation.py"
             spec=importlib.util.spec_from_file_location("rcv_bundle_review",bundle_file)
