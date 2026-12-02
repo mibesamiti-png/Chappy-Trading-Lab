@@ -467,13 +467,7 @@ def preview_storage_baseline(base,root,session,contract_sha256):
     require(observe()==first,"RCV_STORAGE_CHANGED")
     return first
 
-def preview_after_child_setup(link,runtime,*,prior_parent,evidence,candidate,child_session):
-    """Offline revalidation after fresh setup-only child, listener drained.
-
-    Only the immediately preceding closed root is eligible. Existing
-    protected pairing and confirmed pin are rechecked under common lock.
-    Initial scope is storage-unbound; no claim, import, wire or authority.
-    """
+def _preview_after_child_setup_locked(link,runtime,*,prior_parent,evidence,candidate,child_session):
     import os
     from runner_job_controller import _read
     import runner_hlt_v2_trials as trials
@@ -483,64 +477,175 @@ def preview_after_child_setup(link,runtime,*,prior_parent,evidence,candidate,chi
     import runner_hlt_v2_desktop as desktop
     import runner_hlt_v2_evidence as storage
     owner=link.owner
+    def observe():
+        history=trials.roots(link.base)
+        require(len(history)>=2 and link.root==history[-1]
+            and owner.hlt_link is link and link.idle()
+            and not link.blocks_update() and not getattr(link,"root_error",False)
+            and link.lifecycle is not None and link.lifecycle.drained()
+            and not getattr(owner,"hlt_v2_queue_pending",False),
+            "RCV_CHILD_NOT_DRAINED")
+        child_root=history[-1];parent_root=history[-2]
+        # Earlier trials also remain closed. Do not select arbitrary roots.
+        for root in history[:-1]:
+            trials.previous_closed(root,crypto=link.crypto)
+        require(not any(os.path.lexists(child_root/n) for n in (
+            desktop.SETUP_STOP,desktop.EXECUTION_CLAIM,desktop.EXECUTION_CONSENT,
+            journal.NAME,storage.STORAGE,storage.NAME))
+            and not records.RecordIO(child_root).snapshot(),"RCV_CHILD_NOT_SETUP_ONLY")
+        rec=pairing.load(child_root,crypto=link.crypto)
+        old=pairing.load(parent_root,crypto=link.crypto)
+        require(rec is not None and old is not None
+            and all(rec[k]!=old[k] for k in ("pairing_id","session_id","key_hex")),
+            "RCV_CHILD_FRESH_PAIRING")
+        require(bool(owner.saved_token) and owner.token.get().strip()==owner.saved_token
+            and _read(child_root/desktop.SETUP_CONSENT)==desktop.setup_record(rec,owner.saved_token)
+            and _read(child_root/desktop.SETUP_CLAIM)==dict(schema=2,
+                scope=pairing.legacy.SCOPE,profile_sha256=wire.PROFILE),
+            "RCV_CHILD_SETUP_CONSENT")
+        path=child_root/control.NAME
+        trials._clean_database(path)
+        with control._db(child_root) as db:
+            _,state,_,sha=control._inspect(db,rec["pairing_id"],rec["session_id"])
+        trials._clean_database(path)
+        require(state=="CONFIRMED","RCV_CHILD_CONTROL")
+        pin=contract.read_pin(child_root,bytes.fromhex(rec["key_hex"]),
+            rec["pairing_id"],rec["session_id"])
+        require(pin["body"]["contract"]["contract_sha256"]==sha,"RCV_CHILD_PIN")
+        identity=dict(profile_sha256=wire.PROFILE,pairing_id=rec["pairing_id"],
+            session_id=rec["session_id"],contract_sha256=sha)
+        require(type(candidate) is dict and candidate.get("child")==identity,
+            "RCV_CHILD_IDENTITY")
+        now=link.now()
+        parent=_observe_closed_root(link.base,parent_root,runtime,crypto=link.crypto,
+            version=link.runtime["VERSION"],now=now)
+        require(parent==prior_parent,"RCV_CHILD_PARENT_CHANGED")
+        require(parent["storage_binding_sha256"] is None
+            and type(evidence) is dict and evidence.get("storage_binding_sha256") is None,
+            "RCV_CHILD_STORAGE_REVIEW")
+        cp=parent["checkpoint"]
+        preview=preview_child_baseline(parent_root,runtime,pairing_id=cp["pairing_id"],
+            session_id=cp["session_id"],contract_sha256=cp["contract_sha256"],
+            evidence=evidence,candidate=candidate,child_session=child_session,now=now)
+        return dict(state="SETUP_CHILD_PREVIEW_ONLY",authority="NOT_ESTABLISHED",
+            child=identity,preview=preview,storage="NOT_BOUND")
+    first=observe()
+    require(observe()==first,"RCV_CHILD_CHANGED")
+    return first
+
+def preview_after_child_setup(link,runtime,*,prior_parent,evidence,candidate,child_session):
+    """Offline revalidation after fresh setup-only child, listener drained.
+
+    Only the immediately preceding closed root is eligible. Existing
+    protected pairing and confirmed pin are rechecked under common lock.
+    Initial scope is storage-unbound; no claim, import, wire or authority.
+    """
+    owner=link.owner
     require(owner.hlt_link is link,"RCV_CHILD_LINK")
     lock=owner.runner_execution_lock
     require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
     try:
-        def observe():
-            history=trials.roots(link.base)
-            require(len(history)>=2 and link.root==history[-1]
-                and owner.hlt_link is link and link.idle()
-                and not link.blocks_update() and not getattr(link,"root_error",False)
-                and link.lifecycle is not None and link.lifecycle.drained()
-                and not getattr(owner,"hlt_v2_queue_pending",False),
-                "RCV_CHILD_NOT_DRAINED")
-            child_root=history[-1];parent_root=history[-2]
-            # Earlier trials also remain closed. Do not select arbitrary roots.
-            for root in history[:-1]:
-                trials.previous_closed(root,crypto=link.crypto)
-            require(not any(os.path.lexists(child_root/n) for n in (
-                desktop.SETUP_STOP,desktop.EXECUTION_CLAIM,desktop.EXECUTION_CONSENT,
-                journal.NAME,storage.STORAGE,storage.NAME))
-                and not records.RecordIO(child_root).snapshot(),"RCV_CHILD_NOT_SETUP_ONLY")
-            rec=pairing.load(child_root,crypto=link.crypto)
-            old=pairing.load(parent_root,crypto=link.crypto)
-            require(rec is not None and old is not None
-                and all(rec[k]!=old[k] for k in ("pairing_id","session_id","key_hex")),
-                "RCV_CHILD_FRESH_PAIRING")
-            require(bool(owner.saved_token) and owner.token.get().strip()==owner.saved_token
-                and _read(child_root/desktop.SETUP_CONSENT)==desktop.setup_record(rec,owner.saved_token)
-                and _read(child_root/desktop.SETUP_CLAIM)==dict(schema=2,
-                    scope=pairing.legacy.SCOPE,profile_sha256=wire.PROFILE),
-                "RCV_CHILD_SETUP_CONSENT")
-            path=child_root/control.NAME
-            trials._clean_database(path)
-            with control._db(child_root) as db:
-                _,state,_,sha=control._inspect(db,rec["pairing_id"],rec["session_id"])
-            trials._clean_database(path)
-            require(state=="CONFIRMED","RCV_CHILD_CONTROL")
-            pin=contract.read_pin(child_root,bytes.fromhex(rec["key_hex"]),
-                rec["pairing_id"],rec["session_id"])
-            require(pin["body"]["contract"]["contract_sha256"]==sha,"RCV_CHILD_PIN")
-            identity=dict(profile_sha256=wire.PROFILE,pairing_id=rec["pairing_id"],
-                session_id=rec["session_id"],contract_sha256=sha)
-            require(type(candidate) is dict and candidate.get("child")==identity,
-                "RCV_CHILD_IDENTITY")
-            now=link.now()
-            parent=_observe_closed_root(link.base,parent_root,runtime,crypto=link.crypto,
-                version=link.runtime["VERSION"],now=now)
-            require(parent==prior_parent,"RCV_CHILD_PARENT_CHANGED")
-            require(parent["storage_binding_sha256"] is None
-                and type(evidence) is dict and evidence.get("storage_binding_sha256") is None,
-                "RCV_CHILD_STORAGE_REVIEW")
-            cp=parent["checkpoint"]
-            preview=preview_child_baseline(parent_root,runtime,pairing_id=cp["pairing_id"],
-                session_id=cp["session_id"],contract_sha256=cp["contract_sha256"],
-                evidence=evidence,candidate=candidate,child_session=child_session,now=now)
-            return dict(state="SETUP_CHILD_PREVIEW_ONLY",authority="NOT_ESTABLISHED",
-                child=identity,preview=preview,storage="NOT_BOUND")
-        first=observe()
-        require(observe()==first,"RCV_CHILD_CHANGED")
-        return first
-    finally:
-        lock.release()
+        return _preview_after_child_setup_locked(link,runtime,prior_parent=prior_parent,
+            evidence=evidence,candidate=candidate,child_session=child_session)
+    finally:lock.release()
+
+STAGE_MARKER="fixture-stage.json"
+STAGE_FOLDER="rcv01-stage-fixture"
+
+def _stage_header(prior_parent,evidence,candidate,preview,challenge,hold,now):
+    import runner_rcv01_manifest as manifest
+    parent=evidence["parent_use_sha256"]
+    manifest._validate_challenges({parent:challenge})
+    require(challenge["state"]=="CONSUMED"
+        and challenge["candidate_sha256"]==manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+        "RCV_STAGE_CHALLENGE")
+    expected=manifest.fixture_claim_record({},evidence,candidate["child"],
+        consent_sha256=candidate["consent_sha256"],issued=candidate["issued"],
+        expires=candidate["expires"],allowances=candidate["allowances"],now=now)
+    require(wire.canonical(expected)==wire.canonical(hold),"RCV_STAGE_HOLD")
+    hashes=prior_parent["checkpoint"]["inheritable_records"]
+    require(type(hashes) is dict and set(hashes)<=plan.FILES-{cycles.SESSION,cycles.REVOKED,"synthetic_cycle_terminal.local.json"}
+        and all(wire._hex(v,64) for v in hashes.values()),"RCV_STAGE_RECORD_SET")
+    return dict(schema=1,purpose="RCV01_DISPOSABLE_STAGE_FIXTURE",authority="NOT_ESTABLISHED",
+        parent_use_sha256=parent,candidate_sha256=hold["child_candidate_sha256"],
+        hold_sha256=hold["record_sha256"],records=dict(hashes),
+        baseline_sha256=preview["preview"]["baseline_sha256"])
+
+def inspect_stage_fixture(root,header,child_session):
+    """Read only; exact allowlist and completion marker; no activation."""
+    import os,stat
+    from runner_job_controller import _directory
+    root=_directory(root)
+    def raw(path):
+        info=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+            and not getattr(info,"st_file_attributes",0)&0x400,"RCV_STAGE_RECORD_FILE")
+        with path.open("rb") as stream:value=stream.read(wire.LIMIT+1)
+        require(len(value)<=wire.LIMIT,"RCV_STAGE_RECORD_SIZE")
+        return value
+    marker=root/STAGE_MARKER
+    require(os.path.lexists(marker),"RCV_STAGE_INCOMPLETE")
+    require(raw(marker)==wire.canonical(header),"RCV_STAGE_HEADER")
+    hashes=header["records"]
+    require(type(hashes) is dict and set(hashes)<=plan.FILES-{cycles.SESSION,cycles.REVOKED,"synthetic_cycle_terminal.local.json"},
+        "RCV_STAGE_RECORD_SET")
+    folders={name.split("/")[0] for name in hashes if "/" in name}
+    expected=set(hashes)|{STAGE_MARKER}|folders
+    actual=set()
+    for path in root.iterdir():
+        name=path.name;actual.add(name)
+        if name in folders:
+            _directory(path)
+            for item in path.iterdir():actual.add(name+"/"+item.name)
+    require(actual==expected,"RCV_STAGE_RECORD_SET")
+    copied={name:raw(root/name) for name in hashes}
+    require({name:hashlib.sha256(value).hexdigest() for name,value in copied.items()}==hashes,
+        "RCV_STAGE_RECORD_DIGEST")
+    require(plan.snapshot_digest(dict(copied,**{cycles.SESSION:wire.canonical(child_session)}))
+        ==header["baseline_sha256"],"RCV_STAGE_BASELINE")
+    return copied
+
+def stage_child_fixture(link,runtime,*,prior_parent,evidence,candidate,child_session,challenge,hold):
+    """Disposable staging only, no production claim storage or activation.
+
+    Caller supplies read-back fixture challenge/HOLD records. Their shapes
+    are checked but durable provenance is NOT established here. Never write
+    in a trial root. One attempt only; partial directory remains for review.
+    """
+    import os
+    from runner_job_controller import _directory
+    import runner_hlt_v2_trials as trials
+    owner=link.owner
+    require(owner.hlt_link is link,"RCV_CHILD_LINK")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        args=dict(prior_parent=prior_parent,evidence=evidence,candidate=candidate,child_session=child_session)
+        preview=_preview_after_child_setup_locked(link,runtime,**args)
+        header=_stage_header(prior_parent,evidence,candidate,preview,challenge,hold,link.now())
+        parent=trials.roots(link.base)[-2]
+        source=records.RecordIO(parent).snapshot()
+        inherited={name:source[name] for name in header["records"]}
+        require({name:hashlib.sha256(raw).hexdigest() for name,raw in inherited.items()}==header["records"],
+            "RCV_STAGE_RECORD_DIGEST")
+        require(plan.snapshot_digest(dict(inherited,**{cycles.SESSION:wire.canonical(child_session)}))
+            ==header["baseline_sha256"],"RCV_STAGE_BASELINE")
+        root=_directory(link.base)/STAGE_FOLDER
+        require(not os.path.lexists(root),"RCV_STAGE_EXISTS")
+        root.mkdir(exist_ok=False)
+        _directory(root)
+        def write_once(path,value):
+            with path.open("xb") as stream:
+                stream.write(value);stream.flush();os.fsync(stream.fileno())
+        for name,raw in sorted(inherited.items()):
+            path=root/name
+            if path.parent!=root:
+                path.parent.mkdir(exist_ok=True)
+                _directory(path.parent)
+            write_once(path,raw)
+        require(_preview_after_child_setup_locked(link,runtime,**args)==preview
+            and records.RecordIO(parent).snapshot()==source,"RCV_STAGE_PARENT_CHANGED")
+        write_once(root/STAGE_MARKER,wire.canonical(header))
+        require(inspect_stage_fixture(root,header,child_session)==inherited,"RCV_STAGE_READBACK")
+        return header
+    finally:lock.release()

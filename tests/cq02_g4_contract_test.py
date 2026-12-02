@@ -566,6 +566,35 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("RCV01_ACTUAL_CHILD_REPREVIEW PASS fresh_setup_identity prior_parent unchanged no_grant",flush=True)
+            # Disposable stage bound to actual child and both fixture proofs.
+            # This parent is a first-question cut with zero saved records.
+            # The Hub combined fixture additionally exercises nonempty records.
+            pp=dict(key=cp_peer.key,now=105,consumed_parent_ids=frozenset())
+            ch=manifest.fixture_challenge_record({}, {},ev,auth,
+                hub_challenge="a"*32,lab_challenge="b"*32,now=105)
+            hp=manifest.fixture_child_proof(ev,auth,role="HUB",challenge=ch["hub_challenge"],**pp)
+            lp=manifest.fixture_child_proof(ev,auth,role="LAB",challenge=ch["lab_challenge"],**pp)
+            used,hold=manifest.fixture_verify_hold_records({ch["parent_use_sha256"]:ch},{},ev,auth,
+                key=cp_peer.key,hub_proof=hp,lab_proof=lp,now=105)
+            staged=dict(args,challenge=used,hold=hold)
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_CHALLENGE"):
+                recovery.stage_child_fixture(child_link,rt,**dict(staged,challenge=ch))
+            with owner.runner_execution_lock:
+                with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                    recovery.stage_child_fixture(child_link,rt,**staged)
+            header=recovery.stage_child_fixture(child_link,rt,**staged)
+            stage=base/recovery.STAGE_FOLDER
+            self.assertEqual(recovery.inspect_stage_fixture(stage,header,child_session),{})
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_EXISTS"):
+                recovery.stage_child_fixture(child_link,rt,**staged)
+            marker=stage/recovery.STAGE_MARKER
+            marker.unlink() # fixture only: simulate incomplete stage
+            with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
+                recovery.inspect_stage_fixture(stage,header,child_session)
+            self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("RCV01_LAB_STAGE_FIXTURE PASS lock exact actual child hold marker no activation",flush=True)
 
 
 
