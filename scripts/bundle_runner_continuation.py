@@ -114,6 +114,15 @@ def unsigned_rcv01_review_source():
         require(challenge is not None,"RCV_LOCAL_CONTEXT_CHALLENGE")
         return approve_local_recovery_review(self,self.runtime,approved=True,hub_consent=hub_consent,challenge=challenge,**args)
 
+    def recovery_waiting_start(self):
+        # Process-local UX guard only, not an approval or execution grant.
+        # A restart must still HOLD; never infer a new wait from saved files.
+        deadline=getattr(self,"recovery_start_deadline",None)
+        now=self.now()
+        return (type(deadline) is int and type(now) is int
+            and now<deadline and not self.blocked and not self.cancel.is_set()
+            and not getattr(self,"recovery_command_attempted",False))
+
     def start_recovery_review(self):
         from runner_rcv01_checkpoint_audit import RecoveryControllerFixture,queue_activation_command_review
         require(getattr(self,"recovery_review",None) is None
@@ -172,6 +181,12 @@ def unsigned_rcv01_review_source():
                 return
             if getattr(self,"recovery_proposal_prompt",False):
                 return
+            if (getattr(self,"recovery_start_deadline",None) is not None
+                    and not self.recovery_waiting_start()):
+                self.blocked=True
+                self.status='RCV-01 HOLD_REVIEW / 復帰命令の期限終了'
+                self.shutdown()
+                return
             if (os.path.lexists(_proposal_path(self.base))
                     and not os.path.lexists(_local_approval_path(self.base))):
                 if os.path.lexists(_command_path(self.base)) or os.path.lexists(_ack_path(self.base)):
@@ -204,8 +219,10 @@ def unsigned_rcv01_review_source():
                     self.recovery_proposal_attempted=True
                     self.recovery_proposal_prompt=True
                     try:
-                        review_activation_proposal(self,self.runtime,
+                        approval=review_activation_proposal(self,self.runtime,
                             getattr(self.owner,"hlt_recovery_review_confirm",None))
+                        self.recovery_start_deadline=min(approval["expires"],
+                            approval["context"]["challenge"]["expires"])
                         self.status='RCV-01 認証付き復帰命令待ち'
                     except Exception:
                         self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 同意なし・期限切れ・変更'
@@ -273,12 +290,12 @@ def unsigned_rcv01_review_source():
     # during the recovery proposal; do not block normal idle/HOLD updates.
     after=replace_once(after,
         '        if link is not None and link.blocks_update():\n            return False\n        if self.folder_dialog',
-        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False)):\n            return False\n        if self.folder_dialog')
+        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False) or getattr(link,"recovery_waiting_start",lambda:False)()):\n            return False\n        if self.folder_dialog')
     # The normal Stop action (also called by the base close path) must
     # cancel a recovery modal even when it has no listener reservation.
     after=replace_once(after,
         '        if link is not None and link.blocks_update():\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)',
-        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False)):\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)')
+        '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False) or getattr(link,"recovery_waiting_start",lambda:False)()):\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)')
     candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate

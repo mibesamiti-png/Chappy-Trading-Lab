@@ -327,7 +327,7 @@ class ContractInterop(unittest.TestCase):
         owner.folder_dialog=None
         owner.hlt_v2_selected=True
         owner.hlt_link=SimpleNamespace(blocks_update=lambda:False,
-            recovery_proposal_prompt=True,stop=Mock())
+            recovery_proposal_prompt=True,recovery_waiting_start=lambda:False,stop=Mock())
         self.assertFalse(owner.update_tick())
         self.assertEqual(owner.updated,0)
         owner.stop()
@@ -339,11 +339,17 @@ class ContractInterop(unittest.TestCase):
         owner.hlt_link.stop.assert_called_once_with(approved=True)
         owner.closing=False
         owner.hlt_link.recovery_proposal_prompt=False
+        owner.hlt_link.recovery_waiting_start=lambda:True
+        self.assertFalse(owner.update_tick())
+        owner.hlt_link.stop.reset_mock()
+        owner.stop()
+        owner.hlt_link.stop.assert_called_once_with(approved=True)
+        owner.hlt_link.recovery_waiting_start=lambda:False
         self.assertTrue(owner.update_tick())
         self.assertEqual(owner.updated,1)
         owner.stop()
         self.assertEqual(owner.base_stops,1)
-        print("RCV01_MODAL_LIFECYCLE PASS update deferred during consent, stop/close cancel, idle update retained",flush=True)
+        print("RCV01_MODAL_LIFECYCLE PASS update deferred during consent and finite START wait, stop/close cancel, idle update retained",flush=True)
 
     def test_recovery_controller_single_command(self):
         self.test_desktop_existing_consent_and_local_stop(_controller=True)
@@ -799,6 +805,17 @@ class ContractInterop(unittest.TestCase):
                     child_link.poll()
                     child_link.poll()
                 self.assertEqual(len(confirmations),1)
+                self.assertEqual(child_link.recovery_start_deadline,min(auth["expires"],ch["expires"]))
+                self.assertTrue(child_link.recovery_waiting_start())
+                # Inspect the real guard at the exact expiry boundary without
+                # mutating the continuing fixture or resetting durable state.
+                saved_now=child_link.now
+                try:
+                    child_link.now=lambda:child_link.recovery_start_deadline
+                    self.assertFalse(child_link.recovery_waiting_start())
+                finally:child_link.now=saved_now
+                self.assertTrue(child_link.recovery_waiting_start())
+                print("RCV01_FINITE_START_WAIT PASS protected approval deadline and expiry boundary",flush=True)
                 print("RCV01_ACTIVE_SETUP_DRAIN PASS actual candidate live setup drains before one confirmation; cancelled modal cannot approve",flush=True)
                 local=er._read_local_approval(child_link,ev,auth,child_session)
                 self.assertEqual(local["context"]["prior_parent"],proof)
