@@ -236,7 +236,7 @@ def unsigned_rcv01_review_source():
             b=summary["original_budget"]
             expiry=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(summary["expires"]))
             proposal_expiry=time.strftime('%H:%M:%S',time.localtime(summary["proposal_expires"]))
-            text=("保存済みの人工研究を一度だけ継承します。\n"
+            text=("保存済みの人工研究を一度だけ継承します。\\n"
                 "残存枠：状態変更 %d / AI判断 %d / トークン %d / API予約 %d\\n"
                 "元の上限：状態変更 %d / AI判断 %d / トークン %d / API予約 %d\\n"
                 "期限：%s（提案の同意期限 %s）\\n"
