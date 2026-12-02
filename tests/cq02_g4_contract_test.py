@@ -958,8 +958,22 @@ class ContractInterop(unittest.TestCase):
                 self.assertEqual(f.computations,0)
                 restarted=ed.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),
                     now=lambda:105,crypto=crypto,auto_restore=True)
-                owner.hlt_link=restarted;restarted.poll()
+                owner.hlt_link=restarted
+                self.assertTrue(ed.recovery_review_artifacts_present(base))
+                before_restart={x.relative_to(base).as_posix():x.read_bytes()
+                    for x in base.rglob("*") if x.is_file()}
+                # The explicit setup/start routes are guarded even before
+                # the first automatic owner poll after restart.
+                with self.assertRaisesRegex(ValueError,"RCV_SETUP_REVIEW_REQUIRED"):
+                    ed.prepare_setup(owner,approved=True,fresh=True,crypto=crypto)
+                with self.assertRaisesRegex(ValueError,"RCV_SETUP_REVIEW_REQUIRED"):
+                    restarted.start(approved=True)
+                restarted.poll()
                 self.assertTrue(restarted.blocked)
+                self.assertFalse(restarted.blocks_update())
+                self.assertEqual(before_restart,{x.relative_to(base).as_posix():x.read_bytes()
+                    for x in base.rglob("*") if x.is_file()})
+                print("RCV01_RESTART_SETUP_GUARD PASS retained evidence blocks ordinary allocation and start before first poll",flush=True)
                 self.assertIsNone(restarted.lifecycle)
                 self.assertEqual(command_file.read_bytes(),wire.canonical(envelope))
                 self.assertEqual(ack_file.read_bytes(),ack_expected)

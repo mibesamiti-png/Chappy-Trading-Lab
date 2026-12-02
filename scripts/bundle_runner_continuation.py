@@ -85,6 +85,28 @@ def unsigned_rcv01_review_source():
     def replace_once(value,old,new):
         if value.count(old)!=1:raise ValueError("RCV_REVIEW_PATCH_ANCHOR")
         return value.replace(old,new,1)
+    # One conservative marker check for candidate setup/restore/UI. Never
+    # allocate an unusable ordinary trial over retained recovery evidence.
+    desktop=replace_once(desktop,'def prepare_setup(owner,*,approved=False,',
+        '''def recovery_review_artifacts_present(base):
+    from runner_rcv01_checkpoint_audit import (_local_approval_path,_proposal_path,
+        _command_path,_ack_path,_anchor_path,_activation_registry_path,_closure_path,STAGE_FOLDER)
+    registry=_activation_registry_path(base)
+    paths=(_local_approval_path(base),_proposal_path(base),_command_path(base),
+        _ack_path(base),_anchor_path(base),registry,_closure_path(base),base/STAGE_FOLDER)
+    return (any(os.path.lexists(p) for p in paths)
+        or any(os.path.lexists(str(registry)+s) for s in ("-wal","-shm","-journal")))
+
+def prepare_setup(owner,*,approved=False,''')
+    desktop=replace_once(desktop,
+        '        base=_directory(Path(owner.path).parent)\n        old=legacy.current_root(base)',
+        '        base=_directory(Path(owner.path).parent)\n'
+        '        require(not recovery_review_artifacts_present(base),"RCV_SETUP_REVIEW_REQUIRED")\n'
+        '        old=legacy.current_root(base)')
+    desktop=replace_once(desktop,
+        '            self.sample_auth();self.token=self.owner.saved_token\n            self.record=pairing.load',
+        '            require(not recovery_review_artifacts_present(self.base),"RCV_SETUP_REVIEW_REQUIRED")\n'
+        '            self.sample_auth();self.token=self.owner.saved_token\n            self.record=pairing.load')
     # Reuse existing common lock at fresh grant/attach; the ordinary path
     # must not bypass an intent committed before any child record exists.
     desktop=replace_once(desktop,
@@ -156,9 +178,7 @@ def unsigned_rcv01_review_source():
         # On application restart never restore a recovery listener as an
         # ordinary setup/grant. Separate reviewed recovery is required.
         from runner_rcv01_checkpoint_audit import _local_approval_path,_proposal_path,_command_path,_ack_path,_anchor_path,_activation_registry_path,STAGE_FOLDER,read_activation_proposal_review,review_activation_proposal
-        if any(os.path.lexists(p) for p in (_local_approval_path(self.base),_proposal_path(self.base),
-            _command_path(self.base),_ack_path(self.base),_anchor_path(self.base),_activation_registry_path(self.base),
-            self.base/STAGE_FOLDER)):
+        if recovery_review_artifacts_present(self.base):
             if self.lifecycle is None or self.blocked or getattr(self,"recovery_command_attempted",False):
                 self.blocked=True
                 self.status='RCV-01 HOLD_REVIEW / 自動再開なし'
@@ -296,6 +316,32 @@ def unsigned_rcv01_review_source():
     after=replace_once(after,
         '        if link is not None and link.blocks_update():\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)',
         '        if link is not None and (link.blocks_update() or getattr(link,"recovery_proposal_prompt",False) or getattr(link,"recovery_waiting_start",lambda:False)()):\n            try:\n                if getattr(self,\'hlt_v2_selected\',False):link.stop(approved=True)')
+    # Keep the existing settings entry useful for status and explicit
+    # cancellation without offering ordinary setup over retained RCV files.
+    after=replace_once(after,
+        "    def hlt_v2_settings(self):\n        link=self.hlt_link\n        if self.closing or getattr(self,'hlt_setup_prompt',False):return",
+        '''    def hlt_v2_settings(self):
+        link=self.hlt_link
+        if self.closing or getattr(self,'hlt_setup_prompt',False):return
+        module=self.hlt_modules['runner_hlt_v2_desktop']
+        try:retained=module.recovery_review_artifacts_present(link.base)
+        except (ValueError,OSError):
+            self.hlt_diagnostic('PARTIAL');return
+        if retained:
+            active=link.blocks_update() or link.recovery_waiting_start()
+            if not active:
+                self.log('RCV-01：保存結果保持 / 通常の新規接続・自動再開なし。')
+                return
+            self.hlt_setup_prompt=True
+            try:
+                if (messagebox.askyesno('RCV-01 停止',
+                    '復帰処理を停止し、保存結果を保持しますか？',parent=self.root)
+                    and not self.closing and self.hlt_link is link
+                    and (link.blocks_update() or link.recovery_waiting_start())):
+                    link.stop(approved=True)
+            except Exception:self.log('RCV-01：停止記録を確認できません。')
+            finally:self.hlt_setup_prompt=False
+            return''')
     candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate
