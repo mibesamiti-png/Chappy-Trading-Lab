@@ -912,10 +912,13 @@ def _install_row(intent,phase,attempt=None):
 def _install_rows(db,intents):
     rows={}
     for parent,phase,raw in db.execute("SELECT parent,phase,raw FROM activation_install ORDER BY parent,phase"):
-        require(parent in intents and phase in ("INSTALL_ATTEMPT","READY","READY_CONSENT"),"RCV_INSTALL_RECORD")
+        require(parent in intents and phase in ("INSTALL_ATTEMPT","READY","READY_CONSENT","READY_HOST_ATTEMPT"),"RCV_INSTALL_RECORD")
         group=rows.setdefault(parent,{})
         attempt=group.get("INSTALL_ATTEMPT")
-        if phase=="READY_CONSENT":
+        if phase=="READY_HOST_ATTEMPT":
+            require("READY_CONSENT" in group,"RCV_INSTALL_ORDER")
+            expected=_host_attempt_row(intents[parent],group["READY_CONSENT"],wire.decode(raw))
+        elif phase=="READY_CONSENT":
             require("READY" in group,"RCV_INSTALL_ORDER")
             saved=wire.decode(raw)
             expected=_ready_consent_row(intents[parent],group["READY"],saved)
@@ -1152,4 +1155,153 @@ def bind_ready_consent_fixture(link,runtime,*,evidence,candidate,child_session,c
             require(_install_rows(db,intents)[parent]["READY_CONSENT"]==row,
                 "RCV_READY_CONSENT_READBACK")
         return row
+    finally:lock.release()
+
+def _host_attempt_row(intent,bound,source):
+    import runner_rcv01_manifest as manifest
+    require(type(source) is dict
+        and manifest.integer(source.get("issued"),bound["issued"],intent["expires"]-1),
+        "RCV_HOST_ATTEMPT_TIME")
+    row=dict(schema=1,purpose="RCV01_READY_HOST_ATTEMPT_FIXTURE",
+        state="READY_HOST_ATTEMPT",authority="NOT_ESTABLISHED",
+        parent_use_sha256=intent["parent_use_sha256"],child=intent["child"],
+        intent_sha256=intent["record_sha256"],ready_consent_sha256=bound["record_sha256"],
+        baseline_sha256=intent["baseline_sha256"],issued=source["issued"],
+        expires=intent["expires"],allowances=intent["allowances"])
+    row["record_sha256"]=manifest.digest("RCV01-READY-HOST-ATTEMPT-FIXTURE-V1",row)
+    return row
+
+def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,challenge,
+                             hold,header,approved=False):
+    """One isolated authenticated synthetic Host. Not a product attach/grant.
+
+    Caller explicitly owns a disposable fixture directory and all writers,
+    including listener lifetime. Permanent host attempt before construction;
+    no automatic reattach, actual provider dispatch, real consent or DB.
+    Only the existing bounded kernel and signed v2 dispatcher are reused.
+    """
+    import threading
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_control as control
+    import runner_hlt_v2_desktop as desktop
+    import runner_hlt_v2_evidence as storage
+    from runner_hlt_v2_host import Host
+    from runner_hlt_journal import _connection_path
+    from runner_job_controller import _read
+    require(approved is True,"RCV_HOST_APPROVAL")
+    owner=link.owner;lock=owner.runner_execution_lock
+    require(owner.hlt_link is link,"RCV_CHILD_LINK")
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        parent=evidence["parent_use_sha256"]
+        path=_activation_registry_path(link.base)
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+            "RCV_ACTIVATION_DIRTY")
+        history=trials.roots(link.base)
+        require(len(history)>=2 and history[-1]==link.root and link.idle()
+            and not link.blocks_update() and link.lifecycle is not None and link.lifecycle.drained()
+            and not getattr(link,"root_error",False) and not getattr(owner,"hlt_v2_queue_pending",False),
+            "RCV_CHILD_NOT_DRAINED")
+        root=link.root;io=records.RecordIO(root)
+        rec=pairing.load(root,crypto=link.crypto)
+        require(rec is not None,"RCV_HOST_PAIRING")
+        key=bytes.fromhex(rec["key_hex"])
+        child=manifest.identity(candidate["child"])
+        token=owner.saved_token
+        def pin():
+            require(pairing.load(root,crypto=link.crypto)==rec
+                and rec["pairing_id"]==child["pairing_id"] and rec["session_id"]==child["session_id"],
+                "RCV_HOST_PAIRING")
+            trials._clean_database(root/control.NAME)
+            with control._db(root) as control_db:
+                _,state,_,sha=control._inspect(control_db,rec["pairing_id"],rec["session_id"])
+            trials._clean_database(root/control.NAME)
+            record=contract.read_pin(root,key,rec["pairing_id"],rec["session_id"])
+            require(state=="CONFIRMED" and sha==child["contract_sha256"]
+                and record["body"]["contract"]["contract_sha256"]==sha,"RCV_HOST_PIN")
+            return dict(child)
+        forbidden=(desktop.EXECUTION_CLAIM,desktop.EXECUTION_CONSENT,desktop.SETUP_STOP,
+            storage.STORAGE,storage.NAME)
+        setup=_read(root/desktop.SETUP_CONSENT)
+        def local_binding():
+            return (owner.hlt_link is link and trials.current_root(link.base)==root
+                and not owner.closing and bool(token) and owner.saved_token==token
+                and owner.token.get().strip()==token
+                and not getattr(owner,"hlt_v2_queue_pending",False)
+                and _read(root/desktop.SETUP_CONSENT)==setup==desktop.setup_record(rec,token)
+                and _read(root/desktop.SETUP_CLAIM)==dict(schema=2,
+                    scope=pairing.legacy.SCOPE,profile_sha256=wire.PROFILE)
+                and not any(os.path.lexists(root/n) for n in forbidden))
+        with _connection_path(path,write=True) as db:
+            intents=_activation_rows(db)
+            require(parent in intents,"RCV_INSTALL_NO_INTENT")
+            intent=intents[parent];group=_install_rows(db,intents).get(parent,{})
+            require("READY_CONSENT" in group,"RCV_HOST_CONSENT_REQUIRED")
+            require("READY_HOST_ATTEMPT" not in group,"RCV_HOST_ALREADY_ATTEMPTED")
+            bound=group["READY_CONSENT"];now=link.now()
+            require(local_binding() and pin()==child and bound["child"]==child
+                and bound["issued"]<=now<bound["expires"]
+                and bound["session_sha256"]==_digest(child_session)
+                and bound["setup_consent_sha256"]==_digest(setup)
+                and bound["candidate_sha256"]==manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+                "RCV_HOST_BINDING")
+            proof=audit_staged_child_fixture(history[-2],link.base/STAGE_FOLDER,root,runtime,
+                evidence=evidence,candidate=candidate,child_session=child_session,
+                challenge=challenge,hold=hold,header=header)
+            info=proof["child_prefix"]
+            require(proof["state"]=="INHERITED_PREFIX_VERIFIED_LOCAL_ONLY"
+                and info["mutations"]==0 and info["snapshot_sha256"]==bound["baseline_sha256"]
+                and info["max_ticks"]==bound["allowances"]["mutations"]
+                and not info["revoked"] and not info["journal_stopped"],"RCV_HOST_BASELINE")
+            baseline=io.snapshot()
+            attempt=_host_attempt_row(intent,bound,dict(issued=now))
+            db.execute("INSERT INTO activation_install VALUES (?,?,?)",
+                (parent,"READY_HOST_ATTEMPT",wire.canonical(attempt)))
+            require(_install_rows(db,intents)[parent]["READY_HOST_ATTEMPT"]==attempt,
+                "RCV_HOST_READBACK")
+        # Do not write standard consent/claim or attach to desktop. A caller
+        # cannot convert this disposable host into an ordinary 40-tick grant.
+        cancel=threading.Event()
+        def live():
+            try:
+                moment=link.now()
+                if cancel.is_set() or not bound["issued"]<=moment<bound["expires"] or not local_binding():
+                    return False
+                if pin()!=child or io.exists(root/cycles.REVOKED):return False
+                current=io.snapshot()
+                if any(current.get(n)!=v for n,v in baseline.items()):return False
+                observed=read_install_fixture(link.base,parent)["records"]
+                return observed.get("READY_HOST_ATTEMPT")==attempt and observed.get("READY_CONSENT")==bound
+            except Exception:return False
+        def transition(response):
+            # This local guard is not proof of provider accounting. A
+            # violation after journal claim remains pending, never repaired.
+            if response is not None:
+                current=io.snapshot()
+                decisions=sum("/" in n for n in set(current)-set(baseline))
+                require(decisions<bound["allowances"]["judgments"],"RCV_HOST_JUDGMENT_LIMIT")
+            return cycles.tick(root,child_session,runtime,now=link.now,
+                authorized=lambda s:s==child_session and live(),
+                execution_lock=lock,response=response,record_io=io)
+        def revoke():
+            cancel.set()
+            value=dict(session_sha256=_digest(child_session))
+            try:io.once(root/cycles.REVOKED,value)
+            except FileExistsError:require(io.read(root/cycles.REVOKED)==value,"RCV_HOST_REVOKE")
+            return not mutation_lock.locked()
+        def public_status():
+            terminal=root/"synthetic_cycle_terminal.local.json"
+            if not io.exists(terminal):return dict(state="WAITING",reason=None,completed_cycles=None)
+            saved=io.read(terminal)
+            return {k:saved[k] for k in ("state","reason","completed_cycles")}
+        mutation_lock=threading.Lock()
+        require(live(),"RCV_HOST_INACTIVE")
+        return Host(root=root,key=key,pairing=child["pairing_id"],session=child_session,
+            runtime=runtime,now=link.now,pin=pin,authorized=live,can_read=live,
+            snapshot=io.snapshot,transition=transition,mutation_lock=mutation_lock,cancel=cancel,
+            revoke=revoke,public_status=public_status,app_version=link.runtime["VERSION"],
+            fixed_result_bound=runtime["pilot_expected"](),fixture_ephemeral=True)
     finally:lock.release()

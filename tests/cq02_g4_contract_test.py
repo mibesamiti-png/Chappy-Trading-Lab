@@ -719,6 +719,43 @@ class ContractInterop(unittest.TestCase):
             self.assertIsNone(child_link.host)
             self.assertEqual(f.computations,0)
             print("RCV01_READY_CONSENT_FIXTURE PASS explicit finite binding ready journal no renewal no product grant",flush=True)
+            # Finite authenticated loopback host, not attached to desktop.
+            with self.assertRaisesRegex(ValueError,"RCV_HOST_APPROVAL"):
+                recovery.build_ready_host_fixture(child_link,rt,**consent_args)
+            host=recovery.build_ready_host_fixture(child_link,rt,approved=True,**consent_args)
+            with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
+                recovery.build_ready_host_fixture(child_link,rt,approved=True,**consent_args)
+            server=host.listener(0)
+            worker=threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            try:
+                def rpc(op,request_id,seq=None,body=None):
+                    req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,
+                        pairing_id=identity["pairing_id"],session_id=identity["session_id"],
+                        request_id=request_id,issued=105,op=op,seq=seq,body=body or {})
+                    raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
+                    return req,client.validate_response(raw,cp_peer.key,req)
+                req,q=rpc("tick","a"*32,1,{"response":None})
+                self.assertEqual(q["state"],"NEED_DECISION")
+                answer=f.answer(q)
+                req,saved=rpc("tick","b"*32,2,{"response":answer})
+                self.assertEqual((saved["state"],saved["stage"]),("SAVED","PLAN"))
+                _,receipt=rpc("receipt","c"*32,body={"seq":2,"request_sha256":wire.request_digest(req)})
+                self.assertEqual(receipt["result"],saved)
+                _,stopped=rpc("stop","d"*32)
+                self.assertEqual(stopped["state"],"STOPPED")
+                self.assertTrue(journal.stopped(child_link.root,identity["pairing_id"],identity["session_id"],
+                    wire.PROFILE,contract_sha256=identity["contract_sha256"]))
+                self.assertTrue((child_link.root/cycles.REVOKED).exists())
+            finally:
+                server.shutdown();server.server_close();worker.join(timeout=10)
+            self.assertFalse(child_link.execution_allowed())
+            self.assertIsNone(child_link.host)
+            self.assertFalse((child_link.root/desk.EXECUTION_CONSENT).exists())
+            self.assertFalse((child_link.root/desk.EXECUTION_CLAIM).exists())
+            self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("RCV01_READY_HOST_FIXTURE PASS signed loopback two ticks receipt stop no desktop grant",flush=True)
 
 
 
