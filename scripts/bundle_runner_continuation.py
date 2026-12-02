@@ -146,14 +146,53 @@ def unsigned_rcv01_review_source():
             return
         # On application restart never restore a recovery listener as an
         # ordinary setup/grant. Separate reviewed recovery is required.
-        from runner_rcv01_checkpoint_audit import _local_approval_path,_command_path,_ack_path,_anchor_path,_activation_registry_path,STAGE_FOLDER
-        if any(os.path.lexists(p) for p in (_local_approval_path(self.base),
+        from runner_rcv01_checkpoint_audit import _local_approval_path,_proposal_path,_command_path,_ack_path,_anchor_path,_activation_registry_path,STAGE_FOLDER,read_activation_proposal_review,review_activation_proposal
+        if any(os.path.lexists(p) for p in (_local_approval_path(self.base),_proposal_path(self.base),
             _command_path(self.base),_ack_path(self.base),_anchor_path(self.base),_activation_registry_path(self.base),
             self.base/STAGE_FOLDER)):
             if self.lifecycle is None or self.blocked or getattr(self,"recovery_command_attempted",False):
                 self.blocked=True
                 self.status='RCV-01 HOLD_REVIEW / 自動再開なし'
                 return
+            if getattr(self,"recovery_proposal_prompt",False):
+                return
+            if (os.path.lexists(_proposal_path(self.base))
+                    and not os.path.lexists(_local_approval_path(self.base))):
+                if os.path.lexists(_command_path(self.base)) or os.path.lexists(_ack_path(self.base)):
+                    self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 同意なし';return
+                if not self.lifecycle.drained():
+                    # Only a confirmed setup-only listener may be drained.
+                    # Ordinary grant already refuses a surviving proposal.
+                    try:
+                        from runner_hlt_v2_records import RecordIO
+                        proposal=read_activation_proposal_review(self)
+                        require(self.host is None and self.reserved and self.setup_allowed()
+                            and self.control.read_binding()==proposal["child"]
+                            and not RecordIO(self.root).snapshot()
+                            and not any(os.path.lexists(self.root/n) for n in
+                                (EXECUTION_CLAIM,EXECUTION_CONSENT,journal.NAME,SETUP_STOP)),
+                            "RCV_PROPOSAL_NOT_SETUP_ONLY")
+                        self.lifecycle.begin_drain()
+                    except Exception:
+                        self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 提案要確認'
+                        self.shutdown()
+                    return
+                if self.reserved:
+                    # Fall through to the released drained-reservation path.
+                    pass
+                elif self.idle() and not self.blocks_update():
+                    if getattr(self,"recovery_proposal_attempted",False):
+                        self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 再同意なし';return
+                    self.recovery_proposal_attempted=True
+                    self.recovery_proposal_prompt=True
+                    try:
+                        review_activation_proposal(self,self.runtime,
+                            getattr(self.owner,"hlt_recovery_review_confirm",None))
+                        self.status='RCV-01 認証付き復帰命令待ち'
+                    except Exception:
+                        self.blocked=True;self.status='RCV-01 HOLD_REVIEW / 同意なし・期限切れ・変更'
+                    finally:self.recovery_proposal_prompt=False
+                    return
             if self.lifecycle.drained() and self.idle() and not self.blocks_update():
                 if os.path.lexists(_command_path(self.base)):
                     try:self.status='RCV-01 '+self.start_recovery_review()
@@ -186,6 +225,31 @@ def unsigned_rcv01_review_source():
     before=replace_once(before,
         "        if name.startswith('runner_hlt_v2_') and not include_v2:",
         "        if name.startswith(('runner_hlt_v2_','runner_rcv01_')) and not include_v2:")
+    after=replace_once(after,'    def hlt_v2_settings(self):',
+        '''    def hlt_recovery_review_confirm(self,summary):
+        # Called only by owner-thread recovery review after local validation.
+        # No lock held across dialog; controller revalidates after return.
+        if self.closing or getattr(self,'hlt_setup_prompt',False):return False
+        self.hlt_setup_prompt=True
+        try:
+            a=summary["allowances"]
+            b=summary["original_budget"]
+            expiry=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(summary["expires"]))
+            proposal_expiry=time.strftime('%H:%M:%S',time.localtime(summary["proposal_expires"]))
+            text=("保存済みの人工研究を一度だけ継承します。\n"
+                "残存枠：状態変更 %d / AI判断 %d / トークン %d / API予約 %d\\n"
+                "元の上限：状態変更 %d / AI判断 %d / トークン %d / API予約 %d\\n"
+                "期限：%s（提案の同意期限 %s）\\n"
+                "市場・2026年評価・私有研究DBは対象外。\\n"
+                "未署名検証候補：実AI送信・正式な実行権限の付与は行いません。\\n"
+                "この有限の復帰準備に同意しますか？")%(
+                    a["mutations"],a["judgments"],a["tokens"],a["reservations"],
+                    b["mutations_limit"],b["judgments_limit"],b["tokens_limit"],b["reservations_limit"],
+                    expiry,proposal_expiry)
+            return messagebox.askyesno('RCV-01 復帰準備の同意',text,parent=self.root) is True
+        finally:self.hlt_setup_prompt=False
+
+    def hlt_v2_settings(self):''')
     candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate

@@ -642,7 +642,41 @@ class ContractInterop(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     child_link.approve_recovery_review(approved=True,
                         hub_consent=dict(hub_consent,sha256="0"*64),challenge=ch,**args)
-                local=child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,challenge=ch,**args)
+                # Authentic proposal, derived local parent and exactly one
+                # owner-thread confirmation. No direct local approve call.
+                import hmac,hashlib
+                proposal=dict(schema=1,purpose="RCV01_ACTIVATION_PROPOSAL_REVIEW",
+                    child=identity,issued=105,expires=min(auth["expires"],ch["expires"],165),
+                    request_id="9"*32,evidence=ev,candidate=auth,child_session=child_session,
+                    challenge=ch,hub_consent=hub_consent)
+                def frame(value):
+                    return wire.canonical(dict(body=value,mac=hmac.new(cp_peer.key,
+                        b"RCV01-ACTIVATION-PROPOSAL-REVIEW-V1"+bytes([0])+wire.canonical(value),
+                        hashlib.sha256).hexdigest()))
+                proposal_path=base/er.ACTIVATION_PROPOSAL_REVIEW
+                proposal_path.write_bytes(frame(dict(proposal,expires=105)))
+                with self.assertRaisesRegex(ValueError,"RCV_PROPOSAL_TIME"):
+                    er.read_activation_proposal_review(child_link)
+                proposal_path.write_bytes(frame(proposal))
+                with self.assertRaisesRegex(ValueError,"RCV_PROPOSAL_DECLINED"):
+                    er.review_activation_proposal(child_link,child_link.runtime,lambda _:False)
+                self.assertFalse(er._local_approval_path(base).exists())
+                confirmations=[]
+                def confirm(summary):
+                    confirmations.append(summary)
+                    self.assertEqual(threading.get_ident(),owner_thread_for_proposal)
+                    self.assertEqual(summary["allowances"],auth["allowances"])
+                    self.assertEqual(summary["original_budget"],ev["budget"])
+                    # Simulate modal reentrant owner polling.
+                    child_link.poll()
+                    return True
+                owner_thread_for_proposal=threading.get_ident()
+                owner.hlt_recovery_review_confirm=confirm
+                child_link.poll()
+                child_link.poll()
+                self.assertEqual(len(confirmations),1)
+                local=er._read_local_approval(child_link,ev,auth,child_session)
+                self.assertEqual(local["context"]["prior_parent"],proof)
                 self.assertEqual(local["hub_consent"],hub_consent)
                 self.assertEqual(local["allowances"],auth["allowances"])
                 self.assertEqual(local["hub_consent_sha256"],auth["consent_sha256"])

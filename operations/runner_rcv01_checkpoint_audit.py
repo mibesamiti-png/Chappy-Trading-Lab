@@ -1514,6 +1514,7 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
                 "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     require(not os.path.lexists(_anchor_path(base))
         and not os.path.lexists(_local_approval_path(base))
+        and not os.path.lexists(_proposal_path(base))
         and not os.path.lexists(_command_path(base))
         and not os.path.lexists(_ack_path(base))
         and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
@@ -1860,3 +1861,100 @@ def queue_activation_command_review(link,runtime):
         require(path.read_bytes()==encoded,"RCV_ACTIVATION_ACK_READBACK")
         return args
     finally:lock.release()
+
+
+ACTIVATION_PROPOSAL_REVIEW="rcv01-activation-proposal-review.json"
+_PROPOSAL_DOMAIN="RCV01-ACTIVATION-PROPOSAL-REVIEW-V1"
+ACTIVATION_PROPOSAL_BYTES=16384
+
+def _proposal_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/ACTIVATION_PROPOSAL_REVIEW
+
+def read_activation_proposal_review(link):
+    """Verify a non-authorizing proposal from the authenticated paired peer.
+
+    No remote path, approval flag, previous-root descriptor or authority.
+    No writes or UI operations. Caller must re-preview actual local parent.
+    """
+    import hmac,stat
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_pairing as pairing
+    path=_proposal_path(link.base)
+    info=path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400,"RCV_PROPOSAL_FILE")
+    with path.open("rb") as stream:raw=stream.read(ACTIVATION_PROPOSAL_BYTES+1)
+    require(len(raw)<=ACTIVATION_PROPOSAL_BYTES,"RCV_PROPOSAL_FRAME")
+    envelope=wire.decode(raw)
+    require(manifest.exact(envelope,"body mac") and wire._hex(envelope["mac"],64),"RCV_PROPOSAL_SHAPE")
+    body=envelope["body"]
+    require(manifest.exact(body,"schema purpose child issued expires request_id evidence candidate child_session challenge hub_consent")
+        and type(body["schema"]) is int and body["schema"]==1
+        and body["purpose"]=="RCV01_ACTIVATION_PROPOSAL_REVIEW"
+        and wire._hex(body["request_id"],32) and body["request_id"]!="0"*32,
+        "RCV_PROPOSAL_SHAPE")
+    rec=pairing.load(link.root,crypto=link.crypto)
+    require(rec is not None,"RCV_PROPOSAL_PAIRING")
+    child=manifest.identity(body["child"])
+    require(child["pairing_id"]==rec["pairing_id"] and child["session_id"]==rec["session_id"],
+        "RCV_PROPOSAL_PAIRING")
+    key=bytes.fromhex(rec["key_hex"])
+    mac=hmac.new(key,_PROPOSAL_DOMAIN.encode("ascii")+bytes([0])+wire.canonical(body),
+        hashlib.sha256).hexdigest()
+    require(hmac.compare_digest(mac,envelope["mac"]),"RCV_PROPOSAL_MAC")
+    now=link.now();e=body["evidence"];c=body["candidate"];ch=body["challenge"]
+    require(manifest.integer(body["issued"],max(1,now-60),now)
+        and manifest.integer(body["expires"],now+1,body["issued"]+60)
+        and body["expires"]==min(c["expires"],ch["expires"],body["issued"]+60),
+        "RCV_PROPOSAL_TIME")
+    require(c["child"]==child and e["storage_binding_sha256"] is None,
+        "RCV_PROPOSAL_BINDING")
+    expected=manifest.child_authorization(e,child,consent_sha256=c["consent_sha256"],
+        issued=c["issued"],expires=c["expires"],allowances=c["allowances"],
+        now=now,consumed_parent_ids=frozenset())
+    require(wire.canonical(c)==wire.canonical(expected),"RCV_PROPOSAL_CANDIDATE")
+    verify_hub_consent_review(body["hub_consent"],e,c)
+    manifest._validate_challenges({e["parent_use_sha256"]:ch})
+    require(ch["state"]=="ISSUED" and ch["candidate_sha256"]==
+        manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",c)
+        and ch["issued"]<=body["issued"]<=now<ch["expires"],"RCV_PROPOSAL_CHALLENGE")
+    return body
+
+def preview_activation_proposal_review(link,runtime):
+    """Derive the actual local parent, never accept a remote descriptor."""
+    import runner_hlt_v2_trials as trials
+    lock=link.owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        body=read_activation_proposal_review(link)
+        history=trials.roots(link.base)
+        require(len(history)>=2 and history[-1]==link.root,"RCV_CHILD_LINK")
+        parent=_observe_closed_root(link.base,history[-2],runtime,crypto=link.crypto,
+            version=link.runtime["VERSION"],now=link.now())
+        args=dict(prior_parent=parent,evidence=body["evidence"],candidate=body["candidate"],
+            child_session=body["child_session"])
+        _preview_after_child_setup_locked(link,runtime,**args)
+        require(read_activation_proposal_review(link)==body,"RCV_PROPOSAL_CHANGED")
+        return body,args
+    finally:lock.release()
+
+def review_activation_proposal(link,runtime,confirm):
+    """Owner thread only, exactly one explicit local confirmation.
+
+    No lock held during the modal UI. The caller owns the reentrancy latch.
+    Re-read all local and peer evidence after the prompt, before writing.
+    A declined/expired proposal is retained; never silently refresh it.
+    """
+    require(callable(confirm),"RCV_PROPOSAL_UI")
+    body,args=preview_activation_proposal_review(link,runtime)
+    c=body["candidate"];e=body["evidence"]
+    summary=dict(scope="ONE_STORAGE_UNBOUND_SYNTHETIC_CONTINUATION",
+        original_budget=e["budget"],allowances=c["allowances"],
+        expires=c["expires"],proposal_expires=body["expires"],
+        roles=body["hub_consent"]["body"]["roles"])
+    require(confirm(summary) is True,"RCV_PROPOSAL_DECLINED")
+    require(preview_activation_proposal_review(link,runtime)==(body,args),
+        "RCV_PROPOSAL_CHANGED")
+    return approve_local_recovery_review(link,runtime,approved=True,
+        hub_consent=body["hub_consent"],challenge=body["challenge"],**args)
