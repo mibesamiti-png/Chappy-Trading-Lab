@@ -665,6 +665,31 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("RCV01_LAB_STAGE_FIXTURE PASS lock exact actual child hold marker no activation",flush=True)
+            # Restore only the disposable fixture marker, then install the
+            # actual child baseline without any execution consent or host.
+            marker.write_bytes(wire.canonical(header))
+            install_args=dict(activation,approved=True)
+            with self.assertRaisesRegex(ValueError,"RCV_INSTALL_APPROVAL"):
+                recovery.install_ready_fixture(child_link,rt,**dict(install_args,approved=False))
+            with owner.runner_execution_lock:
+                with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                    recovery.install_ready_fixture(child_link,rt,**install_args)
+            ready=recovery.install_ready_fixture(child_link,rt,**install_args)
+            self.assertEqual(ready["state"],"READY")
+            self.assertEqual(ready["authority"],"NOT_ESTABLISHED")
+            self.assertEqual(recovery.read_install_fixture(base,ev["parent_use_sha256"])["records"]["READY"],ready)
+            self.assertEqual(recovery.read_activation_intent_fixture(base,ev["parent_use_sha256"]),intent)
+            self.assertFalse((child_link.root/desk.EXECUTION_CONSENT).exists())
+            self.assertFalse((child_link.root/desk.EXECUTION_CLAIM).exists())
+            self.assertFalse(child_link.execution_allowed())
+            self.assertIsNone(child_link.host)
+            self.assertEqual(journal.status(child_link.root,identity["pairing_id"],identity["session_id"],
+                wire.PROFILE,contract_sha256=identity["contract_sha256"])["max_ticks"],2)
+            with self.assertRaisesRegex(ValueError,"RCV_INSTALL_ALREADY_ATTEMPTED"):
+                recovery.install_ready_fixture(child_link,rt,**install_args)
+            self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("RCV01_READY_INSTALL_FIXTURE PASS actual child exact ceiling permanent attempt no grant",flush=True)
 
 
 

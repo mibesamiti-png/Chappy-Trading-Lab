@@ -727,6 +727,7 @@ def require_empty_fresh_baseline(root):
 
 ACTIVATION_REGISTRY_FIXTURE="rcv01-activation-intent-fixture.sqlite3"
 _ACTIVATION_SCHEMA="CREATE TABLE activation_intent (parent TEXT PRIMARY KEY, child TEXT UNIQUE NOT NULL, raw BLOB NOT NULL)"
+_INSTALL_SCHEMA="CREATE TABLE activation_install (parent TEXT NOT NULL, phase TEXT NOT NULL, raw BLOB NOT NULL, PRIMARY KEY(parent,phase))"
 
 def _activation_registry_path(base):
     from runner_job_controller import _directory
@@ -741,11 +742,12 @@ def provision_activation_registry_fixture(base,*,approved=False):
     os.close(fd)
     with _connection_path(path,write=True) as db:
         db.execute(_ACTIVATION_SCHEMA)
+        db.execute(_INSTALL_SCHEMA)
 
 def _activation_rows(db):
     import runner_rcv01_manifest as manifest
-    require(db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
-        ==[("table",_ACTIVATION_SCHEMA)],"RCV_ACTIVATION_SCHEMA")
+    require(set(db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
+        =={("table",_ACTIVATION_SCHEMA),("table",_INSTALL_SCHEMA)},"RCV_ACTIVATION_SCHEMA")
     rows={}
     children=set()
     for parent,child,raw in db.execute("SELECT parent,child,raw FROM activation_intent"):
@@ -894,4 +896,131 @@ def activation_status_fixture(link,*,parent_use_sha256,candidate_sha256,challeng
         first=observe()
         require(observe()==first,"RCV_ACTIVATION_STATUS_CHANGED")
         return first
+    finally:lock.release()
+
+def _install_row(intent,phase,attempt=None):
+    import runner_rcv01_manifest as manifest
+    require(phase in ("INSTALL_ATTEMPT","READY"),"RCV_INSTALL_PHASE")
+    row=dict(schema=1,purpose="RCV01_ACTIVATION_INSTALL_FIXTURE",
+        authority="NOT_ESTABLISHED",state=phase,parent_use_sha256=intent["parent_use_sha256"],
+        intent_sha256=intent["record_sha256"],child=intent["child"],
+        baseline_sha256=intent["baseline_sha256"],ceiling=intent["allowances"]["mutations"],
+        attempt_sha256=None if attempt is None else attempt["record_sha256"])
+    row["record_sha256"]=manifest.digest("RCV01-ACTIVATION-INSTALL-FIXTURE-V1",row)
+    return row
+
+def _install_rows(db,intents):
+    rows={}
+    for parent,phase,raw in db.execute("SELECT parent,phase,raw FROM activation_install ORDER BY parent,phase"):
+        require(parent in intents and phase in ("INSTALL_ATTEMPT","READY"),"RCV_INSTALL_RECORD")
+        group=rows.setdefault(parent,{})
+        attempt=group.get("INSTALL_ATTEMPT")
+        require((phase=="INSTALL_ATTEMPT" and attempt is None)
+            or (phase=="READY" and attempt is not None),"RCV_INSTALL_ORDER")
+        expected=_install_row(intents[parent],phase,attempt)
+        require(raw==wire.canonical(expected),"RCV_INSTALL_RECORD")
+        group[phase]=expected
+    return rows
+
+def read_install_fixture(base,parent_use_sha256):
+    """Historical local state; READY is not permission to run."""
+    from runner_hlt_journal import _connection_path
+    require(wire._hex(parent_use_sha256,64),"RCV_ACTIVATION_PARENT")
+    path=_activation_registry_path(base)
+    require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+        "RCV_ACTIVATION_DIRTY")
+    with _connection_path(path) as db:
+        intents=_activation_rows(db)
+        require(parent_use_sha256 in intents,"RCV_INSTALL_NO_INTENT")
+        group=_install_rows(db,intents).get(parent_use_sha256,{})
+        return dict(state="READY" if "READY" in group else "HOLD_REVIEW",
+            authority="NOT_ESTABLISHED",automatic_retry=False,records=group)
+
+def install_ready_fixture(link,runtime,*,prior_parent,evidence,candidate,child_session,
+                          challenge,hold,header,approved=False):
+    """Install a baseline into a disposable actual setup-only child root.
+
+    Not an installed application entry point. Permanent attempt is committed
+    before any child write. No retry/repair, execution claim, consent or host.
+    Old desktop cannot be used as a continuation attach path.
+    """
+    from runner_hlt_journal import _connection_path
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_desktop as desktop
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_evidence as storage
+    require(approved is True,"RCV_INSTALL_APPROVAL")
+    owner=link.owner
+    require(owner.hlt_link is link,"RCV_CHILD_LINK")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        path=_activation_registry_path(link.base)
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+            "RCV_ACTIVATION_DIRTY")
+        parent=evidence["parent_use_sha256"]
+        args=dict(prior_parent=prior_parent,evidence=evidence,candidate=candidate,child_session=child_session)
+        with _connection_path(path,write=True) as db:
+            intents=_activation_rows(db)
+            require(parent in intents,"RCV_INSTALL_NO_INTENT")
+            require(parent not in _install_rows(db,intents),"RCV_INSTALL_ALREADY_ATTEMPTED")
+            intent=intents[parent]
+            preview=_preview_after_child_setup_locked(link,runtime,**args)
+            now=link.now()
+            expected=_stage_header(prior_parent,evidence,candidate,preview,challenge,hold,now)
+            require(wire.canonical(header)==wire.canonical(expected)
+                and intent["child"]==candidate["child"]
+                and intent["candidate_sha256"]==expected["candidate_sha256"]
+                and intent["hold_sha256"]==expected["hold_sha256"]
+                and intent["stage_sha256"]==manifest.digest("RCV01-ACTIVATION-STAGE-FIXTURE-V1",expected)
+                and intent["consent_sha256"]==candidate["consent_sha256"]
+                and intent["baseline_sha256"]==expected["baseline_sha256"]
+                and intent["allowances"]==candidate["allowances"]
+                and intent["expires"]==candidate["expires"]
+                and intent["issued"]<=now<intent["expires"],"RCV_INSTALL_INTENT_MISMATCH")
+            inherited=inspect_stage_fixture(link.base/STAGE_FOLDER,expected,child_session)
+            attempt=_install_row(intent,"INSTALL_ATTEMPT")
+            db.execute("INSERT INTO activation_install VALUES (?,?,?)",
+                (parent,"INSTALL_ATTEMPT",wire.canonical(attempt)))
+        # The permanent attempt is committed. Any exception leaves HOLD.
+        # Recheck the untouched child and original parent before first write.
+        require(_preview_after_child_setup_locked(link,runtime,**args)==preview,
+            "RCV_INSTALL_PARENT_CHANGED")
+        root=link.root
+        io=records.RecordIO(root)
+        io.once(root/cycles.SESSION,child_session)
+        for name,raw in sorted(inherited.items()):
+            target=root/name
+            if target.parent!=root:io.mkdir(target.parent)
+            io.once(target,wire.decode(raw))
+        child=candidate["child"]
+        journal.provision(root,child["pairing_id"],child["session_id"],
+            intent["allowances"]["mutations"],profile=wire.PROFILE,
+            contract_sha256=child["contract_sha256"])
+        require(io.snapshot()==dict(inherited,**{cycles.SESSION:wire.canonical(child_session)})
+            and plan.snapshot_digest(io.snapshot())==intent["baseline_sha256"],
+            "RCV_INSTALL_BASELINE")
+        clean_db(root)
+        with journal._connection(root) as db:
+            ceiling,_,rows=journal._inspect(db,child["pairing_id"],child["session_id"],
+                wire.PROFILE,child["contract_sha256"])
+            require(ceiling==intent["allowances"]["mutations"] and not rows
+                and not journal._stop_value(db),"RCV_INSTALL_JOURNAL")
+        require(not any(os.path.lexists(root/n) for n in (desktop.EXECUTION_CLAIM,
+            desktop.EXECUTION_CONSENT,desktop.SETUP_STOP,storage.STORAGE,storage.NAME,cycles.REVOKED)),
+            "RCV_INSTALL_UNEXPECTED_AUTHORITY")
+        cp=prior_parent["checkpoint"]
+        p=trials.roots(link.base)[-2]
+        require(_observe_closed_root(link.base,p,runtime,crypto=link.crypto,
+            version=link.runtime["VERSION"],now=link.now())==prior_parent
+            and inspect_stage_fixture(link.base/STAGE_FOLDER,expected,child_session)==inherited
+            and intent["issued"]<=link.now()<intent["expires"],"RCV_INSTALL_PARENT_CHANGED")
+        with _connection_path(path,write=True) as db:
+            intents=_activation_rows(db)
+            require(intents[parent]==intent and _install_rows(db,intents).get(parent)=={"INSTALL_ATTEMPT":attempt},
+                "RCV_INSTALL_REGISTRY_CHANGED")
+            ready=_install_row(intent,"READY",attempt)
+            db.execute("INSERT INTO activation_install VALUES (?,?,?)",
+                (parent,"READY",wire.canonical(ready)))
+        return ready
     finally:lock.release()
