@@ -716,3 +716,114 @@ def audit_staged_child_fixture(parent_root,stage_root,child_root,runtime,*,
     first=observe()
     require(observe()==first,"RCV_CHILD_AUDIT_CHANGED")
     return first
+
+def require_empty_fresh_baseline(root):
+    """Candidate guard for the future integrated ordinary fresh grant path.
+
+    Caller must hold common execution lock. No write, grant or installed
+    call site. The distributed baseline remains unchanged pending review.
+    """
+    require(not records.RecordIO(root).snapshot(),"UNCERTAIN_COMMIT:NONEMPTY_FRESH_BASELINE")
+
+ACTIVATION_REGISTRY_FIXTURE="rcv01-activation-intent-fixture.sqlite3"
+_ACTIVATION_SCHEMA="CREATE TABLE activation_intent (parent TEXT PRIMARY KEY, child TEXT UNIQUE NOT NULL, raw BLOB NOT NULL)"
+
+def _activation_registry_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/ACTIVATION_REGISTRY_FIXTURE
+
+def provision_activation_registry_fixture(base,*,approved=False):
+    """Explicit disposable registry setup; never recreate an existing file."""
+    from runner_hlt_journal import _connection_path
+    require(approved is True,"RCV_ACTIVATION_APPROVAL")
+    path=_activation_registry_path(base)
+    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+    os.close(fd)
+    with _connection_path(path,write=True) as db:
+        db.execute(_ACTIVATION_SCHEMA)
+
+def _activation_rows(db):
+    import runner_rcv01_manifest as manifest
+    require(db.execute("SELECT type,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+        ==[("table",_ACTIVATION_SCHEMA)],"RCV_ACTIVATION_SCHEMA")
+    rows={}
+    children=set()
+    for parent,child,raw in db.execute("SELECT parent,child,raw FROM activation_intent"):
+        row=wire.decode(raw)
+        require(type(row) is dict and set(row)=={
+            "schema","purpose","state","authority","parent_use_sha256","child",
+            "candidate_sha256","hold_sha256","stage_sha256","consent_sha256",
+            "baseline_sha256","issued","expires","allowances","record_sha256"}
+            and type(row["schema"]) is int and row["schema"]==1
+            and row["purpose"]=="RCV01_ACTIVATION_INTENT_FIXTURE"
+            and row["state"]=="HOLD_REVIEW" and row["authority"]=="NOT_ESTABLISHED"
+            and row["parent_use_sha256"]==parent and wire._hex(parent,64)
+            and manifest.identity(row["child"])==row["child"]
+            and row["child"]["session_id"]==child and child not in children
+            and all(wire._hex(row[k],64) for k in ("candidate_sha256","hold_sha256",
+                "stage_sha256","consent_sha256","baseline_sha256"))
+            and manifest.integer(row["issued"],1,2**63-1)
+            and manifest.integer(row["expires"],row["issued"]+1,min(row["issued"]+1800,2**63-1))
+            and type(row["allowances"]) is dict
+            and set(row["allowances"])=={"mutations","judgments","tokens","reservations"}
+            and all(manifest.integer(row["allowances"][k],1,n) for k,n in
+                (("mutations",40),("judgments",10),("tokens",30000),("reservations",11)))
+            and row["record_sha256"]==manifest.digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",
+                {k:v for k,v in row.items() if k!="record_sha256"}),
+            "RCV_ACTIVATION_RECORD")
+        rows[parent]=row;children.add(child)
+    return rows
+
+def reserve_activation_intent_fixture(link,runtime,*,prior_parent,evidence,candidate,
+        child_session,challenge,hold,header,approved=False):
+    """Permanent local HOLD only, using real SQLite and existing common lock.
+
+    Candidate design for review, not a protected owner consent or live
+    activation protocol. Caller-supplied fixture proof records are not
+    authenticated production provenance. No trial files, grant or retry.
+    """
+    from runner_hlt_journal import _connection_path
+    import runner_rcv01_manifest as manifest
+    require(approved is True,"RCV_ACTIVATION_APPROVAL")
+    owner=link.owner
+    require(owner.hlt_link is link,"RCV_CHILD_LINK")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        args=dict(prior_parent=prior_parent,evidence=evidence,candidate=candidate,child_session=child_session)
+        path=_activation_registry_path(link.base)
+        require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+            "RCV_ACTIVATION_DIRTY")
+        with _connection_path(path,write=True) as db:
+            rows=_activation_rows(db)
+            preview=_preview_after_child_setup_locked(link,runtime,**args)
+            now=link.now()
+            expected=_stage_header(prior_parent,evidence,candidate,preview,challenge,hold,now)
+            require(wire.canonical(header)==wire.canonical(expected),"RCV_ACTIVATION_STAGE")
+            inspect_stage_fixture(link.base/STAGE_FOLDER,expected,child_session)
+            parent=expected["parent_use_sha256"];child=candidate["child"]
+            require(parent not in rows and all(row["child"]["session_id"]!=child["session_id"]
+                for row in rows.values()),"RCV_ACTIVATION_ALREADY_RESERVED")
+            row=dict(schema=1,purpose="RCV01_ACTIVATION_INTENT_FIXTURE",
+                state="HOLD_REVIEW",authority="NOT_ESTABLISHED",parent_use_sha256=parent,
+                child=dict(child),candidate_sha256=expected["candidate_sha256"],
+                hold_sha256=expected["hold_sha256"],
+                stage_sha256=manifest.digest("RCV01-ACTIVATION-STAGE-FIXTURE-V1",expected),
+                consent_sha256=candidate["consent_sha256"],baseline_sha256=expected["baseline_sha256"],
+                issued=now,expires=candidate["expires"],allowances=dict(candidate["allowances"]))
+            row["record_sha256"]=manifest.digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",row)
+            db.execute("INSERT INTO activation_intent VALUES (?,?,?)",
+                (parent,child["session_id"],wire.canonical(row)))
+            require(_activation_rows(db)[parent]==row,"RCV_ACTIVATION_READBACK")
+        return row
+    finally:lock.release()
+
+def read_activation_intent_fixture(base,parent_use_sha256):
+    """Read-only local HOLD reconciliation. Missing registry is not repaired."""
+    from runner_hlt_journal import _connection_path
+    require(wire._hex(parent_use_sha256,64),"RCV_ACTIVATION_PARENT")
+    path=_activation_registry_path(base)
+    require(not any(os.path.lexists(str(path)+s) for s in ("-wal","-shm","-journal")),
+        "RCV_ACTIVATION_DIRTY")
+    with _connection_path(path) as db:
+        return _activation_rows(db).get(parent_use_sha256)

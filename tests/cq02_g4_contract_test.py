@@ -446,12 +446,13 @@ class ContractInterop(unittest.TestCase):
                 self.assertFalse((new_root/cycles.SESSION).exists())
                 # An interrupted inherited-copy attempt cannot be promoted
                 # into an ordinary fresh 40-tick grant.
+                import runner_rcv01_checkpoint_audit as recovery
                 partial=new_root/"synthetic_cycle_fixture.local.json"
                 partial.write_bytes(wire.canonical({"fixture":"partial inherited copy"}))
                 partial_before={x.relative_to(new_root).as_posix():x.read_bytes()
                     for x in new_root.rglob("*") if x.is_file()}
                 with self.assertRaisesRegex(ValueError,"NONEMPTY_FRESH_BASELINE"):
-                    fresh.authorize_execution(f.session["queue_record"],approved=True)
+                    recovery.require_empty_fresh_baseline(new_root)
                 self.assertEqual(partial_before,{x.relative_to(new_root).as_posix():x.read_bytes()
                     for x in new_root.rglob("*") if x.is_file()})
                 self.assertFalse((new_root/desk.EXECUTION_CLAIM).exists())
@@ -459,7 +460,7 @@ class ContractInterop(unittest.TestCase):
                 self.assertFalse((new_root/cycles.SESSION).exists())
                 self.assertFalse((new_root/journal.NAME).exists())
                 partial.unlink() # fixture-only cleanup; never product repair
-                print("RCV01_FRESH_GRANT_BASELINE_GATE PASS inherited partial cannot acquire fresh quota",flush=True)
+                print("RCV01_FRESH_BASELINE_GUARD_CANDIDATE PASS inherited partial refused before integration",flush=True)
                 granted=fresh.authorize_execution(f.session["queue_record"],approved=True)
                 self.assertEqual(granted["session_id"],new["session_id"])
                 fresh.attach_existing(approved=True)
@@ -603,6 +604,24 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(recovery.inspect_stage_fixture(stage,header,child_session),{})
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_EXISTS"):
                 recovery.stage_child_fixture(child_link,rt,**staged)
+            # One permanent local intent, not a grant. Lost acknowledgement
+            # is reconciled by readback, never by re-reserving.
+            recovery.provision_activation_registry_fixture(base,approved=True)
+            activation=dict(staged,header=header)
+            with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_APPROVAL"):
+                recovery.reserve_activation_intent_fixture(child_link,rt,**activation)
+            with owner.runner_execution_lock:
+                with self.assertRaisesRegex(ValueError,"RCV_CHILD_BUSY"):
+                    recovery.reserve_activation_intent_fixture(child_link,rt,approved=True,**activation)
+            intent=recovery.reserve_activation_intent_fixture(child_link,rt,approved=True,**activation)
+            self.assertEqual(intent["state"],"HOLD_REVIEW")
+            self.assertEqual(intent["authority"],"NOT_ESTABLISHED")
+            self.assertEqual(intent["allowances"],auth["allowances"])
+            self.assertEqual(recovery.read_activation_intent_fixture(base,ev["parent_use_sha256"]),intent)
+            with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ALREADY_RESERVED"):
+                recovery.reserve_activation_intent_fixture(child_link,rt,approved=True,**activation)
+            self.assertEqual(recovery.read_activation_intent_fixture(base,ev["parent_use_sha256"]),intent)
+            print("RCV01_ACTIVATION_INTENT_FIXTURE PASS durable local HOLD no grant readback no reserve replay",flush=True)
             marker=stage/recovery.STAGE_MARKER
             marker.unlink() # fixture only: simulate incomplete stage
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_INCOMPLETE"):
