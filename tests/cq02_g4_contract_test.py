@@ -734,10 +734,10 @@ class ContractInterop(unittest.TestCase):
                 return original_get()
             from unittest.mock import patch
             with patch.object(owner.token,"get",side_effect=owner_only_get):
-                listener.start(approved=True)
+                listener.start(approved=True,fresh_reconnect=True)
                 self.assertTrue(child_link.blocks_update())
                 self.assertTrue(owner.busy and owner.parquet_busy)
-                self.assertEqual(listener.poll(),"ACTIVE")
+                self.assertEqual(listener.poll(),"WAITING_FRESH_PROOF")
                 with self.assertRaisesRegex(ValueError,"RCV_LISTENER_BUSY"):
                     recovery.ReadyListenerFixture(child_link,host).start(approved=True)
             server=listener.lifecycle._server
@@ -749,6 +749,21 @@ class ContractInterop(unittest.TestCase):
                     with patch.object(owner.token,"get",side_effect=owner_only_get):
                         raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
                     return req,client.validate_response(raw,cp_peer.key,req)
+                before_proof=journal.status(child_link.root,identity["pairing_id"],identity["session_id"],
+                    wire.PROFILE,contract_sha256=identity["contract_sha256"])
+                with self.assertRaises(hub_codec.CodecError):
+                    rpc("tick","a"*32,1,{"response":None})
+                self.assertEqual(journal.status(child_link.root,identity["pairing_id"],identity["session_id"],
+                    wire.PROFILE,contract_sha256=identity["contract_sha256"]),before_proof)
+                # Independent Hub control client reuses its saved contract,
+                # but obtains a new proof on the actual new listener.
+                fresh_peer=Pairing(server.server_port,identity["pairing_id"],identity["session_id"],cp_peer.key)
+                reconnected=hub.ControlClient(child_store,fresh_peer,transport=client.control_post,
+                    allowed=lambda:True,now=lambda:105)
+                with patch.object(owner.token,"get",side_effect=owner_only_get):
+                    self.assertEqual(reconnected.reconnect(),identity)
+                    self.assertEqual(listener.poll(),"ACTIVE")
+                self.assertTrue(listener.data_attached)
                 req,q=rpc("tick","a"*32,1,{"response":None})
                 self.assertEqual(q["state"],"NEED_DECISION")
                 answer=f.answer(q)
@@ -776,6 +791,7 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(f.computations,0)
             print("RCV01_READY_HOST_FIXTURE PASS signed loopback two ticks receipt stop no desktop grant",flush=True)
             print("RCV01_READY_LISTENER_FIXTURE PASS owner-only auth sampling busy update gate through drain",flush=True)
+            print("RCV01_FRESH_RECONNECT_FIXTURE PASS no data before proof existing combined control and data routes",flush=True)
 
 
 

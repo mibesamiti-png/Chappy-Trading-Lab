@@ -1324,11 +1324,14 @@ class ReadyListenerFixture:
         self.lifecycle=None
         self.started=False
         self.released=False
+        self.control=None
+        self.combined=None
+        self.data_attached=False
 
-    def start(self,*,approved=False,port=0):
+    def start(self,*,approved=False,port=0,fresh_reconnect=False):
         from runner_hlt_lifecycle import ListenerLifecycle
         link=self.link;owner=link.owner
-        require(approved is True,"RCV_LISTENER_APPROVAL")
+        require(approved is True and type(fresh_reconnect) is bool,"RCV_LISTENER_APPROVAL")
         lock=owner.runner_execution_lock
         require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
         try:
@@ -1342,7 +1345,29 @@ class ReadyListenerFixture:
             require(self.host._args["authorized"]() is True,"RCV_HOST_INACTIVE")
             self.started=True
             self.host._rcv_fixture_lifecycle_started=True
-            self.lifecycle=ListenerLifecycle(self.host,port)
+            listener_host=self.host
+            if fresh_reconnect:
+                # Reuse the released two-route host. Its data route stays
+                # unbound until a new process-local mutual proof succeeds.
+                from runner_hlt_v2_control import ControlHost,CombinedHost
+                args=self.host._args
+                token=owner.saved_token
+                def setup_allowed():
+                    # No control DB reads from its own write transaction,
+                    # no UI widget access on the HTTP worker.
+                    moment=link.now()
+                    return (not args["cancel"].is_set() and link.auth_valid
+                        and owner.hlt_link is link and not owner.closing
+                        and bool(token) and owner.saved_token==token
+                        and not getattr(owner,"hlt_v2_queue_pending",False)
+                        and type(moment) is int
+                        and args["session"]["issued"]<=moment<args["session"]["expires"])
+                self.control=ControlHost(args["root"],args["key"],args["pairing"],
+                    args["session"]["session_id"],allowed=setup_allowed,now=link.now,
+                    fixture_ephemeral=True)
+                self.combined=CombinedHost(self.control)
+                listener_host=self.combined
+            self.lifecycle=ListenerLifecycle(listener_host,port)
             link.lifecycle=self.lifecycle
             # Existing owner reservation protects all normal writer paths;
             # no legacy execution consent or desktop Host is created.
@@ -1373,7 +1398,35 @@ class ReadyListenerFixture:
         link.sample_auth()
         if not self.lifecycle.drained():
             if self.host._args["authorized"]() is not True:self.stop()
-            return "DRAINING" if self.host._args["cancel"].is_set() else "ACTIVE"
+            if self.host._args["cancel"].is_set():return "DRAINING"
+            if self.control is not None:
+                try:
+                    binding=self.control.read_binding()
+                except (ValueError,OSError):
+                    if self.data_attached:
+                        self.stop()
+                        return "DRAINING"
+                    return "WAITING_FRESH_PROOF"
+                if not self.data_attached:
+                    from runner_hlt_v2_host import Host
+                    lock=owner.runner_execution_lock
+                    if not lock.acquire(blocking=False):return "WAITING_FRESH_PROOF"
+                    try:
+                        require(binding==self.host.read_binding()
+                            and self.host._args["authorized"]() is True,"RCV_FRESH_PROOF_BINDING")
+                        # Same callbacks, mutation lock, cancellation and
+                        # existing journal. The raw fixture host is never
+                        # served on this listener; attach the freshly pinned
+                        # data route exactly once.
+                        args=dict(self.host._args,pin=self.control.read_binding)
+                        data=Host(**args,fixture_ephemeral=True)
+                        self.combined.attach(data,approved=True)
+                        self.data_attached=True
+                    except BaseException:
+                        self.stop()
+                        raise
+                    finally:lock.release()
+            return "ACTIVE"
         lock=owner.runner_execution_lock
         if not lock.acquire(blocking=False):return "DRAINING"
         try:
