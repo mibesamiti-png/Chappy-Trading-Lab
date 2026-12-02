@@ -2048,6 +2048,17 @@ def finalize_recovery_closure_review(controller):
             require(info["journal_stopped"] and info["revoked"] and not info["pending"]
                 and info["mutations"]==info["committed"],"RCV_CLOSURE_STOP_REQUIRED")
             io=records.RecordIO(link.root)
+            # Shared closure contract: hash only the committed logical
+            # projection. STOP's revocation is verified separately above,
+            # not a tick receipt or a logical research result. Explicitly
+            # bind the live readback to that exact digest domain.
+            actual=io.snapshot()
+            require(wire.decode(actual[cycles.REVOKED])=={
+                "session_sha256":_digest(args["child_session"])},
+                "RCV_CLOSURE_REVOCATION")
+            logical={name:raw for name,raw in actual.items() if name!=cycles.REVOKED}
+            require(plan.snapshot_digest(logical)==info["snapshot_sha256"],
+                "RCV_CLOSURE_SNAPSHOT")
             terminal=None
             if info["terminal"]:
                 terminal=io.read(link.root/"synthetic_cycle_terminal.local.json")

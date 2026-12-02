@@ -804,6 +804,20 @@ class ContractInterop(unittest.TestCase):
                 self.assertEqual(closed["cumulative_saved_decisions"],0)
                 self.assertEqual(closed["last_state"],"NEED_DECISION")
                 self.assertIsNone(closed["terminal_sha256"])
+                # Reconstruct the exact closure hash independently from
+                # immutable record bytes, with STOP control state separate.
+                saved_records=er.records.RecordIO(child_link.root).snapshot()
+                revoked=wire.decode(saved_records[cycles.REVOKED])
+                self.assertEqual(revoked,dict(session_sha256=er._digest(child_session)))
+                self.assertTrue(journal.stopped(child_link.root,identity["pairing_id"],
+                    identity["session_id"],wire.PROFILE,contract_sha256=identity["contract_sha256"]))
+                logical={name:hashlib.sha256(raw).hexdigest()
+                    for name,raw in saved_records.items() if name!=cycles.REVOKED}
+                expected=hashlib.sha256(wire.canonical(logical)).hexdigest()
+                full=hashlib.sha256(wire.canonical({name:hashlib.sha256(raw).hexdigest()
+                    for name,raw in saved_records.items()})).hexdigest()
+                self.assertEqual(closed["snapshot_sha256"],expected)
+                self.assertNotEqual(closed["snapshot_sha256"],full)
                 self.assertEqual(closed["provider_accounting"],"REQUIRED")
                 self.assertEqual(closed["further_continuation"],"NOT_AUTHORIZED")
                 self.assertEqual(closure["mac"],hmac.new(cp_peer.key,
