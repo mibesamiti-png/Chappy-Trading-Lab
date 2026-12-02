@@ -570,6 +570,19 @@ class ContractInterop(unittest.TestCase):
             auth=manifest.child_authorization(ev,identity,consent_sha256="5"*64,issued=105,
                 expires=granted["expires"],now=105,allowances=dict(mutations=2,judgments=1,tokens=100,reservations=1),
                 consumed_parent_ids=frozenset())
+            if _controller:
+                # Construct the exact shared Hub consent envelope for this
+                # artificial parent; Hub independently owns real provenance.
+                roles={stage:dict(provider="GPT",model="fixture") for stage in wire.legacy.STAGES}
+                consent_body=dict(schema=1,purpose="RCV01_FINITE_OWNER_CONSENT_FIXTURE",
+                    authority="NOT_ESTABLISHED",parent_use_sha256=ev["parent_use_sha256"],
+                    checkpoint_evidence_sha256=auth["checkpoint_evidence_sha256"],child=identity,
+                    parent_consent_sha256="6"*64,roles=roles,provider_identity={"GPT":"7"*64},
+                    policy=budget["policy"],issued=auth["issued"],expires=auth["expires"],
+                    allowances=auth["allowances"])
+                hub_consent=dict(body=consent_body,sha256=manifest.digest(
+                    "RCV01-FINITE-OWNER-CONSENT-FIXTURE-V1",consent_body))
+                auth=dict(auth,consent_sha256=hub_consent["sha256"])
             child_session=dict(granted,session_id=identity["session_id"],issued=105)
             args=dict(prior_parent=proof,evidence=ev,candidate=auth,child_session=child_session)
             child_before={x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()}
@@ -624,12 +637,18 @@ class ContractInterop(unittest.TestCase):
                 command_args=dict(args,challenge=ch,hub_proof=hp,lab_proof=lp)
                 with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_MISSING"):
                     protected.start(approved=True,protected_approval=True,**command_args)
-                local=child_link.approve_recovery_review(approved=True,**args)
+                with self.assertRaisesRegex(ValueError,"RCV_HUB_CONSENT_REQUIRED"):
+                    child_link.approve_recovery_review(approved=True,**args)
+                with self.assertRaises(ValueError):
+                    child_link.approve_recovery_review(approved=True,
+                        hub_consent=dict(hub_consent,sha256="0"*64),**args)
+                local=child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,**args)
+                self.assertEqual(local["hub_consent"],hub_consent)
                 self.assertEqual(local["allowances"],auth["allowances"])
                 self.assertEqual(local["hub_consent_sha256"],auth["consent_sha256"])
                 self.assertEqual(local["authority"],"NOT_ESTABLISHED")
                 with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_ALREADY_BOUND"):
-                    child_link.approve_recovery_review(approved=True,**args)
+                    child_link.approve_recovery_review(approved=True,hub_consent=hub_consent,**args)
                 with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_REQUIRED"):
                     protected.start(approved=True,**command_args)
                 with self.assertRaises(ValueError):
@@ -637,8 +656,26 @@ class ContractInterop(unittest.TestCase):
                         **dict(command_args,hub_proof=dict(hp,mac="0"*64)))
                 self.assertFalse((base/er.STAGE_FOLDER).exists())
                 self.assertFalse((base/er.ACTIVATION_REGISTRY_FIXTURE).exists())
-                self.assertEqual(child_link.start_recovery_review(port=0,**command_args),"WAITING_FRESH_PROOF")
+                # Independent peer publishes one immutable authenticated IPC
+                # command; no direct Python call supplies execution arguments.
+                import hmac,hashlib
+                body=dict(schema=1,purpose="RCV01_ACTIVATION_COMMAND_REVIEW",
+                    child=identity,issued=105,request_id="8"*32,args=command_args)
+                envelope=dict(body=body,mac=hmac.new(cp_peer.key,
+                    b"RCV01-ACTIVATION-COMMAND-REVIEW-V1"+bytes([0])+wire.canonical(body),
+                    hashlib.sha256).hexdigest())
+                command_file=base/er.ACTIVATION_COMMAND_REVIEW
+                # Same-directory exclusive publication, no overwrite.
+                tmp_command=base/"fixture-command-publish.tmp"
+                with tmp_command.open("xb") as stream:
+                    stream.write(wire.canonical(envelope));stream.flush();os.fsync(stream.fileno())
+                os.link(tmp_command,command_file)
+                tmp_command.unlink()
+                self.assertEqual(er.read_activation_command_review(child_link),command_args)
+                child_link.poll()
                 command=child_link.recovery_review
+                self.assertIsNotNone(command)
+                self.assertEqual(command.state,"WAITING_FRESH_PROOF")
                 try:
                     child_link.poll()
                     self.assertEqual(command.state,"WAITING_FRESH_PROOF")
@@ -647,7 +684,7 @@ class ContractInterop(unittest.TestCase):
                     self.assertEqual(command.bound["authority"],"NOT_ESTABLISHED")
                     self.assertTrue(owner.busy and child_link.blocks_update())
                     with self.assertRaisesRegex(ValueError,"RCV_CONTROLLER_ALREADY_ATTEMPTED"):
-                        child_link.start_recovery_review(port=0,**command_args)
+                        child_link.start_recovery_review()
                     server=command.listener.lifecycle._server
                     fresh_peer=Pairing(server.server_port,identity["pairing_id"],identity["session_id"],cp_peer.key)
                     reconnect=hub.ControlClient(child_store,fresh_peer,transport=client.control_post,
@@ -677,7 +714,8 @@ class ContractInterop(unittest.TestCase):
                 owner.hlt_link=restarted;restarted.poll()
                 self.assertTrue(restarted.blocked)
                 self.assertIsNone(restarted.lifecycle)
-                print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS embedded local protected approval owner poll stop restart HOLD",flush=True)
+                self.assertEqual(command_file.read_bytes(),wire.canonical(envelope))
+                print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS embedded protected finite consent authenticated IPC owner poll stop restart HOLD",flush=True)
                 return
             staged=dict(args,challenge=used,hold=hold)
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_CHALLENGE"):
