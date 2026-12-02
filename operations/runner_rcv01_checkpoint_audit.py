@@ -726,6 +726,45 @@ def require_empty_fresh_baseline(root):
     require(not records.RecordIO(root).snapshot(),"UNCERTAIN_COMMIT:NONEMPTY_FRESH_BASELINE")
 
 ACTIVATION_REGISTRY_FIXTURE="rcv01-activation-intent-fixture.sqlite3"
+ACTIVATION_ANCHOR_FIXTURE="rcv01-activation-intent-fixture.dpapi"
+
+def _anchor_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/ACTIVATION_ANCHOR_FIXTURE
+
+def _anchor_record(intent):
+    return dict(schema=1,purpose="RCV01_ACTIVATION_ANCHOR_FIXTURE",
+        authority="NOT_ESTABLISHED",parent_use_sha256=intent["parent_use_sha256"],
+        child=intent["child"],intent_sha256=intent["record_sha256"],
+        candidate_sha256=intent["candidate_sha256"])
+
+def _verify_activation_anchor(link,intent):
+    """Exact protected intent binding; never repair or recreate."""
+    import stat
+    path=_anchor_path(link.base)
+    require(os.path.lexists(path),"RCV_ACTIVATION_ANCHOR_MISSING")
+    info=path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400,"RCV_ACTIVATION_ANCHOR_FILE")
+    with path.open("rb") as stream:blob=stream.read(16385)
+    require(1<=len(blob)<=16384,"RCV_ACTIVATION_ANCHOR_SIZE")
+    try:
+        raw=link.crypto(blob,False)
+        require(type(raw) is bytes and raw==wire.canonical(_anchor_record(intent)),
+            "RCV_ACTIVATION_ANCHOR_MISMATCH")
+    except Exception:
+        raise ValueError("RCV_ACTIVATION_ANCHOR_MISMATCH") from None
+
+def _write_activation_anchor(link,intent):
+    # A committed anchor with no DB row is review-only, never a new grant.
+    path=_anchor_path(link.base)
+    require(not os.path.lexists(path),"RCV_ACTIVATION_ANCHOR_EXISTS")
+    blob=link.crypto(wire.canonical(_anchor_record(intent)),True)
+    require(type(blob) is bytes and 1<=len(blob)<=16384,"RCV_ACTIVATION_ANCHOR_SIZE")
+    with path.open("xb") as stream:
+        stream.write(blob);stream.flush();os.fsync(stream.fileno())
+    _verify_activation_anchor(link,intent)
+
 _ACTIVATION_SCHEMA="CREATE TABLE activation_intent (parent TEXT PRIMARY KEY, child TEXT UNIQUE NOT NULL, raw BLOB NOT NULL)"
 _INSTALL_SCHEMA="CREATE TABLE activation_install (parent TEXT NOT NULL, phase TEXT NOT NULL, raw BLOB NOT NULL, PRIMARY KEY(parent,phase))"
 
@@ -737,6 +776,7 @@ def provision_activation_registry_fixture(base,*,approved=False):
     """Explicit disposable registry setup; never recreate an existing file."""
     from runner_hlt_journal import _connection_path
     require(approved is True,"RCV_ACTIVATION_APPROVAL")
+    require(not os.path.lexists(_anchor_path(base)),"RCV_ACTIVATION_ANCHOR_EXISTS")
     path=_activation_registry_path(base)
     fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     os.close(fd)
@@ -814,6 +854,7 @@ def reserve_activation_intent_fixture(link,runtime,*,prior_parent,evidence,candi
                 consent_sha256=candidate["consent_sha256"],baseline_sha256=expected["baseline_sha256"],
                 issued=now,expires=candidate["expires"],allowances=dict(candidate["allowances"]))
             row["record_sha256"]=manifest.digest("RCV01-ACTIVATION-INTENT-FIXTURE-V1",row)
+            _write_activation_anchor(link,row)
             db.execute("INSERT INTO activation_intent VALUES (?,?,?)",
                 (parent,child["session_id"],wire.canonical(row)))
             require(_activation_rows(db)[parent]==row,"RCV_ACTIVATION_READBACK")
@@ -885,6 +926,7 @@ def activation_status_fixture(link,*,parent_use_sha256,candidate_sha256,challeng
             require(row is not None and row["child"]==identity
                 and row["candidate_sha256"]==candidate_sha256,
                 "RCV_ACTIVATION_STATUS_MISMATCH")
+            _verify_activation_anchor(link,row)
             body=dict(schema=1,purpose="RCV01_ACTIVATION_STATUS_FIXTURE",authority="NOT_ESTABLISHED",
                 parent_use_sha256=parent_use_sha256,candidate_sha256=candidate_sha256,
                 child=identity,challenge=challenge,request_issued=issued,
@@ -973,6 +1015,7 @@ def install_ready_fixture(link,runtime,*,prior_parent,evidence,candidate,child_s
             require(parent in intents,"RCV_INSTALL_NO_INTENT")
             require(parent not in _install_rows(db,intents),"RCV_INSTALL_ALREADY_ATTEMPTED")
             intent=intents[parent]
+            _verify_activation_anchor(link,intent)
             preview=_preview_after_child_setup_locked(link,runtime,**args)
             now=link.now()
             expected=_stage_header(prior_parent,evidence,candidate,preview,challenge,hold,now)
@@ -1025,6 +1068,7 @@ def install_ready_fixture(link,runtime,*,prior_parent,evidence,candidate,child_s
             and intent["issued"]<=link.now()<intent["expires"],"RCV_INSTALL_PARENT_CHANGED")
         with _connection_path(path,write=True) as db:
             intents=_activation_rows(db)
+            _verify_activation_anchor(link,intent)
             require(intents[parent]==intent and _install_rows(db,intents).get(parent)=={"INSTALL_ATTEMPT":attempt},
                 "RCV_INSTALL_REGISTRY_CHANGED")
             ready=_install_row(intent,"READY",attempt)
@@ -1084,6 +1128,7 @@ def bind_ready_consent_fixture(link,runtime,*,evidence,candidate,child_session,c
             intents=_activation_rows(db)
             require(parent in intents,"RCV_INSTALL_NO_INTENT")
             intent=intents[parent];group=_install_rows(db,intents).get(parent,{})
+            _verify_activation_anchor(link,intent)
             require("READY" in group,"RCV_READY_REQUIRED")
             require("READY_CONSENT" not in group,"RCV_READY_CONSENT_ALREADY_BOUND")
             ready=group["READY"]
@@ -1240,6 +1285,7 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
             intents=_activation_rows(db)
             require(parent in intents,"RCV_INSTALL_NO_INTENT")
             intent=intents[parent];group=_install_rows(db,intents).get(parent,{})
+            _verify_activation_anchor(link,intent)
             require("READY_CONSENT" in group,"RCV_HOST_CONSENT_REQUIRED")
             require("READY_HOST_ATTEMPT" not in group,"RCV_HOST_ALREADY_ATTEMPTED")
             bound=group["READY_CONSENT"];now=link.now()
@@ -1274,6 +1320,7 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
                 if pin()!=child or io.exists(root/cycles.REVOKED):return False
                 current=io.snapshot()
                 if any(current.get(n)!=v for n,v in baseline.items()):return False
+                _verify_activation_anchor(link,intent)
                 observed=read_install_fixture(link.base,parent)["records"]
                 return observed.get("READY_HOST_ATTEMPT")==attempt and observed.get("READY_CONSENT")==bound
             except Exception:return False
@@ -1446,8 +1493,8 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
     Reject any current child with a durable recovery intent, even before
     INSTALL_ATTEMPT/session writes. Never use the normal 40-tick grant or
     ordinary attach for recovery. Malformed/dirty registry fails closed.
-    This fixture registry is NOT yet production-protected against deletion
-    or replacement; absence is valid only in the disposable candidate.
+    First-generation exclusion while any recovery anchor or stage survives.
+    Complete rollback/removal of all independent evidence is not detectable.
     """
     from runner_hlt_journal import _connection_path
     require(type(fresh) is bool and wire._hex(session_id,32),"RCV_ORDINARY_IDENTITY")
@@ -1460,4 +1507,7 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
             _install_rows(db,rows)
             require(all(row["child"]["session_id"]!=session_id for row in rows.values()),
                 "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
+    require(not os.path.lexists(_anchor_path(base))
+        and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
+        "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     if fresh:require_empty_fresh_baseline(root)

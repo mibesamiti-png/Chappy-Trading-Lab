@@ -607,6 +607,7 @@ class ContractInterop(unittest.TestCase):
             # One permanent local intent, not a grant. Lost acknowledgement
             # is reconciled by readback, never by re-reserving.
             recovery.provision_activation_registry_fixture(base,approved=True)
+            empty_registry=(base/recovery.ACTIVATION_REGISTRY_FIXTURE).read_bytes()
             activation=dict(staged,header=header)
             with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_APPROVAL"):
                 recovery.reserve_activation_intent_fixture(child_link,rt,**activation)
@@ -666,6 +667,42 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes()
                 for x in child_link.root.rglob("*") if x.is_file()})
             print("RCV01_UNSIGNED_BUNDLE_REVIEW PASS embedded modules ordinary grant and attach refuse preinstall intent",flush=True)
+            anchor=base/recovery.ACTIVATION_ANCHOR_FIXTURE
+            registry=base/recovery.ACTIVATION_REGISTRY_FIXTURE
+            protected_bytes=anchor.read_bytes()
+            registry_bytes=registry.read_bytes()
+            recovery._verify_activation_anchor(child_link,intent)
+            def ordinary_refused():
+                with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                    ed.DesktopBinding.authorize_execution(fake,child_session["queue_record"],approved=True)
+                with self.assertRaisesRegex(ValueError,"RCV_ORDINARY_PATH"):
+                    ed.DesktopBinding.attach_existing(fake,approved=True)
+            # All destructive operations here are on disposable fixtures.
+            registry.unlink()
+            try:
+                ordinary_refused()
+                with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ANCHOR_EXISTS"):
+                    recovery.provision_activation_registry_fixture(base,approved=True)
+                registry.write_bytes(empty_registry)
+                ordinary_refused()
+                with self.assertRaisesRegex(ValueError,"RCV_INSTALL_NO_INTENT"):
+                    recovery.install_ready_fixture(child_link,rt,approved=True,**activation)
+            finally:registry.write_bytes(registry_bytes)
+            anchor.unlink()
+            try:
+                ordinary_refused()
+                with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ANCHOR_MISSING"):
+                    recovery.install_ready_fixture(child_link,rt,approved=True,**activation)
+                anchor.write_bytes(b"corrupt")
+                ordinary_refused()
+                with self.assertRaisesRegex(ValueError,"RCV_ACTIVATION_ANCHOR_MISMATCH"):
+                    recovery.install_ready_fixture(child_link,rt,approved=True,**activation)
+            finally:anchor.write_bytes(protected_bytes)
+            recovery._verify_activation_anchor(child_link,intent)
+            self.assertEqual(registry.read_bytes(),registry_bytes)
+            self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes()
+                for x in child_link.root.rglob("*") if x.is_file()})
+            print("RCV01_ACTIVATION_ANCHOR_FIXTURE PASS missing replaced registry and missing corrupt anchor fail closed",flush=True)
             # Read-only reconciliation bound to actual protected fresh key
             # and peer-selected nonce, even after original execution expiry.
             import hmac,hashlib
