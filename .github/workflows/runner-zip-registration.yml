@@ -12,6 +12,7 @@ on:
       - 'operations/runner_synthetic_cycles.py'
       - 'tests/test_runner_zip_synthetic_cycles.py'
       - 'scripts/bundle_runner_continuation.py'
+      - 'scripts/package_rcv01_review.py'
       - 'tests/test_runner_zip_continuation_host.py'
       - 'operations/runner_rcv01_checkpoint_audit.py'
       - 'tests/test_runner_zip_rcv01_checkpoint_audit.py'
@@ -85,3 +86,15 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a python -m unittest discover -s tests -p test_runner_layout.py -v
 
+
+      - name: Build verified RCV-01 unsigned source review archive
+        if: github.event_name == 'pull_request' && github.head_ref == 'chat/rcv01-lab-checkpoint-audit-20261202'
+        run: python scripts/package_rcv01_review.py --out "${{ runner.temp }}/rcv01-source-review.zip"
+      - name: Retain review-only archive (not a release)
+        if: github.event_name == 'pull_request' && github.head_ref == 'chat/rcv01-lab-checkpoint-audit-20261202'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcv01-unsigned-source-review-${{ matrix.os }}
+          path: ${{ runner.temp }}/rcv01-source-review.zip
+          if-no-files-found: error
+          retention-days: 7
