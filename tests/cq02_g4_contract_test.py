@@ -301,7 +301,11 @@ class ContractInterop(unittest.TestCase):
     def test_recovery_controller_single_command(self):
         self.test_desktop_existing_consent_and_local_stop(_controller=True)
 
-    def test_desktop_existing_consent_and_local_stop(self,_controller=False):
+    @unittest.skipUnless(os.name=="nt","real Windows current-user DPAPI required")
+    def test_recovery_controller_windows_dpapi(self):
+        self.test_desktop_existing_consent_and_local_stop(_controller=True,_real_dpapi=True)
+
+    def test_desktop_existing_consent_and_local_stop(self,_controller=False,_real_dpapi=False):
         import threading
         from types import SimpleNamespace
         import runner_hlt_v2_desktop as desk
@@ -320,6 +324,13 @@ class ContractInterop(unittest.TestCase):
                 sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
             token="fixture-owner"
             def crypto(raw,protect):return b"fixture:"+raw[::-1] if protect else raw[8:][::-1]
+            if _real_dpapi:
+                import importlib.util
+                vault_path=Path(__file__).resolve().parents[1]/"operations/runner_dist/vault.py"
+                spec=importlib.util.spec_from_file_location("rcv_exact_windows_vault",vault_path)
+                win_vault=importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(win_vault)
+                crypto=win_vault.dpapi
             f=fixture.SyntheticCycleTests("test_two_cycles_one_revision_saved_evaluation_and_restart_without_recompute")
             f.setUp();self.addCleanup(f.doCleanups)
             owner=SimpleNamespace(path=str(base/"existing.sqlite"),busy=False,resident=False,parquet_busy=False,
@@ -707,12 +718,62 @@ class ContractInterop(unittest.TestCase):
                     return True
                 owner_thread_for_proposal=threading.get_ident()
                 owner.hlt_recovery_review_confirm=confirm
-                child_link.poll()
-                child_link.poll()
+                if _real_dpapi:
+                    # Actual generated method and Tk root; intercept only
+                    # the human modal choice, not the protection or execution.
+                    import tkinter as tk
+                    import time
+                    from tkinter import messagebox
+                    from unittest.mock import patch
+                    node=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef)
+                        and n.name=="hlt_recovery_review_confirm")
+                    gui_scope=dict(time=time,messagebox=messagebox)
+                    exec(compile(ast.Module(body=[node],type_ignores=[]),
+                        "<candidate-confirmation>","exec"),gui_scope)
+                    root_ui=tk.Tk()
+                    root_ui.withdraw()
+                    try:
+                        owner.root=root_ui
+                        owner.hlt_setup_prompt=False
+                        def actual_confirm(summary):
+                            confirm(summary)
+                            return gui_scope["hlt_recovery_review_confirm"](owner,summary)
+                        owner.hlt_recovery_review_confirm=actual_confirm
+                        with patch.object(messagebox,"askyesno",return_value=True) as modal:
+                            child_link.poll();child_link.poll()
+                            modal.assert_called_once()
+                            self.assertIn("RCV-01",modal.call_args.args[0])
+                            self.assertIn("トークン 100",modal.call_args.args[1])
+                            self.assertIn("実AI送信",modal.call_args.args[1])
+                            self.assertIs(modal.call_args.kwargs["parent"],root_ui)
+                            self.assertFalse(owner.hlt_setup_prompt)
+                    finally:root_ui.destroy()
+                else:
+                    child_link.poll()
+                    child_link.poll()
                 self.assertEqual(len(confirmations),1)
                 print("RCV01_ACTIVE_SETUP_DRAIN PASS actual candidate live setup drains before one confirmation; cancelled modal cannot approve",flush=True)
                 local=er._read_local_approval(child_link,ev,auth,child_session)
                 self.assertEqual(local["context"]["prior_parent"],proof)
+                if _real_dpapi:
+                    import subprocess
+                    # Independent same-user process reports only a digest.
+                    approval_path=er._local_approval_path(base)
+                    blob=approval_path.read_bytes()
+                    self.assertNotEqual(blob,wire.canonical(local))
+                    code=("import sys,hashlib; from pathlib import Path; "
+                          "sys.path.insert(0,sys.argv[1]); from vault import dpapi; "
+                          "print(hashlib.sha256(dpapi(Path(sys.argv[2]).read_bytes(),False)).hexdigest())")
+                    result=subprocess.run([sys.executable,"-c",code,str(vault_path.parent),str(approval_path)],
+                        capture_output=True,text=True,check=True,timeout=15)
+                    self.assertEqual(result.stdout.strip(),hashlib.sha256(wire.canonical(local)).hexdigest())
+                    approval_path.write_bytes(b"invalid DPAPI fixture")
+                    try:
+                        with self.assertRaisesRegex(ValueError,"RCV_LOCAL_APPROVAL_MISMATCH"):
+                            er._read_local_approval(child_link,ev,auth,child_session)
+                    finally:approval_path.write_bytes(blob)
+                    self.assertEqual(er._read_local_approval(child_link,ev,auth,child_session),local)
+                    print("RCV01_WINDOWS_DPAPI_APPROVAL PASS current-user crypto separate process readback corrupt refusal candidate dialog callback",flush=True)
                 self.assertEqual(local["hub_consent"],hub_consent)
                 self.assertEqual(local["allowances"],auth["allowances"])
                 self.assertEqual(local["hub_consent_sha256"],auth["consent_sha256"])
@@ -839,6 +900,8 @@ class ContractInterop(unittest.TestCase):
                 self.assertEqual(command_file.read_bytes(),wire.canonical(envelope))
                 self.assertEqual(ack_file.read_bytes(),ack_expected)
                 print("RCV01_SINGLE_CONTROLLER_FIXTURE PASS shared START ACK protected context IPC owner poll stop restart HOLD",flush=True)
+                if _real_dpapi:
+                    print("RCV01_WINDOWS_DPAPI_FULL_PATH PASS actual Windows protection through signed stop and audited closure",flush=True)
                 return
             staged=dict(args,challenge=used,hold=hold)
             with self.assertRaisesRegex(ValueError,"RCV_STAGE_CHALLENGE"):
