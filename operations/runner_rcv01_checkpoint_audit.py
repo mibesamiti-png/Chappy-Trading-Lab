@@ -1217,7 +1217,7 @@ def _host_attempt_row(intent,bound,source):
     return row
 
 def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,challenge,
-                             hold,header,approved=False):
+                             hold,header,approved=False,local_approval=None):
     """One isolated authenticated synthetic Host. Not a product attach/grant.
 
     Caller explicitly owns a disposable fixture directory and all writers,
@@ -1251,6 +1251,9 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
             and not getattr(link,"root_error",False) and not getattr(owner,"hlt_v2_queue_pending",False),
             "RCV_CHILD_NOT_DRAINED")
         root=link.root;io=records.RecordIO(root)
+        if local_approval is not None or os.path.lexists(_local_approval_path(link.base)):
+            require(local_approval is not None and _read_local_approval(link,evidence,candidate,child_session)==local_approval,
+                "RCV_LOCAL_APPROVAL_REQUIRED")
         rec=pairing.load(root,crypto=link.crypto)
         require(rec is not None,"RCV_HOST_PAIRING")
         key=bytes.fromhex(rec["key_hex"])
@@ -1321,6 +1324,8 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
                 current=io.snapshot()
                 if any(current.get(n)!=v for n,v in baseline.items()):return False
                 _verify_activation_anchor(link,intent)
+                if local_approval is not None and _read_local_approval(link,evidence,candidate,child_session)!=local_approval:return False
+                if local_approval is None and os.path.lexists(_local_approval_path(link.base)):return False
                 observed=read_install_fixture(link.base,parent)["records"]
                 return observed.get("READY_HOST_ATTEMPT")==attempt and observed.get("READY_CONSENT")==bound
             except Exception:return False
@@ -1508,6 +1513,7 @@ def require_ordinary_path_fixture(base,root,session_id,*,fresh=False):
             require(all(row["child"]["session_id"]!=session_id for row in rows.values()),
                 "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     require(not os.path.lexists(_anchor_path(base))
+        and not os.path.lexists(_local_approval_path(base))
         and not os.path.lexists(_activation_registry_path(base).parent/STAGE_FOLDER),
         "UNCERTAIN_COMMIT:RCV_ORDINARY_PATH")
     if fresh:require_empty_fresh_baseline(root)
@@ -1542,7 +1548,7 @@ class RecoveryControllerFixture:
             and self.link.owner.hlt_link is self.link,"RCV_CONTROLLER_OWNER")
 
     def start(self,*,prior_parent,evidence,candidate,child_session,challenge,
-              hub_proof,lab_proof,approved=False,port=0):
+              hub_proof,lab_proof,approved=False,port=0,protected_approval=False):
         import runner_rcv01_manifest as manifest
         import runner_hlt_v2_pairing as pairing
         self._owner()
@@ -1550,6 +1556,12 @@ class RecoveryControllerFixture:
         require(not self.attempted,"RCV_CONTROLLER_ALREADY_ATTEMPTED")
         require(type(port) is int and 0<=port<=65535,"RCV_CONTROLLER_PORT")
         link=self.link
+        require(type(protected_approval) is bool,"RCV_LOCAL_APPROVAL_REQUIRED")
+        local_approval=None
+        if protected_approval:
+            local_approval=_read_local_approval(link,evidence,candidate,child_session)
+        else:
+            require(not os.path.lexists(_local_approval_path(link.base)),"RCV_LOCAL_APPROVAL_REQUIRED")
         # A partial earlier attempt cannot become a new controller run.
         require(not any(os.path.lexists(p) for p in
             (_anchor_path(link.base),_activation_registry_path(link.base),
@@ -1583,7 +1595,7 @@ class RecoveryControllerFixture:
             consent=dict(evidence=evidence,candidate=candidate,child_session=child_session,
                 challenge=used,hold=hold,header=self.header)
             self.bound=bind_ready_consent_fixture(link,self.runtime,approved=True,**consent)
-            host=build_ready_host_fixture(link,self.runtime,approved=True,**consent)
+            host=build_ready_host_fixture(link,self.runtime,approved=True,local_approval=local_approval,**consent)
             self.listener=ReadyListenerFixture(link,host)
             self.listener.start(approved=True,port=port,fresh_reconnect=True)
             self.state="WAITING_FRESH_PROOF"
@@ -1615,3 +1627,76 @@ class RecoveryControllerFixture:
             and self.listener.lifecycle is not None,"RCV_CONTROLLER_NOT_STARTED")
         self.listener.stop()
         if self.state!="HOLD_REVIEW":self.state="DRAINING"
+
+
+LOCAL_APPROVAL_REVIEW="rcv01-local-owner-approval-review.dpapi"
+
+def _local_approval_path(base):
+    from runner_job_controller import _directory
+    return _directory(base)/LOCAL_APPROVAL_REVIEW
+
+def _local_approval_record(link,evidence,candidate,child_session,issued):
+    import runner_rcv01_manifest as manifest
+    import runner_hlt_v2_desktop as desktop
+    from runner_job_controller import _read
+    require(manifest.integer(issued,candidate["issued"],candidate["expires"]-1),
+        "RCV_LOCAL_APPROVAL_TIME")
+    return dict(schema=1,purpose="RCV01_LOCAL_OWNER_APPROVAL_REVIEW",
+        authority="NOT_ESTABLISHED",scope="ONE_STORAGE_UNBOUND_SYNTHETIC_CONTINUATION",
+        parent_use_sha256=evidence["parent_use_sha256"],
+        candidate_sha256=manifest.digest("RCV01-CHILD-AUTHORIZATION-V2",candidate),
+        evidence_sha256=candidate["checkpoint_evidence_sha256"],
+        hub_consent_sha256=candidate["consent_sha256"],child=candidate["child"],
+        session_sha256=_digest(child_session),
+        setup_consent_sha256=_digest(_read(link.root/desktop.SETUP_CONSENT)),
+        original_budget=evidence["budget"],allowances=candidate["allowances"],
+        issued=issued,expires=candidate["expires"])
+
+def _read_local_approval(link,evidence,candidate,child_session):
+    """Read-only exact protected approval; not proof of real human action."""
+    import stat
+    path=_local_approval_path(link.base)
+    require(os.path.lexists(path),"RCV_LOCAL_APPROVAL_MISSING")
+    info=path.lstat()
+    require(stat.S_ISREG(info.st_mode) and not path.is_symlink()
+        and not getattr(info,"st_file_attributes",0)&0x400,"RCV_LOCAL_APPROVAL_FILE")
+    with path.open("rb") as stream:blob=stream.read(16385)
+    require(1<=len(blob)<=16384,"RCV_LOCAL_APPROVAL_SIZE")
+    try:
+        raw=link.crypto(blob,False)
+        row=wire.decode(raw)
+        require(row==_local_approval_record(link,evidence,candidate,child_session,row["issued"])
+            and row["issued"]<=link.now()<row["expires"],"RCV_LOCAL_APPROVAL_MISMATCH")
+        return row
+    except Exception:
+        raise ValueError("RCV_LOCAL_APPROVAL_MISMATCH") from None
+
+def approve_local_recovery_review(link,runtime,*,prior_parent,evidence,candidate,
+                                  child_session,approved=False):
+    """Trusted local owner-thread approval boundary for unsigned review.
+
+    A reviewed UI/caller must obtain actual finite owner approval before
+    invoking it. Not remotely callable, not a grant, no automatic approval.
+    The fixture test simulates this trusted event; real UI is not wired.
+    """
+    require(approved is True,"RCV_LOCAL_APPROVAL_REQUIRED")
+    owner=link.owner;lock=owner.runner_execution_lock
+    require(owner.hlt_link is link,"RCV_CONTROLLER_OWNER")
+    require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+    try:
+        path=_local_approval_path(link.base)
+        require(not any(os.path.lexists(x) for x in
+            (path,_anchor_path(link.base),_activation_registry_path(link.base),
+             _activation_registry_path(link.base).parent/STAGE_FOLDER)),
+            "RCV_LOCAL_APPROVAL_ALREADY_BOUND")
+        _preview_after_child_setup_locked(link,runtime,prior_parent=prior_parent,
+            evidence=evidence,candidate=candidate,child_session=child_session)
+        row=_local_approval_record(link,evidence,candidate,child_session,link.now())
+        blob=link.crypto(wire.canonical(row),True)
+        require(type(blob) is bytes and 1<=len(blob)<=16384,"RCV_LOCAL_APPROVAL_SIZE")
+        with path.open("xb") as stream:
+            stream.write(blob);stream.flush();os.fsync(stream.fileno())
+        require(_read_local_approval(link,evidence,candidate,child_session)==row,
+            "RCV_LOCAL_APPROVAL_READBACK")
+        return row
+    finally:lock.release()

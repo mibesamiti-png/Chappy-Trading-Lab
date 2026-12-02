@@ -105,6 +105,65 @@ def unsigned_rcv01_review_source():
         '            from runner_rcv01_checkpoint_audit import require_ordinary_path_fixture\n'
         '            require_ordinary_path_fixture(self.base,self.root,self.record["session_id"])\n'
         '            moment=self.now()')
+    desktop=replace_once(desktop,
+        '    def poll(self):\n        self.sample_auth()',
+        '''    def approve_recovery_review(self,*,approved=False,**args):
+        from runner_rcv01_checkpoint_audit import approve_local_recovery_review
+        require(approved is True,"RCV_LOCAL_APPROVAL_REQUIRED")
+        return approve_local_recovery_review(self,self.runtime,approved=True,**args)
+
+    def start_recovery_review(self,*,port=None,**args):
+        from runner_rcv01_checkpoint_audit import RecoveryControllerFixture
+        require(getattr(self,"recovery_review",None) is None,"RCV_CONTROLLER_ALREADY_ATTEMPTED")
+        record=pairing.load(self.root,crypto=self.crypto)
+        require(record is not None,"RCV_CONTROLLER_PAIRING")
+        controller=RecoveryControllerFixture(self,self.runtime)
+        self.recovery_review=controller
+        try:
+            return controller.start(approved=True,protected_approval=True,
+                port=record["port"] if port is None else port,**args)
+        except BaseException:
+            self.status='RCV-01 HOLD_REVIEW / 保存結果保持'
+            self.blocked=True
+            raise
+
+    def poll(self):
+        recovery=getattr(self,"recovery_review",None)
+        if recovery is not None:
+            try:
+                self.status='RCV-01 '+recovery.poll()
+            except Exception:
+                self.status='RCV-01 HOLD_REVIEW / 保存結果保持'
+                self.blocked=True
+            return
+        # On application restart never restore a recovery listener as an
+        # ordinary setup/grant. Separate reviewed recovery is required.
+        from runner_rcv01_checkpoint_audit import _local_approval_path,_anchor_path,_activation_registry_path,STAGE_FOLDER
+        if any(os.path.lexists(p) for p in (_local_approval_path(self.base),
+            _anchor_path(self.base),_activation_registry_path(self.base),
+            self.base/STAGE_FOLDER)):
+            if self.lifecycle is None:
+                self.blocked=True
+                self.status='RCV-01 HOLD_REVIEW / 自動再開なし'
+                return
+        self.sample_auth()''')
+    desktop=replace_once(desktop,
+        '    def shutdown(self):\n        self.blocked=True;self.cancel.set()',
+        '''    def shutdown(self):
+        recovery=getattr(self,"recovery_review",None)
+        if recovery is not None:
+            self.blocked=True;self.cancel.set()
+            if recovery.listener is not None and recovery.listener.lifecycle is not None:
+                recovery.stop()
+            return
+        self.blocked=True;self.cancel.set()''')
+    desktop=replace_once(desktop,
+        '    def stop(self,*,approved=False):\n        require(approved is True,"UNAUTHORIZED:DESKTOP_STOP")',
+        '''    def stop(self,*,approved=False):
+        require(approved is True,"UNAUTHORIZED:DESKTOP_STOP")
+        if getattr(self,"recovery_review",None) is not None:
+            self.shutdown()
+            return''')
     sources['runner_hlt_v2_desktop']=desktop
     for name in ('runner_rcv01_manifest','runner_rcv01_checkpoint_audit'):
         sources[name]=(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8')
