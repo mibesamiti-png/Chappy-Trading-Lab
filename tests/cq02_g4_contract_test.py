@@ -486,12 +486,33 @@ class ContractInterop(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"RCV_CLOSURE_BUSY"):
                     recovery.finalize_remote_setup_stop(fresh,rt,approved=True)
             self.assertEqual(old_bytes,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            # Remote stop without the setup closure cannot qualify as a closed parent.
+            with self.assertRaises((ValueError,OSError)):
+                recovery.closed_parent_checkpoint(fresh,rt)
             self.assertEqual(recovery.finalize_remote_setup_stop(fresh,rt,approved=True),"CLOSED")
             self.assertEqual(recovery.finalize_remote_setup_stop(fresh,rt,approved=True),"ALREADY_CLOSED")
             after={str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()}
             self.assertEqual(set(after)-set(old_bytes),{desk.SETUP_STOP})
             self.assertEqual(old_bytes,{n:after[n] for n in old_bytes})
             self.assertEqual(trials.previous_closed(new_root,crypto=crypto),"EXECUTION_CLOSED")
+            with owner.runner_execution_lock:
+                with self.assertRaisesRegex(ValueError,"RCV_PARENT_BUSY"):
+                    recovery.closed_parent_checkpoint(fresh,rt)
+            proof=recovery.closed_parent_checkpoint(fresh,rt)
+            self.assertEqual(proof["state"],"CLOSED_PARENT_LOCAL_ONLY")
+            self.assertEqual(proof["authority"],"NOT_ESTABLISHED")
+            self.assertEqual(proof["child_eligibility"],"NOT_ESTABLISHED")
+            self.assertEqual(proof["checkpoint"]["committed"],1)
+            self.assertEqual(proof["checkpoint"]["saved_decisions"],0)
+            self.assertEqual(proof["checkpoint"]["next_step"]["stage"],"PLAN")
+            self.assertEqual(proof["checkpoint"]["session_id"],new["session_id"])
+            self.assertEqual(proof["checkpoint"]["contract_sha256"],fresh_binding["contract_sha256"])
+            self.assertEqual(proof["lab_expires"],granted["expires"])
+            self.assertTrue(proof["journal_stopped"])
+            self.assertNotIn(new["key_hex"],str(proof))
+            self.assertEqual(recovery.closed_parent_checkpoint(fresh,rt),proof)
+            self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            print("RCV01_CLOSED_PARENT PASS protected_binding closed_nonterminal common_lock read_only no_authority",flush=True)
             self.assertEqual(len(trials.roots(base)),2)
             self.assertEqual(f.computations,0)
             print("RCV01_REMOTE_SETUP_CLOSURE PASS signed_stop drained common_lock append_only idempotent no_grant",flush=True)

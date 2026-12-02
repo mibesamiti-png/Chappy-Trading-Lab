@@ -363,3 +363,57 @@ def preview_child_baseline(root,runtime,*,pairing_id,session_id,contract_sha256,
         minimum_next_mutations=needed,repeated_question_ticks=repeated,
         fixed_result_reused=cp["fixed_result"] is not None,
         remaining_full_run="NOT_ESTABLISHED")
+
+def closed_parent_checkpoint(link,runtime):
+    """Read-only local candidate proof with released closure/pin validators.
+
+    Requires the current stopped DesktopBinding and common execution lock.
+    No proof of peer accounting, live database identity or child eligibility.
+    Never copy credentials, allocate a new root, renew a grant or write files.
+    """
+    import runner_hlt_v2_trials as trials
+    import runner_hlt_v2_pairing as pairing
+    import runner_hlt_v2_contract as contract
+    import runner_hlt_v2_evidence as evidence
+    owner=link.owner
+    require(owner.hlt_link is link,"RCV_PARENT_LINK")
+    lock=owner.runner_execution_lock
+    require(lock.acquire(blocking=False),"RCV_PARENT_BUSY")
+    try:
+        def observe():
+            require(owner.hlt_link is link and link.blocked and link.idle()
+                and not link.blocks_update() and not getattr(owner,"hlt_v2_queue_pending",False)
+                and (link.lifecycle is None or link.lifecycle.drained())
+                and not getattr(link,"root_error",False)
+                and link.root==trials.current_root(link.base),"RCV_PARENT_NOT_DRAINED")
+            root=link.root
+            require(trials.previous_closed(root,crypto=link.crypto)=="EXECUTION_CLOSED",
+                "RCV_PARENT_NOT_EXECUTION_CLOSED")
+            rec=pairing.load(root,crypto=link.crypto)
+            require(rec is not None,"RCV_PARENT_PAIRING")
+            pid,sid=rec["pairing_id"],rec["session_id"]
+            pin=contract.read_pin(root,bytes.fromhex(rec["key_hex"]),pid,sid)
+            sha=pin["body"]["contract"]["contract_sha256"]
+            captured=evidence.capture(link.base,version=link.runtime["VERSION"],now=link.now(),
+                read_only=True,crypto=link.crypto,trial_root=root)
+            result=audit_prefix(root,runtime,pairing_id=pid,session_id=sid,
+                contract_sha256=sha,describe=True)
+            require(result["state"]=="PREFIX_VERIFIED_LOCAL_ONLY"
+                and not result["pending"] and result["revoked"] and not result["terminal"],
+                "RCV_PARENT_PREFIX")
+            session=records.RecordIO(root).read(root/cycles.SESSION)
+            baseline=evidence.storage_binding(root,session,sha)
+            require(trials.previous_closed(root,crypto=link.crypto)=="EXECUTION_CLOSED"
+                and pairing.load(root,crypto=link.crypto)==rec
+                and contract.read_pin(root,bytes.fromhex(rec["key_hex"]),pid,sid)==pin,
+                "RCV_PARENT_CHANGED")
+            return dict(schema=1,state="CLOSED_PARENT_LOCAL_ONLY",authority="NOT_ESTABLISHED",
+                checkpoint=result["checkpoint"],lab_issued=session["issued"],lab_expires=session["expires"],
+                storage_binding_sha256=baseline,storage_live_verification="REQUIRED" if baseline is not None else "NOT_BOUND",
+                journal_stopped=result["journal_stopped"],historical_evidence_state=captured[0],
+                peer_verification="REQUIRED",child_eligibility="NOT_ESTABLISHED")
+        first=observe()
+        require(observe()==first,"RCV_PARENT_CHANGED")
+        return first
+    finally:
+        lock.release()
