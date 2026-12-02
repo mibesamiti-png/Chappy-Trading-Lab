@@ -518,6 +518,54 @@ class ContractInterop(unittest.TestCase):
             print("RCV01_REMOTE_SETUP_CLOSURE PASS signed_stop drained common_lock append_only idempotent no_grant",flush=True)
             self.assertEqual(before,{str(x.relative_to(root)):x.read_bytes() for x in root.rglob("*") if x.is_file()})
             print("V2_FRESH_INDEPENDENT_HUB PASS fresh_contract separate_grant stale_peer_refused old_evidence_preserved",flush=True)
+            # Allocate and authenticate the actual new setup-only child,
+            # then repeat the parent audit under the lock for that identity.
+            import runner_rcv01_manifest as manifest
+            owner.hlt_link=fresh
+            path=desk.prepare_setup(owner,approved=True,fresh=True,port=port,crypto=crypto)
+            child_link=desk.DesktopBinding(owner,dict(f.s,VERSION="0.8.62"),now=lambda:105,crypto=crypto)
+            owner.hlt_link=child_link
+            child_rec=pairing.load(path.parent,crypto=crypto)
+            child_link.start(approved=True)
+            try:
+                child_store=Store(FileFixtureVault(base/"hub-child-preview.json"))
+                child_store.change(lambda s:s.setdefault("projects",{}).update(fixture={"root":str(base)}))
+                cp_peer=Pairing(port,child_rec["pairing_id"],child_rec["session_id"],bytes.fromhex(child_rec["key_hex"]))
+                child_client=hub.ControlClient(child_store,cp_peer,transport=client.control_post,
+                    allowed=lambda:True,now=lambda:105)
+                cb=child_client.setup("fixture")
+            finally:
+                child_link.shutdown()
+                child_link.lifecycle._drain.join(timeout=15);child_link.poll()
+            cp=proof["checkpoint"]
+            common=dict(schema=1,committed=cp["committed"],common_prefix_sha256=cp["common_prefix_sha256"])
+            budget=dict(policy="REPORTED_USAGE_STOP",issued=granted["issued"],expires=granted["expires"],
+                mutations_limit=cp["original_mutation_limit"],judgments_limit=10,tokens_limit=30000,
+                reservations_limit=11,mutations_used=cp["committed"],judgments_used=0,reservations_used=0,
+                tokens_used=0,unknown_liability=False)
+            ev=manifest.checkpoint_evidence(cp,common=common,provider_lineage_sha256="3"*64,
+                kernel_sha256="4"*64,storage_binding_sha256=None,budget=budget,schema=2)
+            identity=dict(profile_sha256=wire.PROFILE,pairing_id=child_rec["pairing_id"],
+                session_id=child_rec["session_id"],contract_sha256=cb["contract_sha256"])
+            auth=manifest.child_authorization(ev,identity,consent_sha256="5"*64,issued=105,
+                expires=granted["expires"],now=105,allowances=dict(mutations=2,judgments=1,tokens=100,reservations=1),
+                consumed_parent_ids=frozenset())
+            child_session=dict(granted,session_id=identity["session_id"],issued=105)
+            args=dict(prior_parent=proof,evidence=ev,candidate=auth,child_session=child_session)
+            child_before={x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()}
+            preview=recovery.preview_after_child_setup(child_link,rt,**args)
+            self.assertEqual(preview["state"],"SETUP_CHILD_PREVIEW_ONLY")
+            self.assertEqual(preview["child"],identity)
+            self.assertEqual(preview["preview"]["repeated_question_ticks"],1)
+            self.assertEqual(preview["authority"],"NOT_ESTABLISHED")
+            with self.assertRaisesRegex(ValueError,"RCV_CHILD_PARENT_CHANGED"):
+                recovery.preview_after_child_setup(child_link,rt,**dict(args,prior_parent=dict(proof,lab_expires=0)))
+            with self.assertRaisesRegex(ValueError,"RCV_CHILD_IDENTITY"):
+                recovery.preview_after_child_setup(child_link,rt,**dict(args,candidate=dict(auth,child=dict(identity,session_id="9"*32))))
+            self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
+            self.assertEqual(child_before,{x.relative_to(child_link.root).as_posix():x.read_bytes() for x in child_link.root.rglob("*") if x.is_file()})
+            self.assertEqual(f.computations,0)
+            print("RCV01_ACTUAL_CHILD_REPREVIEW PASS fresh_setup_identity prior_parent unchanged no_grant",flush=True)
 
 
 
