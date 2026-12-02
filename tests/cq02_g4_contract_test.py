@@ -725,15 +725,29 @@ class ContractInterop(unittest.TestCase):
             host=recovery.build_ready_host_fixture(child_link,rt,approved=True,**consent_args)
             with self.assertRaisesRegex(ValueError,"RCV_HOST_ALREADY_ATTEMPTED"):
                 recovery.build_ready_host_fixture(child_link,rt,approved=True,**consent_args)
-            server=host.listener(0)
-            worker=threading.Thread(target=server.serve_forever,daemon=True)
-            worker.start()
+            # Reuse owner lifecycle rather than unreserved raw server.
+            listener=recovery.ReadyListenerFixture(child_link,host)
+            owner_thread=threading.get_ident()
+            original_get=owner.token.get
+            def owner_only_get():
+                self.assertEqual(threading.get_ident(),owner_thread)
+                return original_get()
+            from unittest.mock import patch
+            with patch.object(owner.token,"get",side_effect=owner_only_get):
+                listener.start(approved=True)
+                self.assertTrue(child_link.blocks_update())
+                self.assertTrue(owner.busy and owner.parquet_busy)
+                self.assertEqual(listener.poll(),"ACTIVE")
+                with self.assertRaisesRegex(ValueError,"RCV_LISTENER_BUSY"):
+                    recovery.ReadyListenerFixture(child_link,host).start(approved=True)
+            server=listener.lifecycle._server
             try:
                 def rpc(op,request_id,seq=None,body=None):
                     req=dict(v=2,kind="request",profile_sha256=wire.PROFILE,
                         pairing_id=identity["pairing_id"],session_id=identity["session_id"],
                         request_id=request_id,issued=105,op=op,seq=seq,body=body or {})
-                    raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
+                    with patch.object(owner.token,"get",side_effect=owner_only_get):
+                        raw=client.loopback_post(server.server_port,wire.sign(req,"request",key=cp_peer.key))
                     return req,client.validate_response(raw,cp_peer.key,req)
                 req,q=rpc("tick","a"*32,1,{"response":None})
                 self.assertEqual(q["state"],"NEED_DECISION")
@@ -748,7 +762,12 @@ class ContractInterop(unittest.TestCase):
                     wire.PROFILE,contract_sha256=identity["contract_sha256"]))
                 self.assertTrue((child_link.root/cycles.REVOKED).exists())
             finally:
-                server.shutdown();server.server_close();worker.join(timeout=10)
+                listener.stop()
+                self.assertTrue(child_link.blocks_update())
+                listener.lifecycle._drain.join(timeout=15)
+                self.assertEqual(listener.poll(),"DRAINED")
+            self.assertFalse(child_link.blocks_update())
+            self.assertFalse(owner.busy or owner.parquet_busy)
             self.assertFalse(child_link.execution_allowed())
             self.assertIsNone(child_link.host)
             self.assertFalse((child_link.root/desk.EXECUTION_CONSENT).exists())
@@ -756,6 +775,7 @@ class ContractInterop(unittest.TestCase):
             self.assertEqual(after,{str(x.relative_to(new_root)):x.read_bytes() for x in new_root.rglob("*") if x.is_file()})
             self.assertEqual(f.computations,0)
             print("RCV01_READY_HOST_FIXTURE PASS signed loopback two ticks receipt stop no desktop grant",flush=True)
+            print("RCV01_READY_LISTENER_FIXTURE PASS owner-only auth sampling busy update gate through drain",flush=True)
 
 
 

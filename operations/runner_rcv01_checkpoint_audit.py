@@ -1210,6 +1210,7 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
         require(rec is not None,"RCV_HOST_PAIRING")
         key=bytes.fromhex(rec["key_hex"])
         child=manifest.identity(candidate["child"])
+        link.sample_auth() # trusted owner thread only
         token=owner.saved_token
         def pin():
             require(pairing.load(root,crypto=link.crypto)==rec
@@ -1229,7 +1230,7 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
         def local_binding():
             return (owner.hlt_link is link and trials.current_root(link.base)==root
                 and not owner.closing and bool(token) and owner.saved_token==token
-                and owner.token.get().strip()==token
+                and link.auth_valid
                 and not getattr(owner,"hlt_v2_queue_pending",False)
                 and _read(root/desktop.SETUP_CONSENT)==setup==desktop.setup_record(rec,token)
                 and _read(root/desktop.SETUP_CLAIM)==dict(schema=2,
@@ -1299,9 +1300,89 @@ def build_ready_host_fixture(link,runtime,*,evidence,candidate,child_session,cha
             return {k:saved[k] for k in ("state","reason","completed_cycles")}
         mutation_lock=threading.Lock()
         require(live(),"RCV_HOST_INACTIVE")
-        return Host(root=root,key=key,pairing=child["pairing_id"],session=child_session,
+        host=Host(root=root,key=key,pairing=child["pairing_id"],session=child_session,
             runtime=runtime,now=link.now,pin=pin,authorized=live,can_read=live,
             snapshot=io.snapshot,transition=transition,mutation_lock=mutation_lock,cancel=cancel,
             revoke=revoke,public_status=public_status,app_version=link.runtime["VERSION"],
             fixed_result_bound=runtime["pilot_expected"](),fixture_ephemeral=True)
+        host._rcv_fixture_link=link
+        host._rcv_fixture_lifecycle_started=False
+        return host
     finally:lock.release()
+
+class ReadyListenerFixture:
+    """Owner-thread adapter for the existing finite listener lifecycle.
+
+    Disposable only: no installed GUI path, grant, automatic restoration,
+    reattach or ordinary desktop poll while reserved. The caller uses this
+    adapter's poll on the owner thread and drains on exit. A failed drain
+    deliberately keeps the existing busy/update gate reserved.
+    """
+    def __init__(self,link,host):
+        self.link=link
+        self.host=host
+        self.lifecycle=None
+        self.started=False
+        self.released=False
+
+    def start(self,*,approved=False,port=0):
+        from runner_hlt_lifecycle import ListenerLifecycle
+        link=self.link;owner=link.owner
+        require(approved is True,"RCV_LISTENER_APPROVAL")
+        lock=owner.runner_execution_lock
+        require(lock.acquire(blocking=False),"RCV_CHILD_BUSY")
+        try:
+            require(not self.started and not getattr(self.host,"_rcv_fixture_lifecycle_started",True)
+                and getattr(self.host,"_rcv_fixture_link",None) is link
+                and owner.hlt_link is link and link.idle() and not link.blocks_update()
+                and link.lifecycle is not None and link.lifecycle.drained()
+                and not link.reserved and not getattr(owner,"hlt_v2_queue_pending",False),
+                "RCV_LISTENER_BUSY")
+            link.sample_auth()
+            require(self.host._args["authorized"]() is True,"RCV_HOST_INACTIVE")
+            self.started=True
+            self.host._rcv_fixture_lifecycle_started=True
+            self.lifecycle=ListenerLifecycle(self.host,port)
+            link.lifecycle=self.lifecycle
+            # Existing owner reservation protects all normal writer paths;
+            # no legacy execution consent or desktop Host is created.
+            link.reserved=True
+            owner.busy=owner.parquet_busy=True
+            try:
+                owner.buttons()
+                self.lifecycle.start()
+            except BaseException:
+                self.host._args["cancel"].set()
+                # Ambiguous startup must retain the gate; explicit drain or
+                # review is required. No restart or new grant.
+                if self.lifecycle.blocks_update():
+                    self.lifecycle.begin_drain()
+                raise
+        finally:lock.release()
+
+    def stop(self):
+        require(self.started and self.lifecycle is not None,"RCV_LISTENER_NOT_STARTED")
+        self.host._args["cancel"].set()
+        self.lifecycle.begin_drain()
+
+    def poll(self):
+        """Only owner thread may sample UI; never HTTP worker."""
+        require(self.started and self.lifecycle is not None,"RCV_LISTENER_NOT_STARTED")
+        if self.released:return "DRAINED"
+        link=self.link;owner=link.owner
+        link.sample_auth()
+        if not self.lifecycle.drained():
+            if self.host._args["authorized"]() is not True:self.stop()
+            return "DRAINING" if self.host._args["cancel"].is_set() else "ACTIVE"
+        lock=owner.runner_execution_lock
+        if not lock.acquire(blocking=False):return "DRAINING"
+        try:
+            require(owner.hlt_link is link and link.lifecycle is self.lifecycle
+                and link.reserved and self.lifecycle.drained(),"RCV_LISTENER_CHANGED")
+            self.host._args["cancel"].set()
+            link.reserved=False
+            owner.busy=owner.parquet_busy=False
+            self.released=True
+            owner.buttons()
+            return "DRAINED"
+        finally:lock.release()
