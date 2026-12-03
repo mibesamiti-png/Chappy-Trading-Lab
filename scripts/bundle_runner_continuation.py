@@ -89,7 +89,7 @@ def unsigned_d3_review_source():
         "        report.update(store='PASS',artifacts=result['artifact_count'],",
         "        cutover=store.cutover_status(parent/'research_store.sqlite')\n"
         "        if (cutover.get('phase') not in ('NONE','PREPARED','REQUESTED','FENCED_LOCKED')\n"
-        "                or any(cutover.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED'))):\n"
+        "                or any(cutover.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED')))):\n"
         "            raise ValueError('D3_READINESS_CUTOVER')\n"
         "        report.update(cutover_phase=cutover['phase'],store='PASS',artifacts=result['artifact_count'],")
     before = replace_once(before,
