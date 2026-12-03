@@ -783,8 +783,19 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(old_db.read_bytes(), old_bytes)
         self.assertFalse((old_root / dual.scope["DUAL_JOURNAL"]).exists())
         before = dest.read_bytes()
-        readiness("FENCED_LOCKED")
+        with patch.object(store, "cutover_status", side_effect=AssertionError("second store snapshot")) as second, \
+             patch.object(store.sqlite3, "connect", wraps=store.sqlite3.connect) as connect:
+            report = readiness("FENCED_LOCKED")
+        second.assert_not_called()
+        store_opens = [args for args in connect.call_args_list
+                       if args.args and str(args.args[0]).startswith(dest.as_uri())]
+        self.assertEqual(len(store_opens), 1)
+        self.assertEqual(store_opens[0].args[0], dest.as_uri() + "?mode=ro")
+        self.assertEqual(report["artifacts"], original["artifact_count"])
+        self.assertEqual(report["completed_revisions"], original["completion_total"])
+        self.assertNotIn("cutover_phase", store.inspect_store(dest))
         self.assertEqual(dest.read_bytes(), before)
+        print("D3_ONE_READINESS_SNAPSHOT PASS counts and phase from one read-only store connection", flush=True)
         # A checksummed but unrelated local fence must never be advertised
         # to the operator as FENCED_LOCKED. Keep all paths sealed even
         # when the store and the remote mock otherwise look healthy.
