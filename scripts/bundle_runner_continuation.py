@@ -34,6 +34,16 @@ NAMES = ('runner_job_plan', 'runner_job_controller', 'runner_job_windows', 'runn
 def block():
     sources = {name: (ROOT / 'operations' / (name + '.py')).read_text(encoding='utf-8')
                for name in NAMES}
+    offline_adapter = ROOT / 'operations/runner_synthetic_offline_cycles.py'
+    offline_worker = ROOT / 'operations/runner_offline_installed.py'
+    if offline_adapter.exists() or offline_worker.exists():
+        if not (offline_adapter.is_file() and offline_worker.is_file()):
+            raise ValueError('INSTALLED_OFFLINE_CLOSURE')
+        from bundle_installed_offline_lab import bundled_offline_sources
+        overlay = bundled_offline_sources(ROOT)
+        if set(sources) & set(overlay):
+            raise ValueError('INSTALLED_OFFLINE_MODULE_COLLISION')
+        sources.update(overlay)
     return START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END
 
 
@@ -54,6 +64,16 @@ def main():
     if args.check:
         if raw != updated:
             raise SystemExit('Runner continuation bundle differs from reviewed source')
+        if (ROOT / 'operations/runner_offline_installed.py').exists():
+            required = (
+                "if __name__ == '__main__' and sys.argv[1:2] == ['--offline-lab-json']:",
+                "sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))",
+                "worker = continuation_modules()['runner_offline_installed']",
+                "raise SystemExit(worker.cli(sys.argv[2:], globals()))",
+                "and sys.argv[1:2] != ['--offline-lab-json']:",
+            )
+            if any(raw.count(anchor) != 1 for anchor in required):
+                raise SystemExit('Installed offline worker dispatch differs from reviewed entry')
         print('Reviewed continuation modules match the signed desktop bundle')
         return
     source.write_bytes(updated.encode('utf-8'))
