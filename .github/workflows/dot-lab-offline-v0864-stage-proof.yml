@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 63c60905a77aaca8deb4891bc9bf6ea8d16c695c
+          ref: 5383769f5917210e62d5ff1ebb96bb8520c1edbe
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -30,8 +30,8 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git",*args])
 
-          assert git("rev-parse","HEAD").decode().strip() == "63c60905a77aaca8deb4891bc9bf6ea8d16c695c"
-          assert git("rev-parse","HEAD^{tree}").decode().strip() == "036acc16d44404250102672352e28fedad191ab0"
+          assert git("rev-parse","HEAD").decode().strip() == "5383769f5917210e62d5ff1ebb96bb8520c1edbe"
+          assert git("rev-parse","HEAD^{tree}").decode().strip() == "2394ea2db812974f31ba6be1220abf157ef97e7e"
           raw = git("show","HEAD:operations/runner_release.json")
           assert hashlib.sha256(raw).hexdigest() == "1af8d6177a0884da5ffc49163e07bd216eb87589fb39b53761a233dad9801e1a"
           manifest = json.loads(raw)
