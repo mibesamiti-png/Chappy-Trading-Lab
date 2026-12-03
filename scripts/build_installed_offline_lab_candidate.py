@@ -106,7 +106,7 @@ def payload():
         "        worker = continuation_modules()['runner_offline_installed']\n"
         "        raise SystemExit(worker.cli(sys.argv[2:], globals()))\n"
         "    session = "))
-    after = unique_replace(after, "    for name,source in CONTINUATION_SOURCES.items():\n", (
+    before = unique_replace(before, "    for name,source in CONTINUATION_SOURCES.items():\n", (
         "    for name,source in CONTINUATION_SOURCES.items():\n"
         "        if name in ('runner_synthetic_offline_cycles','runner_offline_review_engine','runner_offline_installed') and sys.argv[1:2] != ['--offline-lab-json']:\n"
         "            continue\n"))
