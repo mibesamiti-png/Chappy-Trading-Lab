@@ -126,9 +126,27 @@ class HltHttpTests(unittest.TestCase):
                        {'headers':{'Expect':'100-continue'}},
                        {'method':'GET'}):
             with self.subTest(kwargs=kwargs):
-                status,kind,data=self.post(raw,**kwargs)
-                self.assertGreaterEqual(status,400)
-                self.assertEqual((kind,data),('text/plain',b'REFUSED'))
+                # The rejected chunked header is sufficient to refuse before
+                # reading a body. Sending only headers avoids the Windows TCP
+                # reset race when a server closes with unread request bytes.
+                if kwargs=={'headers':{'Transfer-Encoding':'chunked'}}:
+                    status,kind,data=self.post(b'',**kwargs)
+                    self.assertEqual((status,kind,data),(400,'text/plain',b'REFUSED'))
+                    # Also retain the original malformed body-bearing request.
+                    # Only the documented Windows unread-body reset is allowed;
+                    # verify no dispatch/mutation occurred even on that path.
+                    try:
+                        status,kind,data=self.post(raw,**kwargs)
+                    except (ConnectionAbortedError,ConnectionResetError) as exc:
+                        if os.name!='nt' or exc.winerror not in (10053,10054):raise
+                    else:
+                        self.assertEqual((status,kind,data),(400,'text/plain',b'REFUSED'))
+                    self.assertEqual(self.calls,[])
+                    self.assertEqual(journal.status(self.root,self.pair,self.session)['next_seq'],1)
+                else:
+                    status,kind,data=self.post(raw,**kwargs)
+                    self.assertGreaterEqual(status,400)
+                    self.assertEqual((kind,data),('text/plain',b'REFUSED'))
         obj=json.loads(raw);obj['mac']='0'*64
         self.assertEqual(self.post(wire.canonical(obj))[0],400)
         try:
