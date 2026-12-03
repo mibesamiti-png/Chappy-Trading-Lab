@@ -75,6 +75,27 @@ def unsigned_d3_review_source():
 
 
 ''' + anchor, 1)
+    # Surface the persisted local phase in the existing startup/status
+    # report. This is read-only, not a fresh remote fence observation.
+    def replace_once(raw, old, new):
+        if raw.count(old) != 1:
+            raise ValueError("D3_REVIEW_READINESS_ANCHOR")
+        return raw.replace(old, new, 1)
+    before = replace_once(before,
+        "'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',",
+        "'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',\n"
+        "            'cutover_phase':'UNVERIFIED',")
+    before = replace_once(before,
+        "        report.update(store='PASS',artifacts=result['artifact_count'],",
+        "        cutover=store.cutover_status(parent/'research_store.sqlite')\n"
+        "        if (cutover.get('phase') not in ('NONE','PREPARED','REQUESTED','FENCED_LOCKED')\n"
+        "                or any(cutover.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED'))):\n"
+        "            raise ValueError('D3_READINESS_CUTOVER')\n"
+        "        report.update(cutover_phase=cutover['phase'],store='PASS',artifacts=result['artifact_count'],")
+    before = replace_once(before,
+        "            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')",
+        "            ' / 権限移行（保存記録のみ） '+report['cutover_phase']+\n"
+        "            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')")
     candidate = before + START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END + after
     compile(candidate, '<unsigned-d3-review>', 'exec')
     return candidate
