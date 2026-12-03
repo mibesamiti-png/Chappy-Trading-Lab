@@ -54,7 +54,22 @@ def unsigned_d3_review_source():
            '    if ("table",TERMINAL_SCHEMA)')
     if store.count(old) != 1:
         raise ValueError("D3_REVIEW_PATCH_ANCHOR")
-    sources['runner_research_store'] = store.replace(old, new, 1)
+    store = store.replace(old, new, 1)
+    # Optional readiness phase must be read from the same transaction as
+    # the baseline and counts. Keep the existing store inspection contract.
+    inspect_anchor = 'def inspect_store(path, *, verify_artifacts=False):'
+    return_anchor = '            return _readback(db,verify_artifacts)'
+    if store.count(inspect_anchor) != 1 or store.count(return_anchor) != 1:
+        raise ValueError("D3_REVIEW_SNAPSHOT_ANCHOR")
+    store = store.replace(inspect_anchor,
+        'def inspect_store(path, *, verify_artifacts=False, include_cutover_phase=False):', 1)
+    store = store.replace(return_anchor,
+        '            report = _readback(db,verify_artifacts)\n'
+        '            if include_cutover_phase:\n'
+        '                cutover = _cutover_read(db)\n'
+        '                report["cutover_phase"] = cutover["phase"] if cutover else "NONE"\n'
+        '            return report', 1)
+    sources['runner_research_store'] = store
     # Reuse the deployed fixed-endpoint transport. This internal review
     # entry is not a GUI command or a production authorization source.
     anchor = 'def dual_owned(obj,owner,deadline,claim_pr=DUAL_PR):'
@@ -86,12 +101,14 @@ def unsigned_d3_review_source():
         "'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',\n"
         "            'cutover_phase':'UNVERIFIED','store_blocker':'UNVERIFIED',")
     before = replace_once(before,
+        "        result=store.inspect_store(parent/'research_store.sqlite')",
+        "        result=store.inspect_store(parent/'research_store.sqlite',include_cutover_phase=True)")
+    before = replace_once(before,
         "        report.update(store='PASS',artifacts=result['artifact_count'],",
-        "        cutover=store.cutover_status(parent/'research_store.sqlite')\n"
-        "        if (cutover.get('phase') not in ('NONE','PREPARED','REQUESTED','FENCED_LOCKED')\n"
-        "                or any(cutover.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED')))):\n"
+        "        if (result.get('cutover_phase') not in ('NONE','PREPARED','REQUESTED','FENCED_LOCKED')\n"
+        "                or any(result.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED')))):\n"
         "            raise ValueError('D3_READINESS_CUTOVER')\n"
-        "        report.update(cutover_phase=cutover['phase'],store='PASS',store_blocker='NONE',artifacts=result['artifact_count'],")
+        "        report.update(cutover_phase=result['cutover_phase'],store='PASS',store_blocker='NONE',artifacts=result['artifact_count'],")
     # Classify only recognised local failures; never render exception text,
     # absolute paths, archived identities or digests in readiness output.
     before = replace_once(before,
