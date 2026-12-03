@@ -114,14 +114,14 @@ def run(args, g):
         if paused and _read(pause) != identity:
             raise ValueError("OFFLINE_LAB_PAUSE_CHANGED")
         revoked = os.path.lexists(root / offline.REVOKED)
-        expired = clock() >= session["expires"]
+        expired = not (session["issued"] <= clock() < session["expires"])
         terminal = None
         if os.path.lexists(root / offline.TERMINAL):
             terminal = _read(root / offline.TERMINAL)["state"]
         if args.action == "pause" and not (paused or revoked or terminal or expired):
             _once(pause, identity)
             paused = True
-        elif args.action == "revoke":
+        elif args.action == "revoke" and terminal is None:
             offline.revoke(root, execution_lock=guard)
             revoked = True
         elif args.action == "resume":
@@ -150,9 +150,10 @@ def run(args, g):
                     break
             else:
                 raise ValueError("OFFLINE_LAB_TRANSITION_BOUND")
-            expired = clock() >= session["expires"]
+            expired = not (session["issued"] <= clock() < session["expires"])
         snapshot = offline.status(root, execution_lock=guard)
-        state = ("STOPPED" if revoked or expired else terminal or ("PAUSED" if paused else "READY"))
+        # Expiry/revocation prevents new execution, not historical evidence readback.
+        state = terminal or ("STOPPED" if revoked or expired else "PAUSED" if paused else "READY")
         proof = dict(session_id=args.trial_id, max_cycles=snapshot["max_cycles"], analysis=[])
         prefixes = []
         for n in range(1, snapshot["completed_cycles"] + 1):
