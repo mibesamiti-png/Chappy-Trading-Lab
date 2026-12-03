@@ -1,0 +1,28 @@
+name: Lab installed offline Git payload candidate
+on:
+  push:
+    branches: [dot/installed-offline-lab-20261203]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify isolated generated six-file payload
+        run: python -m unittest discover -s tests -p test_installed_offline_lab_candidate.py -v
+      - name: Verify legacy signed bundle and exact-two path
+        run: |
+          python scripts/bundle_runner_continuation.py --check
+          python -m unittest discover -s tests -p test_runner_zip_synthetic_cycles.py -v
