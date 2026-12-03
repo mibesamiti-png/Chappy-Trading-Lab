@@ -1,0 +1,27 @@
+name: Offline synthetic cycle limit review
+on:
+  push:
+    branches: [dot/offline-cycle-limit-20261203]
+permissions:
+  contents: read
+jobs:
+  offline-cycle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test isolated offline synthetic 1 to 5 cycle selection
+        run: python -m unittest discover -s tests -p test_runner_zip_synthetic_offline_cycles.py -v
+      - name: Verify legacy and HLT stay on two cycles
+        run: python -m unittest discover -s tests -p test_runner_zip_synthetic_cycles.py -v
+      - name: Verify signed continuation bundle remains unchanged
+        run: python scripts/bundle_runner_continuation.py --check
