@@ -187,7 +187,14 @@ def tick(root, runtime, *, now, authorized, execution_lock, response=None):
     with execution_lock:
         root = _directory(root)
         session = _session(root)
-        _projection(root, session)
+        progress = _projection(root, session)
+        if response is not None:
+            if os.path.lexists(root / TERMINAL) or progress["remaining_cycles"] == 0:
+                raise ValueError("OFFLINE_CYCLE_BUDGET_EXHAUSTED")
+            if (type(response) is not dict or set(response) != {"cycle", "stage", "request_sha256", "payload"}
+                    or type(response["cycle"]) is not int
+                    or response["cycle"] != progress["completed_cycles"] + 1):
+                raise ValueError("OFFLINE_CYCLE_RESPONSE")
         out = _candidate_engine()["tick"](
             root, session, runtime, now=now, authorized=authorized,
             execution_lock=nullcontext(), response=response)
