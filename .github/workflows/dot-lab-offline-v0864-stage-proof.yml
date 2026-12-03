@@ -1,0 +1,89 @@
+name: Lab v0.8.64 exact staging proof
+on:
+  push:
+    branches: [dot/lab-offline-v0864-stage-proof-20261203]
+permissions:
+  contents: read
+jobs:
+  exact-stage:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 63c60905a77aaca8deb4891bc9bf6ea8d16c695c
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact tree, all six payload hashes, and actual isolated candidate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib,json,os,subprocess,sys,tempfile
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git",*args])
+
+          assert git("rev-parse","HEAD").decode().strip() == "63c60905a77aaca8deb4891bc9bf6ea8d16c695c"
+          assert git("rev-parse","HEAD^{tree}").decode().strip() == "036acc16d44404250102672352e28fedad191ab0"
+          raw = git("show","HEAD:operations/runner_release.json")
+          assert hashlib.sha256(raw).hexdigest() == "1af8d6177a0884da5ffc49163e07bd216eb87589fb39b53761a233dad9801e1a"
+          manifest = json.loads(raw)
+          assert manifest["version"] == "0.8.64" and manifest["scope"] == "SYNTHETIC_ONLY"
+          assert set(manifest["files"]) == {"START_GUI.pyw","app_version.py","api_bridge.py",
+                                           "desktop.py","synthetic_mailbox.py","vault.py"}
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp).resolve()
+              dist=root/"release"; dist.mkdir()
+              data=root/"appdata"; data.mkdir()
+              for name, digest in manifest["files"].items():
+                  raw=git("show","HEAD:operations/runner_dist/"+name)
+                  assert hashlib.sha256(raw).hexdigest() == digest
+                  (dist/name).write_bytes(raw)
+              env=dict(os.environ,LOCALAPPDATA=str(data))
+              def call(op,*extra):
+                  args=[sys.executable,"-I","-B",str(dist/"START_GUI.pyw"),"--offline-lab-json",
+                        op,"--trial-id","a"*32,*extra]
+                  q=subprocess.run(args,cwd=root,env=env,text=True,capture_output=True,timeout=20)
+                  assert q.returncode==0, q.stderr
+                  out=json.loads(q.stdout)
+                  assert out["provider"]=="NONE" and out["research_access"]==out["holdout"]=="LOCKED"
+                  return out
+              assert call("start","--max-cycles","5")["max_cycles"] == 5
+              first=call("tick"); second=call("tick")
+              paused=call("pause")
+              assert paused["state"]=="PAUSED" and paused["completed_cycles"]==2
+              assert call("tick")==paused==call("status")
+              assert call("resume")["cycle_prefix_sha256"]==second["cycle_prefix_sha256"]
+              for n in (3,4,5):
+                  out=call("tick")
+                  assert out["completed_cycles"]==n and out["fixed_computations"]==1
+              assert out["state"]=="COMPLETE" and out["remaining_cycles"]==0
+              assert out["cycle_prefix_sha256"][:1]==first["cycle_prefix_sha256"]
+              assert call("status")==out
+          print("LAB_RELEASE_STAGE_EXACT PASS pinned tree six blobs five artificial cycles pause reopen")
+          PY
+      - name: Existing canonical bundle and manifest checks
+        run: |
+          python scripts/bundle_runner_continuation.py --check
+          python tests/verify_runner_zip_manifest.py
+      - name: Existing synthetic registration regression
+        run: python -m unittest discover -s tests -p "test_runner_zip_*.py" -v
+      - name: Existing migration regression
+        run: python -m unittest discover -s tests -p test_runner_migration_preflight.py -v
+      - name: Existing artificial Parquet checks
+        run: python -m unittest discover -s tests -p test_runner_parquet_probe.py -v
+      - name: Existing artificial OHLCV regression
+        run: python -m unittest discover -s tests -p test_runner_market_selection.py -v
+      - name: Existing actual Tk tests (Windows)
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s tests -p test_runner_layout.py -v
+      - name: Existing actual Tk tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest discover -s tests -p test_runner_layout.py -v
