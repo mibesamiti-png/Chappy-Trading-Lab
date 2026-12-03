@@ -306,7 +306,7 @@ class ContractInterop(unittest.TestCase):
         repo=Path(__file__).resolve().parents[1]
         spec=importlib.util.spec_from_file_location("rcv_modal_lifecycle",repo/"scripts/bundle_runner_continuation.py")
         bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
-        tree=ast.parse(bundler.unsigned_rcv01_review_source())
+        tree=ast.parse(bundler.unsigned_product_review_source())
         cls=next(n for n in tree.body if isinstance(n,ast.ClassDef)
             and any(isinstance(m,ast.FunctionDef) and m.name=="hlt_recovery_review_confirm" for m in n.body))
         names={"update_tick","stop","close"}
@@ -680,7 +680,7 @@ class ContractInterop(unittest.TestCase):
                 repo=Path(__file__).resolve().parents[1]
                 spec=importlib.util.spec_from_file_location("rcv_bundle_controller",repo/"scripts/bundle_runner_continuation.py")
                 bundler=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundler)
-                tree=ast.parse(bundler.unsigned_rcv01_review_source())
+                tree=ast.parse(bundler.unsigned_product_review_source())
                 nodes=[n for n in tree.body if
                     (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules")
                     or (isinstance(n,ast.Assign) and any(isinstance(x,ast.Name)
@@ -1021,7 +1021,7 @@ class ContractInterop(unittest.TestCase):
             signed_path=repo_root/"operations/runner_dist/START_GUI.pyw"
             manifest_path=repo_root/"operations/runner_release.json"
             signed_before=(signed_path.read_bytes(),manifest_path.read_bytes())
-            tree=ast.parse(bundler.unsigned_rcv01_review_source())
+            tree=ast.parse(bundler.unsigned_product_review_source())
             nodes=[n for n in tree.body if
                 (isinstance(n,ast.FunctionDef) and n.name=="continuation_modules")
                 or (isinstance(n,ast.Assign) and any(isinstance(x,ast.Name)

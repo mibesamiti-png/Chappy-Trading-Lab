@@ -144,7 +144,7 @@ def main():
         bundler = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bundler)
         candidate = dist / "RCV01_REVIEW.pyw"
-        candidate.write_text(bundler.unsigned_rcv01_review_source(), encoding="utf-8")
+        candidate.write_text(bundler.unsigned_product_review_source(), encoding="utf-8")
         candidate_ns = runpy.run_path(str(candidate), run_name="rcv01_unsigned_gui_smoke")
         assert candidate_ns["VERSION"] == manifest["version"]
         # A retained malformed proposal is not authority. Its presence must

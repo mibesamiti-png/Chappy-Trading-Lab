@@ -345,3 +345,90 @@ def prepare_setup(owner,*,approved=False,''')
     candidate=before+START+'CONTINUATION_SOURCES = '+repr(sources)+'\n'+END+after
     compile(candidate,'<unsigned-rcv01-review>','exec')
     return candidate
+
+
+def unsigned_d3_review_source():
+    """Review-only D3 binding repair; leave signed distribution untouched."""
+    source = ROOT / 'operations/runner_dist/START_GUI.pyw'
+    raw = source.read_text(encoding='utf-8')
+    before, tail = raw.split(START, 1)
+    existing, after = tail.split(END, 1)
+    if START + existing + END != block():
+        raise ValueError("D3_REVIEW_SIGNED_BASELINE_MISMATCH")
+    sources = {name: (ROOT / 'operations' / (name + '.py')).read_text(encoding='utf-8')
+               for name in NAMES}
+    return _apply_d3_review(before, after, sources)
+
+
+def _apply_d3_review(before, after, sources):
+    sources = dict(sources)
+    store = sources['runner_research_store']
+    old = '        _cutover_read(db)\n    if ("table",TERMINAL_SCHEMA)'
+    new = ('        cutover = _cutover_read(db)\n'
+           '        p._require(cutover["baseline"] == _baseline_binding(db), "LAB_CUTOVER_BASELINE_CHANGED")\n'
+           '    if ("table",TERMINAL_SCHEMA)')
+    if store.count(old) != 1:
+        raise ValueError("D3_REVIEW_PATCH_ANCHOR")
+    sources['runner_research_store'] = store.replace(old, new, 1)
+    # Reuse the deployed fixed-endpoint transport. This internal review
+    # entry is not a GUI command or a production authorization source.
+    anchor = 'def dual_owned(obj,owner,deadline,claim_pr=DUAL_PR):'
+    if before.count(anchor) != 1:
+        raise ValueError("D3_REVIEW_TRANSPORT_ANCHOR")
+    before = before.replace(anchor, '''def d3_review_cutover_transport(parent, store, *, api, authorized, retired,
+                                approved=False, reconcile_only=False):
+    if approved is not True or type(reconcile_only) is not bool:
+        raise ValueError("D3_REVIEW_APPROVAL_REQUIRED")
+    path = local_folder(str(parent)) / "research_store.sqlite"
+    observe = lambda: dual_remote_lease(api)
+    if reconcile_only:
+        return store.reconcile_fence(path, observe=observe,
+            authorized=authorized, retired=retired)
+    return store.fence_once(path, observe=observe,
+        compare_and_swap=lambda sha, record: dual_remote_write(api, sha, record),
+        authorized=authorized, retired=retired)
+
+
+''' + anchor, 1)
+    # Surface the persisted local phase in the existing startup/status
+    # report. This is read-only, not a fresh remote fence observation.
+    def replace_once(raw, old, new):
+        if raw.count(old) != 1:
+            raise ValueError("D3_REVIEW_READINESS_ANCHOR")
+        return raw.replace(old, new, 1)
+    before = replace_once(before,
+        "'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',",
+        "'input_metadata':'UNVERIFIED','base_dependencies':'UNVERIFIED',\n"
+        "            'cutover_phase':'UNVERIFIED',")
+    before = replace_once(before,
+        "        report.update(store='PASS',artifacts=result['artifact_count'],",
+        "        cutover=store.cutover_status(parent/'research_store.sqlite')\n"
+        "        if (cutover.get('phase') not in ('NONE','PREPARED','REQUESTED','FENCED_LOCKED')\n"
+        "                or any(cutover.get(k)!=v for k,v in (('authority','NONE'),('execution','LOCKED'),('holdout','LOCKED')))):\n"
+        "            raise ValueError('D3_READINESS_CUTOVER')\n"
+        "        report.update(cutover_phase=cutover['phase'],store='PASS',artifacts=result['artifact_count'],")
+    before = replace_once(before,
+        "            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')",
+        "            ' / 権限移行（保存記録のみ） '+report['cutover_phase']+\n"
+        "            ' / このLabの旧経路停止・旧Work停止未確認・実行権なし・研究2026ロック中')")
+    candidate = before + START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END + after
+    compile(candidate, '<unsigned-d3-review>', 'exec')
+    return candidate
+
+def unsigned_product_review_source():
+    """Compose the independently reviewed RCV and D3 patches.
+    Only the RCV generator's trusted in-memory output is accepted.
+    This is not a release or installation artifact.
+    """
+    import ast
+    raw = unsigned_rcv01_review_source()
+    before, tail = raw.split(START, 1)
+    existing, after = tail.split(END, 1)
+    prefix = 'CONTINUATION_SOURCES = '
+    if not existing.startswith(prefix):
+        raise ValueError("PRODUCT_REVIEW_BUNDLE")
+    sources = ast.literal_eval(existing[len(prefix):].strip())
+    expected = set(NAMES) | {'runner_rcv01_manifest', 'runner_rcv01_checkpoint_audit'}
+    if type(sources) is not dict or set(sources) != expected or any(type(v) is not str for v in sources.values()):
+        raise ValueError("PRODUCT_REVIEW_MODULES")
+    return _apply_d3_review(before, after, sources)
