@@ -1,0 +1,39 @@
+name: Lab D7 terminal lifecycle proof
+on:
+  push:
+    branches: [dot/lab-d7-terminal-proof-20261203]
+permissions:
+  contents: read
+jobs:
+  terminal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 59428f612a1a8c96f8535ca47088192fdf72867d
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact isolated candidate and canonical build
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 59428f612a1a8c96f8535ca47088192fdf72867d
+          test "$(git rev-parse HEAD^{tree})" = 48a316f91d09bfb99acc52e45b238de5ccc7d538
+          python scripts/bundle_runner_continuation.py --check
+          python tests/verify_runner_zip_manifest.py
+      - name: Actual installed worker history and clock guards
+        run: python -m unittest discover -s tests -p test_offline_installed_terminal_lifecycle.py -v
+      - name: Existing synthetic Runner and HLT regressions
+        run: python -m unittest discover -s tests -p "test_runner_zip_*.py" -v
+      - name: Actual legacy and readiness GUI Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest discover -s tests -p test_runner_layout.py -v
+      - name: Actual legacy and readiness GUI Windows
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s tests -p test_runner_layout.py -v
