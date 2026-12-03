@@ -607,6 +607,236 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(calls,["a"*40])
         self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
 
+    def test_d3_revocation_after_durable_request_prevents_cas_and_retry(self):
+        import runner_research_store as store
+
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        baseline = store.import_pair(self.path, outputs, dest, approved=True,
+                                     approved_artifacts=list(data))
+        legacy = dict(schema_version=1, status="idle", owner=None,
+                      task_ids=[], expires_utc=None)
+        retired = lambda digest: digest == "e" * 64
+        store.prepare_cutover(dest, cutover_id="c" * 32, legacy_blob="a" * 40,
+                              legacy=legacy, retirement_digest="e" * 64,
+                              authorized=lambda: True, retired=retired)
+
+        observed_phases = []
+        def revoke_after_durable_request():
+            # The public status reader opens its own connection. It can
+            # see REQUESTED only after the writer made the intent durable.
+            phase = store.cutover_status(dest)["phase"]
+            observed_phases.append(phase)
+            return phase == "PREPARED"
+
+        observe = lambda: ("a" * 40, legacy)
+        cas = unittest.mock.Mock(side_effect=AssertionError("CAS must not run"))
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_CONSENT"):
+            store.fence_once(dest, observe=observe, compare_and_swap=cas,
+                             authorized=revoke_after_durable_request, retired=retired)
+        self.assertIn("PREPARED", observed_phases)
+        self.assertEqual(observed_phases[-1], "REQUESTED")
+        requested = dest.read_bytes()
+
+        # Even restored consent cannot retry an ambiguous durable intent.
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_NO_RETRY"):
+            store.fence_once(dest, observe=observe, compare_and_swap=cas,
+                             authorized=lambda: True, retired=retired)
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_UNCERTAIN"):
+            store.reconcile_fence(dest, observe=observe,
+                                  authorized=lambda: True, retired=retired)
+        cas.assert_not_called()
+        self.assertEqual(store.cutover_status(dest), dict(phase="REQUESTED",
+            authority="NONE", execution="LOCKED", holdout="LOCKED"))
+        self.assertEqual(store.inspect_store(dest, verify_artifacts=True), baseline)
+        self.assertEqual(dest.read_bytes(), requested)
+        print("D3_REVOKE_BEFORE_CAS PASS durable request kept, no write or retry", flush=True)
+
+    def test_d3_unsigned_cutover_readback_refuses_foreign_baseline(self):
+        import ast
+        import types
+        import bundle_runner_continuation as bundler
+        import runner_research_store as released
+        tree = ast.parse(bundler.unsigned_d3_review_source())
+        node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(x, ast.Name) and x.id == "CONTINUATION_SOURCES"
+                            for x in n.targets))
+        sources = ast.literal_eval(node.value)
+        candidate = types.ModuleType("d3_review_store")
+        exec(compile(sources["runner_research_store"], "<d3-review-store>", "exec"),
+             candidate.__dict__)
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        original = released.import_pair(self.path, outputs, dest, approved=True,
+                                        approved_artifacts=list(data))
+        legacy = dict(schema_version=1, status="idle", owner=None, task_ids=[], expires_utc=None)
+        allow = lambda: True
+        retired = lambda digest: digest == "e"*64
+        candidate.prepare_cutover(dest, cutover_id="c"*32, legacy_blob="a"*40,
+            legacy=legacy, retirement_digest="e"*64, authorized=allow, retired=retired)
+        self.assertEqual(candidate.cutover_status(dest)["phase"], "PREPARED")
+        self.assertEqual(candidate.inspect_store(dest, verify_artifacts=True), original)
+        # Simulate a mismatched, internally checksummed intent in a
+        # disposable DB. The checksum alone is not a baseline binding.
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            row = candidate._cutover_read(db)
+            row["baseline"] = "0"*64
+            candidate._cutover_write(db, row)
+            db.commit()
+        before = dest.read_bytes()
+        self.assertEqual(released.cutover_status(dest)["phase"], "PREPARED")
+        for read in (candidate.cutover_status, candidate.inspect_store, candidate.store_binding):
+            with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_BASELINE_CHANGED"):
+                read(dest)
+        self.assertEqual(dest.read_bytes(), before)
+        print("D3_CUTOVER_BASELINE_BINDING PASS mismatched checksummed intent refused without writes", flush=True)
+
+    def test_d3_review_fixed_transport_lost_response_no_retry(self):
+        import ast
+        import types
+        import bundle_runner_continuation as bundler
+        import test_runner_zip_dual_guard as dual
+        tree = ast.parse(bundler.unsigned_d3_review_source())
+        node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(x, ast.Name) and x.id == "CONTINUATION_SOURCES"
+                            for x in n.targets))
+        sources = ast.literal_eval(node.value)
+        store = types.ModuleType("d3_transport_store")
+        exec(compile(sources["runner_research_store"], "<d3-review-store>", "exec"),
+             store.__dict__)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "d3_review_cutover_transport")
+        scope = dict(dual.scope)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<d3-review-transport>", "exec"), scope)
+        run = scope["d3_review_cutover_transport"]
+        # Use actual generated readiness/report functions; stub only input
+        # attribute and dependency observations, never the SQLite status.
+        names = {"lab_execution_readiness", "lab_readiness_text"}
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in nodes}, names)
+        scope.update(read_folders=lambda _: {}, zip_paths=lambda _: [],
+                     CTL001_DEP_KEYS=("fixture",), CTL001_DEP_CODES=("PASS",))
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<d3-readiness>", "exec"), scope)
+        def readiness(phase):
+            report = scope["lab_execution_readiness"](self.root, store,
+                {"checks":{"fixture":"PASS"}}, {})
+            self.assertEqual(report["cutover_phase"], phase)
+            self.assertEqual(report["authority"], "NONE")
+            self.assertEqual(report["legacy_retirement"], "UNVERIFIED")
+            self.assertEqual(report["execution"], "LOCKED")
+            self.assertEqual(report["holdout"], "LOCKED")
+            self.assertIn(phase, scope["lab_readiness_text"](report))
+            return report
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        original = store.import_pair(self.path, outputs, dest, approved=True,
+                                     approved_artifacts=list(data))
+        class LostResponse(dual.Service):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+            def __call__(self, endpoint, method="GET", body=None):
+                self.calls.append((endpoint, method))
+                result = super().__call__(endpoint, method, body)
+                if method == "PUT":
+                    raise OSError("fixture lost response after CAS")
+                return result
+        api = LostResponse()
+        readiness("NONE")
+        allow = lambda: True
+        retired = lambda digest: digest == "e"*64
+        sha, legacy = scope["dual_remote_lease"](api)
+        store.prepare_cutover(dest, cutover_id="c"*32, legacy_blob=sha,
+            legacy=legacy, retirement_digest="e"*64, authorized=allow, retired=retired)
+        readiness("PREPARED")
+        args = dict(api=api, authorized=allow, retired=retired)
+        with self.assertRaisesRegex(ValueError, "D3_REVIEW_APPROVAL_REQUIRED"):
+            run(self.root, store, **args)
+        self.assertEqual(api.writes, 0)
+        with self.assertRaises(OSError):
+            run(self.root, store, approved=True, **args)
+        self.assertEqual(store.cutover_status(dest)["phase"], "REQUESTED")
+        readiness("REQUESTED")
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_NO_RETRY"):
+            run(self.root, store, approved=True, **args)
+        final = run(self.root, store, approved=True, reconcile_only=True, **args)
+        self.assertEqual(final, dict(phase="FENCED_LOCKED", authority="NONE",
+                                    execution="LOCKED", holdout="LOCKED"))
+        self.assertEqual(api.writes, 1)
+        self.assertEqual(api.comments, 0)
+        self.assertEqual([x for x in api.calls if x[1] == "PUT"],
+                         [(scope["DUAL_LEASE"], "PUT")])
+        self.assertTrue(all(endpoint in (scope["DUAL_LEASE"], scope["DUAL_LEASE_GET"])
+                            for endpoint, _ in api.calls))
+        self.assertEqual(store.inspect_store(dest, verify_artifacts=True), original)
+        # A separate old runner without a Lab-owned DB sees the actual
+        # schema-2 fence and must refuse before any local or remote write.
+        old_root = self.root / "old-runner"
+        old_root.mkdir()
+        old_db = old_root / "run_guard.sqlite"
+        dual.fixture_db(old_db)
+        old_bytes = old_db.read_bytes()
+        with self.assertRaises(ValueError):
+            dual.scope["dual_run"](old_root, old_db, api)
+        self.assertEqual(api.writes, 1)
+        self.assertEqual(api.comments, 0)
+        self.assertEqual(old_db.read_bytes(), old_bytes)
+        self.assertFalse((old_root / dual.scope["DUAL_JOURNAL"]).exists())
+        before = dest.read_bytes()
+        with patch.object(store, "cutover_status", side_effect=AssertionError("second store snapshot")) as second, \
+             patch.object(store.sqlite3, "connect", wraps=store.sqlite3.connect) as connect:
+            report = readiness("FENCED_LOCKED")
+        second.assert_not_called()
+        store_opens = [args for args in connect.call_args_list
+                       if args.args and str(args.args[0]).startswith(dest.as_uri())]
+        self.assertEqual(len(store_opens), 1)
+        self.assertEqual(store_opens[0].args[0], dest.as_uri() + "?mode=ro")
+        self.assertEqual(report["artifacts"], original["artifact_count"])
+        self.assertEqual(report["completed_revisions"], original["completion_total"])
+        self.assertNotIn("cutover_phase", store.inspect_store(dest))
+        self.assertEqual(dest.read_bytes(), before)
+        print("D3_ONE_READINESS_SNAPSHOT PASS counts and phase from one read-only store connection", flush=True)
+        # A checksummed but unrelated local fence must never be advertised
+        # to the operator as FENCED_LOCKED. Keep all paths sealed even
+        # when the store and the remote mock otherwise look healthy.
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            row = store._cutover_read(db)
+            row["baseline"] = "0" * 64
+            store._cutover_write(db, row)
+            db.commit()
+        foreign = dest.read_bytes()
+        endpoint_calls = tuple(api.calls)
+        report = readiness("UNVERIFIED")
+        self.assertEqual(report["store"], "FAIL")
+        self.assertEqual(report["legacy_local_routes"], "PAUSED")
+        self.assertEqual(report["market_member_reads"], 0)
+        text = scope["lab_readiness_text"](report)
+        self.assertIn("専用DB FAIL", text)
+        self.assertNotIn("FENCED_LOCKED", text)
+        self.assertEqual(tuple(api.calls), endpoint_calls)
+        self.assertEqual(dest.read_bytes(), foreign)
+        self.assertEqual(report["store_blocker"], "CUTOVER_BASELINE_MISMATCH")
+        self.assertIn("CUTOVER_BASELINE_MISMATCH", text)
+        sidecar = dest.with_name(dest.name + "-journal")
+        sidecar.write_bytes(b"synthetic sidecar evidence")
+        blocked = readiness("UNVERIFIED")
+        self.assertEqual(blocked["store_blocker"], "SQLITE_SIDECAR_PRESENT")
+        self.assertEqual(sidecar.read_bytes(), b"synthetic sidecar evidence")
+        self.assertEqual(dest.read_bytes(), foreign)
+        sidecar.unlink()
+        for details in (("PRIVATE_FIXTURE_PATH/DO_NOT_PUBLISH.sqlite",), ({"raw": "PRIVATE_FIXTURE_PATH"},)):
+            with patch.object(store, "inspect_store", side_effect=ValueError(*details)):
+                blocked = readiness("UNVERIFIED")
+            self.assertEqual(blocked["store_blocker"], "STORE_CHECK_FAILED")
+            self.assertNotIn("PRIVATE_FIXTURE_PATH", json.dumps(blocked))
+            self.assertNotIn("PRIVATE_FIXTURE_PATH", scope["lab_readiness_text"](blocked))
+        self.assertEqual(tuple(api.calls), endpoint_calls)
+        self.assertEqual(dest.read_bytes(), foreign)
+        print("D3_READINESS_BLOCKER_CODES PASS baseline, sidecar and redacted failures", flush=True)
+        print("D3_FOREIGN_FENCE_READINESS PASS stale local fence not advertised", flush=True)
+        print("D3_LEGACY_FENCE_READINESS PASS old runner refuses fence, local phase visible, no new authority", flush=True)
+        print("D3_FIXED_TRANSPORT_REVIEW PASS existing fixed lease endpoint one CAS lost response read-only reconcile locked", flush=True)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()
