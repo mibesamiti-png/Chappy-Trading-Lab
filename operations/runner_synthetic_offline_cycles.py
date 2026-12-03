@@ -56,7 +56,7 @@ def _decision_shape(session, cycle, stage, saved):
     value = saved["value"]
     return (type(saved["request_sha256"]) is str
             and _HEX64.fullmatch(saved["request_sha256"]) is not None
-            and type(value) is dict and value.get("state") in ("CYCLE_STOPPED", "NEXT_CYCLE_PROPOSED")
+            and type(value) is dict and value.get("state") in ("CYCLE_STOPPED", "NEXT_HYPOTHESIS_DRAFT_ONLY")
             and saved["analysis_binding"] == _analysis_binding(session, cycle, saved))
 
 
