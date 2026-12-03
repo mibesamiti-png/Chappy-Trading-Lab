@@ -1,0 +1,25 @@
+name: D3 candidate synthetic regression
+on:
+  push:
+    branches: [dot/d3-foreign-fence-readiness-20261203]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run artificial migration and cutover fixtures
+        run: python -m unittest discover -s tests -p test_runner_migration_preflight.py -v
+      - name: Verify signed continuation bundle remains unchanged
+        run: python scripts/bundle_runner_continuation.py --check
