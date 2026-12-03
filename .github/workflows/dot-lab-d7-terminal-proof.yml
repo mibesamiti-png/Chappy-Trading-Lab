@@ -1,4 +1,4 @@
-name: Lab D7 terminal lifecycle proof
+name: Lab v0.8.65 D7 terminal lifecycle proof
 on:
   push:
     branches: [dot/lab-d7-terminal-proof-20261203]
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 59428f612a1a8c96f8535ca47088192fdf72867d
+          ref: 1d4075d67071543568c85c54ce0862e1caaed2da
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -23,8 +23,8 @@ jobs:
       - name: Verify exact isolated candidate and canonical build
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = 59428f612a1a8c96f8535ca47088192fdf72867d
-          test "$(git rev-parse HEAD^{tree})" = 48a316f91d09bfb99acc52e45b238de5ccc7d538
+          test "$(git rev-parse HEAD)" = 1d4075d67071543568c85c54ce0862e1caaed2da
+          test "$(git rev-parse HEAD^{tree})" = 8091b5098d03a109b46e51fe9d17a7458280d23e
           python scripts/bundle_runner_continuation.py --check
           python tests/verify_runner_zip_manifest.py
       - name: Actual installed worker history and clock guards
