@@ -18,7 +18,8 @@ class InstalledOfflineLabTests(unittest.TestCase):
             candidate = base / "candidate"
             build = subprocess.run([
                 sys.executable, "-B", str(REPO / "scripts/build_installed_offline_lab_candidate.py"),
-                "--out", str(candidate)], text=True, capture_output=True, check=True)
+                "--out", str(candidate)], text=True, capture_output=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
             print(build.stdout, end="")
             manifest = json.loads((candidate / "runner_release.json").read_bytes())
             payload = candidate / "runner_dist"
