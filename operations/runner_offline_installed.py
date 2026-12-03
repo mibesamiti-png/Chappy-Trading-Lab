@@ -152,9 +152,23 @@ def run(args, g):
                 raise ValueError("OFFLINE_LAB_TRANSITION_BOUND")
             expired = clock() >= session["expires"]
         snapshot = offline.status(root, execution_lock=guard)
-        state = ("REVOKED" if revoked else terminal or
-                 ("STOPPED" if expired else "PAUSED" if paused else "READY"))
-        return dict(snapshot, state=state, provider="NONE")
+        state = ("STOPPED" if revoked or expired else terminal or ("PAUSED" if paused else "READY"))
+        proof = dict(session_id=args.trial_id, max_cycles=snapshot["max_cycles"], analysis=[])
+        prefixes = []
+        for n in range(1, snapshot["completed_cycles"] + 1):
+            evidence = _read(root / ("synthetic_cycle_%02d" % n) / "analysis.local.json")
+            proof["analysis"].append(evidence["analysis_binding"])
+            prefixes.append(offline._digest(proof))
+        fixture = root / "synthetic_cycle_fixture.local.json"
+        computed = 0
+        if os.path.lexists(fixture):
+            claim = root / "synthetic_cycle_fixture_claim.local.json"
+            if (_read(fixture) != g["pilot_expected"]() or
+                    _read(claim) != {"protocol": g["PLAN_PILOT_PROTOCOL"]}):
+                raise ValueError("OFFLINE_LAB_FIXTURE_CHANGED")
+            computed = 1
+        return dict(snapshot, state=state, provider="NONE", evidence_sha256=offline._digest(proof),
+                    cycle_prefix_sha256=prefixes, fixed_computations=computed)
 
 
 def cli(argv, g):
