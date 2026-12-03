@@ -607,6 +607,51 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(calls,["a"*40])
         self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
 
+    def test_d3_revocation_after_durable_request_prevents_cas_and_retry(self):
+        import runner_research_store as store
+
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        baseline = store.import_pair(self.path, outputs, dest, approved=True,
+                                     approved_artifacts=list(data))
+        legacy = dict(schema_version=1, status="idle", owner=None,
+                      task_ids=[], expires_utc=None)
+        retired = lambda digest: digest == "e" * 64
+        store.prepare_cutover(dest, cutover_id="c" * 32, legacy_blob="a" * 40,
+                              legacy=legacy, retirement_digest="e" * 64,
+                              authorized=lambda: True, retired=retired)
+
+        observed_phases = []
+        def revoke_after_durable_request():
+            # The public status reader opens its own connection. It can
+            # see REQUESTED only after the writer made the intent durable.
+            phase = store.cutover_status(dest)["phase"]
+            observed_phases.append(phase)
+            return phase == "PREPARED"
+
+        observe = lambda: ("a" * 40, legacy)
+        cas = unittest.mock.Mock(side_effect=AssertionError("CAS must not run"))
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_CONSENT"):
+            store.fence_once(dest, observe=observe, compare_and_swap=cas,
+                             authorized=revoke_after_durable_request, retired=retired)
+        self.assertIn("PREPARED", observed_phases)
+        self.assertEqual(observed_phases[-1], "REQUESTED")
+        requested = dest.read_bytes()
+
+        # Even restored consent cannot retry an ambiguous durable intent.
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_NO_RETRY"):
+            store.fence_once(dest, observe=observe, compare_and_swap=cas,
+                             authorized=lambda: True, retired=retired)
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_UNCERTAIN"):
+            store.reconcile_fence(dest, observe=observe,
+                                  authorized=lambda: True, retired=retired)
+        cas.assert_not_called()
+        self.assertEqual(store.cutover_status(dest), dict(phase="REQUESTED",
+            authority="NONE", execution="LOCKED", holdout="LOCKED"))
+        self.assertEqual(store.inspect_store(dest, verify_artifacts=True), baseline)
+        self.assertEqual(dest.read_bytes(), requested)
+        print("D3_REVOKE_BEFORE_CAS PASS durable request kept, no write or retry", flush=True)
+
     def test_d3_unsigned_cutover_readback_refuses_foreign_baseline(self):
         import ast
         import types
