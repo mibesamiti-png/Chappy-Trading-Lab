@@ -26,24 +26,34 @@ class ContinuationHostTests(unittest.TestCase):
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
         self.h=dict(self.f.s,os=os,time=SimpleNamespace(time=lambda:self.f.now),
-                    queue=queue,Path=Path)
+                    queue=queue,Path=Path,sys=SimpleNamespace(argv=['START_GUI.pyw']))
         nodes=[n for n in TREE.body if isinstance(n,ast.FunctionDef) and n.name in HELPERS or
                isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='CONTINUATION_SOURCES' for t in n.targets)]
         exec(compile(ast.Module(body=nodes,type_ignores=[]),str(SOURCE),'exec'),self.h)
 
     def test_bundle_matches_reviewed_modules_and_loads_without_installation(self):
-        for name,source in self.h['CONTINUATION_SOURCES'].items():
-            self.assertEqual(source,(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8'))
-        before=dict(sys.modules)
         sources=set(self.h['CONTINUATION_SOURCES'])
+        offline={'runner_synthetic_offline_cycles','runner_offline_review_engine','runner_offline_installed'} & sources
+        if offline:
+            self.assertEqual(offline,{'runner_synthetic_offline_cycles','runner_offline_review_engine','runner_offline_installed'})
+        for name,source in self.h['CONTINUATION_SOURCES'].items():
+            # Generated offline modules are checked by the exact canonical
+            # bundler below; legacy embedded sources still match raw files.
+            if name not in offline:
+                self.assertEqual(source,(ROOT/'operations'/(name+'.py')).read_text(encoding='utf-8'))
+        before=dict(sys.modules)
         v2={name for name in sources if name.startswith('runner_hlt_v2_')}
         self.assertEqual(len(v2),14)
         modules=self.h['continuation_modules']()
-        self.assertEqual(set(modules),sources-v2)
+        self.assertEqual(set(modules),sources-v2-offline)
         for name in sources:
             self.assertIs(sys.modules.get(name),before.get(name))
         full=self.h['continuation_modules'](include_v2=True)
-        self.assertEqual(set(full),sources)
+        self.assertEqual(set(full),sources-offline)
+        if offline:
+            self.h['sys'].argv=['START_GUI.pyw','--offline-lab-json']
+            self.assertEqual(set(self.h['continuation_modules']()),sources-v2)
+            self.h['sys'].argv=['START_GUI.pyw']
         for name in sources:
             self.assertIs(sys.modules.get(name),before.get(name))
         with self.assertRaisesRegex(ValueError,'HLT_VERSION_SELECTION'):

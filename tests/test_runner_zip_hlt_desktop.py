@@ -330,7 +330,7 @@ class DesktopTests(unittest.TestCase):
         tree=ast.parse(source.read_text(encoding='utf-8'))
         nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='continuation_modules' or
             isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='CONTINUATION_SOURCES' for t in n.targets)]
-        ns={}
+        ns={'sys':SimpleNamespace(argv=['START_GUI.pyw'])}
         exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),'exec'),ns)
         modules=ns['continuation_modules']()
         self.assertIn('runner_hlt_desktop',modules)
@@ -348,10 +348,17 @@ class DesktopTests(unittest.TestCase):
         self.assertIs(v2['runner_hlt_v2_host'].codec,v2['runner_hlt_v2_wire'])
         self.assertIs(v2['runner_hlt_v2_control'].contract,v2['runner_hlt_v2_contract'])
         self.assertIs(v2['runner_hlt_v2_records'].wire,v2['runner_hlt_v2_wire'])
-        self.assertEqual(set(v2),set(ns['CONTINUATION_SOURCES']))
+        offline={'runner_synthetic_offline_cycles','runner_offline_review_engine','runner_offline_installed'}
+        self.assertEqual(set(v2),set(ns['CONTINUATION_SOURCES'])-offline)
         for name,raw in ns['CONTINUATION_SOURCES'].items():
-            expected=source.parents[1]/(name+'.py')
-            self.assertEqual(raw,expected.read_text(encoding='utf-8'))
+            if name not in offline:
+                expected=source.parents[1]/(name+'.py')
+                self.assertEqual(raw,expected.read_text(encoding='utf-8'))
+        if offline & set(ns['CONTINUATION_SOURCES']):
+            # Exact generated source is checked by the canonical bundler.
+            self.assertEqual(offline & set(ns['CONTINUATION_SOURCES']),offline)
+            ns['sys'].argv=['START_GUI.pyw','--offline-lab-json']
+            self.assertTrue(offline <= set(ns['continuation_modules']()))
 
 
     def test_new_explicit_trial_preserves_revoked_original_and_refuses_active_or_partial(self):
