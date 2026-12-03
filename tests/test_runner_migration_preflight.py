@@ -740,6 +740,26 @@ class PreflightTests(unittest.TestCase):
         before = dest.read_bytes()
         readiness("FENCED_LOCKED")
         self.assertEqual(dest.read_bytes(), before)
+        # A checksummed but unrelated local fence must never be advertised
+        # to the operator as FENCED_LOCKED. Keep all paths sealed even
+        # when the store and the remote mock otherwise look healthy.
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            row = store._cutover_read(db)
+            row["baseline"] = "0" * 64
+            store._cutover_write(db, row)
+            db.commit()
+        foreign = dest.read_bytes()
+        endpoint_calls = tuple(api.calls)
+        report = readiness("UNVERIFIED")
+        self.assertEqual(report["store"], "FAIL")
+        self.assertEqual(report["legacy_local_routes"], "PAUSED")
+        self.assertEqual(report["market_member_reads"], 0)
+        text = scope["lab_readiness_text"](report)
+        self.assertIn("専用DB FAIL", text)
+        self.assertNotIn("FENCED_LOCKED", text)
+        self.assertEqual(tuple(api.calls), endpoint_calls)
+        self.assertEqual(dest.read_bytes(), foreign)
+        print("D3_FOREIGN_FENCE_READINESS PASS stale local fence not advertised", flush=True)
         print("D3_LEGACY_FENCE_READINESS PASS old runner refuses fence, local phase visible, no new authority", flush=True)
         print("D3_FIXED_TRANSPORT_REVIEW PASS existing fixed lease endpoint one CAS lost response read-only reconcile locked", flush=True)
 
