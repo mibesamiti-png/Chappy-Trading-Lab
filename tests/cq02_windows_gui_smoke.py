@@ -5,6 +5,7 @@ external API, socket bind, production token, actual execution grant or market.
 The sole substituted UI interaction is the explicit artificial setup answer.
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -42,10 +43,10 @@ def main():
         assert ns["VERSION"] == manifest["version"]
         failures = []
 
-        def launch(exercise):
+        def launch(exercise, *, namespace=ns):
             root = tk.Tk()
             root.report_callback_exception = lambda exc, value, tb: (failures.append(value), root.quit())
-            app = ns["DataDesktop"](root, data / "jobs.sqlite3")
+            app = namespace["DataDesktop"](root, data / "jobs.sqlite3")
             assert app.session is None and not app.auto_update.get()
             assert app.saved_token == "" and not app.resident
             def check():
@@ -133,6 +134,58 @@ def main():
                              for p in setup_root.rglob("*") if p.is_file()}
         assert not (data / "token.dpapi").exists()
         print("CQ02_WINDOWS_TK_SMOKE PASS six_manifest_files real_Tk two_launches DPAPI no_token no_grant no_network immutable_setup", flush=True)
+
+        # Keep the signed distribution test above unchanged. Exercise the
+        # actual generated unsigned candidate in the same disposable data
+        # root, not a source extraction or an installation over user files.
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("rcv01_gui_smoke_bundle",
+            repo / "scripts/bundle_runner_continuation.py")
+        bundler = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bundler)
+        candidate = dist / "RCV01_REVIEW.pyw"
+        candidate.write_text(bundler.unsigned_rcv01_review_source(), encoding="utf-8")
+        candidate_ns = runpy.run_path(str(candidate), run_name="rcv01_unsigned_gui_smoke")
+        assert candidate_ns["VERSION"] == manifest["version"]
+        # A retained malformed proposal is not authority. Its presence must
+        # conservatively prevent ordinary setup/start even before first poll.
+        marker = data / "rcv01-activation-proposal-review.json"
+        marker.write_bytes(b"disposable invalid proposal")
+        def snapshot():
+            return {p.relative_to(setup_root).as_posix():p.read_bytes()
+                    for p in setup_root.rglob("*") if p.is_file()}
+        def review_hold(app):
+            assert app.hlt_v2_selected
+            assert app.hlt_link.lifecycle is None
+            assert not app.hlt_link.recovery_waiting_start()
+            def forbidden(*args, **kwargs):
+                raise AssertionError("unexpected approval or ordinary setup dialog")
+            old = (messagebox.askyesno, messagebox.askyesnocancel)
+            messagebox.askyesno = messagebox.askyesnocancel = forbidden
+            try:
+                app.hlt_btn.invoke()
+                app.hlt_poll()
+                app.hlt_btn.invoke()
+            finally:
+                messagebox.askyesno, messagebox.askyesnocancel = old
+            assert app.hlt_link.blocked
+            assert "HOLD_REVIEW" in app.hlt_link.status
+            assert app.hlt_link.lifecycle is None
+            assert not app.hlt_link.blocks_update()
+            assert not app.busy and not app.parquet_busy
+            assert not (data / "hlt_v2_trials").exists()
+            assert snapshot() == preserved
+            assert marker.read_bytes() == b"disposable invalid proposal"
+            assert not attempts
+        launch(review_hold, namespace=candidate_ns)
+        launch(review_hold, namespace=candidate_ns)
+        assert snapshot() == preserved
+        assert marker.read_bytes() == b"disposable invalid proposal"
+        assert not (data / "token.dpapi").exists()
+        assert not attempts
+        for name, digest in manifest["files"].items():
+            assert hashlib.sha256((dist / name).read_bytes()).hexdigest() == digest
+        print("RCV01_WINDOWS_CANDIDATE_GUI_HOLD PASS actual Tk settings before poll, two closes/restarts, immutable setup and retained proposal, signed files unchanged, no network", flush=True)
 
 
 if __name__ == "__main__":
