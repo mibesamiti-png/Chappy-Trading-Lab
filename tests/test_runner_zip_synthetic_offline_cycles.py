@@ -143,6 +143,13 @@ class OfflineCycleLimitTests(unittest.TestCase):
                 self.assertEqual(first.drive(stop_after=2)["completed_cycles"], 2)
                 self.assertEqual(first.computations, 1)
                 before = first.status()
+                saved = {p: p.read_bytes() for p in root.rglob("*.json")}
+                first.allowed = False
+                held = first.tick()
+                self.assertEqual((held["state"], held["completed_cycles"], held["remaining_cycles"]),
+                                 ("STOPPED", 2, 3))
+                self.assertNotIn("request", held)
+                self.assertEqual({p: p.read_bytes() for p in saved}, saved)
                 with self.assertRaises(FileExistsError):
                     offline.create_session(root, "f" * 32, 100, 600, first.f.record,
                                            approved=True, max_cycles=4)
@@ -178,6 +185,24 @@ class OfflineCycleLimitTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 legacy.create_session(*args, approved=True, max_cycles=5)
             self.assertEqual(list(root.iterdir()), [])
+
+    def test_untrusted_responses_cannot_add_options_or_extend_the_cap(self):
+        with OfflineFixture(max_cycles=1) as lab:
+            request = lab.tick()
+            decision = lab.answer(request)
+            before = lab.status()
+            for invalid in (dict(decision, cycle=True), dict(decision, cycle=2),
+                            dict(decision, max_cycles=5)):
+                with self.assertRaisesRegex(ValueError, "OFFLINE_CYCLE_RESPONSE"):
+                    lab.tick(invalid)
+            self.assertEqual(lab.status(), before)
+            completed = lab.drive()
+            self.assertEqual(completed["completed_cycles"], 1)
+            with self.assertRaisesRegex(ValueError, "OFFLINE_CYCLE_BUDGET_EXHAUSTED"):
+                lab.tick(dict(decision, cycle=2))
+            self.assertEqual(lab.status()["remaining_cycles"], 0)
+            self.assertEqual(lab.computations, 1)
+        print("LAB_OFFLINE_NO_LATE_EXPANSION PASS invalid options and past-cap responses refused", flush=True)
 
     def test_changed_persisted_cap_or_analysis_and_out_of_bound_cycle_refused(self):
         with OfflineFixture(max_cycles=5) as lab:
