@@ -607,6 +607,45 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(calls,["a"*40])
         self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
 
+    def test_d3_unsigned_cutover_readback_refuses_foreign_baseline(self):
+        import ast
+        import types
+        import bundle_runner_continuation as bundler
+        import runner_research_store as released
+        tree = ast.parse(bundler.unsigned_d3_review_source())
+        node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(x, ast.Name) and x.id == "CONTINUATION_SOURCES"
+                            for x in n.targets))
+        sources = ast.literal_eval(node.value)
+        candidate = types.ModuleType("d3_review_store")
+        exec(compile(sources["runner_research_store"], "<d3-review-store>", "exec"),
+             candidate.__dict__)
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        original = released.import_pair(self.path, outputs, dest, approved=True,
+                                        approved_artifacts=list(data))
+        legacy = dict(schema_version=1, status="idle", owner=None, task_ids=[], expires_utc=None)
+        allow = lambda: True
+        retired = lambda digest: digest == "e"*64
+        candidate.prepare_cutover(dest, cutover_id="c"*32, legacy_blob="a"*40,
+            legacy=legacy, retirement_digest="e"*64, authorized=allow, retired=retired)
+        self.assertEqual(candidate.cutover_status(dest)["phase"], "PREPARED")
+        self.assertEqual(candidate.inspect_store(dest, verify_artifacts=True), original)
+        # Simulate a mismatched, internally checksummed intent in a
+        # disposable DB. The checksum alone is not a baseline binding.
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            row = candidate._cutover_read(db)
+            row["baseline"] = "0"*64
+            candidate._cutover_write(db, row)
+            db.commit()
+        before = dest.read_bytes()
+        self.assertEqual(released.cutover_status(dest)["phase"], "PREPARED")
+        for read in (candidate.cutover_status, candidate.inspect_store, candidate.store_binding):
+            with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_BASELINE_CHANGED"):
+                read(dest)
+        self.assertEqual(dest.read_bytes(), before)
+        print("D3_CUTOVER_BASELINE_BINDING PASS mismatched checksummed intent refused without writes", flush=True)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()

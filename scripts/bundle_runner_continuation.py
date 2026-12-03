@@ -37,6 +37,29 @@ def block():
     return START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END
 
 
+def unsigned_d3_review_source():
+    """Review-only D3 binding repair; leave signed distribution untouched."""
+    source = ROOT / 'operations/runner_dist/START_GUI.pyw'
+    raw = source.read_text(encoding='utf-8')
+    before, tail = raw.split(START, 1)
+    existing, after = tail.split(END, 1)
+    if START + existing + END != block():
+        raise ValueError("D3_REVIEW_SIGNED_BASELINE_MISMATCH")
+    sources = {name: (ROOT / 'operations' / (name + '.py')).read_text(encoding='utf-8')
+               for name in NAMES}
+    store = sources['runner_research_store']
+    old = '        _cutover_read(db)\n    if ("table",TERMINAL_SCHEMA)'
+    new = ('        cutover = _cutover_read(db)\n'
+           '        p._require(cutover["baseline"] == _baseline_binding(db), "LAB_CUTOVER_BASELINE_CHANGED")\n'
+           '    if ("table",TERMINAL_SCHEMA)')
+    if store.count(old) != 1:
+        raise ValueError("D3_REVIEW_PATCH_ANCHOR")
+    sources['runner_research_store'] = store.replace(old, new, 1)
+    candidate = before + START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END + after
+    compile(candidate, '<unsigned-d3-review>', 'exec')
+    return candidate
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', action='store_true')
