@@ -55,6 +55,26 @@ def unsigned_d3_review_source():
     if store.count(old) != 1:
         raise ValueError("D3_REVIEW_PATCH_ANCHOR")
     sources['runner_research_store'] = store.replace(old, new, 1)
+    # Reuse the deployed fixed-endpoint transport. This internal review
+    # entry is not a GUI command or a production authorization source.
+    anchor = 'def dual_owned(obj,owner,deadline,claim_pr=DUAL_PR):'
+    if before.count(anchor) != 1:
+        raise ValueError("D3_REVIEW_TRANSPORT_ANCHOR")
+    before = before.replace(anchor, '''def d3_review_cutover_transport(parent, store, *, api, authorized, retired,
+                                approved=False, reconcile_only=False):
+    if approved is not True or type(reconcile_only) is not bool:
+        raise ValueError("D3_REVIEW_APPROVAL_REQUIRED")
+    path = local_folder(str(parent)) / "research_store.sqlite"
+    observe = lambda: dual_remote_lease(api)
+    if reconcile_only:
+        return store.reconcile_fence(path, observe=observe,
+            authorized=authorized, retired=retired)
+    return store.fence_once(path, observe=observe,
+        compare_and_swap=lambda sha, record: dual_remote_write(api, sha, record),
+        authorized=authorized, retired=retired)
+
+
+''' + anchor, 1)
     candidate = before + START + 'CONTINUATION_SOURCES = ' + repr(sources) + '\n' + END + after
     compile(candidate, '<unsigned-d3-review>', 'exec')
     return candidate

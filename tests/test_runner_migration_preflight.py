@@ -646,6 +646,65 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), before)
         print("D3_CUTOVER_BASELINE_BINDING PASS mismatched checksummed intent refused without writes", flush=True)
 
+    def test_d3_review_fixed_transport_lost_response_no_retry(self):
+        import ast
+        import types
+        import bundle_runner_continuation as bundler
+        import test_runner_zip_dual_guard as dual
+        tree = ast.parse(bundler.unsigned_d3_review_source())
+        node = next(n for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(x, ast.Name) and x.id == "CONTINUATION_SOURCES"
+                            for x in n.targets))
+        sources = ast.literal_eval(node.value)
+        store = types.ModuleType("d3_transport_store")
+        exec(compile(sources["runner_research_store"], "<d3-review-store>", "exec"),
+             store.__dict__)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "d3_review_cutover_transport")
+        scope = dict(dual.scope)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "<d3-review-transport>", "exec"), scope)
+        run = scope["d3_review_cutover_transport"]
+        outputs, data = self.output_pair()
+        dest = self.root / "research_store.sqlite"
+        original = store.import_pair(self.path, outputs, dest, approved=True,
+                                     approved_artifacts=list(data))
+        class LostResponse(dual.Service):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+            def __call__(self, endpoint, method="GET", body=None):
+                self.calls.append((endpoint, method))
+                result = super().__call__(endpoint, method, body)
+                if method == "PUT":
+                    raise OSError("fixture lost response after CAS")
+                return result
+        api = LostResponse()
+        allow = lambda: True
+        retired = lambda digest: digest == "e"*64
+        sha, legacy = scope["dual_remote_lease"](api)
+        store.prepare_cutover(dest, cutover_id="c"*32, legacy_blob=sha,
+            legacy=legacy, retirement_digest="e"*64, authorized=allow, retired=retired)
+        args = dict(api=api, authorized=allow, retired=retired)
+        with self.assertRaisesRegex(ValueError, "D3_REVIEW_APPROVAL_REQUIRED"):
+            run(self.root, store, **args)
+        self.assertEqual(api.writes, 0)
+        with self.assertRaises(OSError):
+            run(self.root, store, approved=True, **args)
+        self.assertEqual(store.cutover_status(dest)["phase"], "REQUESTED")
+        with self.assertRaisesRegex(p.PreflightBlocked, "LAB_CUTOVER_NO_RETRY"):
+            run(self.root, store, approved=True, **args)
+        final = run(self.root, store, approved=True, reconcile_only=True, **args)
+        self.assertEqual(final, dict(phase="FENCED_LOCKED", authority="NONE",
+                                    execution="LOCKED", holdout="LOCKED"))
+        self.assertEqual(api.writes, 1)
+        self.assertEqual(api.comments, 0)
+        self.assertEqual([x for x in api.calls if x[1] == "PUT"],
+                         [(scope["DUAL_LEASE"], "PUT")])
+        self.assertTrue(all(endpoint in (scope["DUAL_LEASE"], scope["DUAL_LEASE_GET"])
+                            for endpoint, _ in api.calls))
+        self.assertEqual(store.inspect_store(dest, verify_artifacts=True), original)
+        print("D3_FIXED_TRANSPORT_REVIEW PASS existing fixed lease endpoint one CAS lost response read-only reconcile locked", flush=True)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()
