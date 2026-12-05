@@ -545,6 +545,9 @@ try:
             dest=base/'research_store.sqlite'
             store=app.hlt_modules['runner_research_store']
             store.import_pair(f.path,outputs,dest,approved=True,approved_artifacts=list(data))
+            store.prepare_cutover(dest,cutover_id="c"*32,legacy_blob="a"*40,
+                legacy=dict(schema_version=1,status="idle",owner=None,task_ids=[],expires_utc=None),
+                retirement_digest="e"*64,authorized=lambda:True,retired=lambda d:d=="e"*64)
             before=dest.read_bytes()
             fakezip=base/'clean_A.zip';fakezip.write_bytes(b'not an archive')
             (base/'research_folders.local.json').write_text(json.dumps({'market_zips':[str(fakezip)]}),encoding='utf-8')
@@ -577,16 +580,19 @@ try:
                 assert app.remote_auto_blocked
                 assert '停止' in app.auto_remote_btn.cget('text')
                 legacy.assert_not_called();remote.assert_not_called();token.assert_not_called()
+                assert sum('権限移行（保存記録のみ） PREPARED' in line for line in logs)==2,logs
                 assert sum('専用DB PASS' in line and '登録ZIP 1件' in line and '実行権なし' in line for line in logs)==2,logs
             assert dest.read_bytes()==before
             assert fakezip.read_bytes()==b'not an archive'
             report=module.lab_execution_readiness(base,store,deps,routes)
             assert report['market_member_reads']==0 and report['authority']=='NONE'
             assert report['legacy_local_routes']=='PAUSED' and report['legacy_retirement']=='UNVERIFIED'
+            assert report['cutover_phase']=='PREPARED'
             # A damaged store also must not fall back to old writers.
             dest.write_bytes(b'incomplete fixture')
             report=module.lab_execution_readiness(base,store,deps,routes)
             assert report['store']=='FAIL' and report['legacy_local_routes']=='PAUSED'
+            assert report['cutover_phase']=='UNVERIFIED'
             assert report['authority']=='NONE'
             assert report['execution']==report['holdout']=='LOCKED'
             fakezip.unlink()

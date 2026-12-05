@@ -607,6 +607,68 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(calls,["a"*40])
         self.assertEqual(store.inspect_store(dest,verify_artifacts=True),baseline)
 
+    def test_d3_canonical_readiness_snapshot_and_foreign_fence(self):
+        import ast
+        import runner_research_store as store
+        source=pathlib.Path(__file__).resolve().parents[1]/"operations/runner_dist/START_GUI.pyw"
+        tree=ast.parse(source.read_text(encoding="utf-8"))
+        names={"lab_execution_readiness","lab_readiness_text"}
+        nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+        self.assertEqual({n.name for n in nodes},names)
+        scope=dict(local_folder=pathlib.Path,read_folders=lambda _: {},zip_paths=lambda _: [],
+                   CTL001_DEP_KEYS=("fixture",),CTL001_DEP_CODES=("PASS",))
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(source),"exec"),scope)
+        outputs,data=self.output_pair()
+        dest=self.root/"research_store.sqlite"
+        original=store.import_pair(self.path,outputs,dest,approved=True,approved_artifacts=list(data))
+        def readiness(phase):
+            report=scope["lab_execution_readiness"](self.root,store,{"checks":{"fixture":"PASS"}},{})
+            self.assertEqual(report["cutover_phase"],phase)
+            self.assertEqual((report["authority"],report["legacy_retirement"],report["execution"],report["holdout"]),
+                             ("NONE","UNVERIFIED","LOCKED","LOCKED"))
+            self.assertEqual(report["market_member_reads"],0)
+            return report
+        readiness("NONE")
+        store.prepare_cutover(dest,cutover_id="c"*32,legacy_blob="a"*40,
+            legacy=dict(schema_version=1,status="idle",owner=None,task_ids=[],expires_utc=None),
+            retirement_digest="e"*64,authorized=lambda:True,retired=lambda d:d=="e"*64)
+        before=dest.read_bytes()
+        with patch.object(store,"cutover_status",side_effect=AssertionError("second snapshot")) as second, \
+             patch.object(store.sqlite3,"connect",wraps=store.sqlite3.connect) as connect:
+            report=readiness("PREPARED")
+        second.assert_not_called()
+        opened=[x for x in connect.call_args_list if x.args and str(x.args[0]).startswith(dest.as_uri())]
+        self.assertEqual(len(opened),1)
+        self.assertEqual(opened[0].args[0],dest.as_uri()+"?mode=ro")
+        self.assertEqual(report["artifacts"],original["artifact_count"])
+        self.assertEqual(report["completed_revisions"],original["completion_total"])
+        self.assertEqual(store.inspect_store(dest,verify_artifacts=True),original)
+        self.assertEqual(dest.read_bytes(),before)
+        with contextlib.closing(sqlite3.connect(dest)) as db:
+            row=store._cutover_read(db)
+            row["baseline"]="0"*64
+            store._cutover_write(db,row)
+            db.commit()
+        foreign=dest.read_bytes()
+        for read in (store.cutover_status,store.inspect_store,store.store_binding):
+            with self.assertRaisesRegex(p.PreflightBlocked,"LAB_CUTOVER_BASELINE_CHANGED"):
+                read(dest)
+        blocked=readiness("UNVERIFIED")
+        self.assertEqual(blocked["store_blocker"],"CUTOVER_BASELINE_MISMATCH")
+        self.assertEqual(blocked["store"],"FAIL")
+        self.assertEqual(blocked["legacy_local_routes"],"PAUSED")
+        self.assertNotIn("FENCED_LOCKED",scope["lab_readiness_text"](blocked))
+        sidecar=dest.with_name(dest.name+"-journal")
+        sidecar.write_bytes(b"fixture")
+        self.assertEqual(readiness("UNVERIFIED")["store_blocker"],"SQLITE_SIDECAR_PRESENT")
+        sidecar.unlink()
+        with patch.object(store,"inspect_store",side_effect=ValueError("PRIVATE_FIXTURE_PATH")):
+            blocked=readiness("UNVERIFIED")
+            self.assertEqual(blocked["store_blocker"],"STORE_CHECK_FAILED")
+            self.assertNotIn("PRIVATE_FIXTURE_PATH",scope["lab_readiness_text"](blocked))
+        self.assertEqual(dest.read_bytes(),foreign)
+        print("D3_CANONICAL_READINESS PASS one read-only snapshot and redacted fail-closed binding",flush=True)
+
     def test_lab_owned_store_direct_pair_no_intermediate(self):
         import runner_research_store as store
         outputs,data = self.output_pair()
