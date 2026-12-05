@@ -3237,6 +3237,7 @@ def lab_execution_readiness(parent, store, dependencies, routes):
 
 def lab_readiness_text(report):
     return ('Lab研究実行準備：専用DB '+report['store']+
+            '（軽量検査・成果内容のSHA256未照合）'+
             ' / 成果 '+str(report['artifacts'])+'件 / 完了履歴 '+str(report['completed_revisions'])+
             '件 / 登録ZIP '+str(report['registered_zips'])+'件（属性のみ） '+report['input_metadata']+
             ' / 基本依存 '+report['base_dependencies']+' / Parquet '+report['parquet_route']+
@@ -7481,13 +7482,14 @@ class DataDesktop(UpdateDesktop):
             def run():
                 try:
                     if existing:
-                        report=store.inspect_store(dest)
+                        report=store.inspect_store(dest,verify_artifacts=True)
                     else:
                         with zipfile.ZipFile(work,'r') as archive:
                             _,_,_,artifacts=preflight._pair_metadata(archive)
                         report=store.import_pair(work,outputs,dest,approved=True,approved_artifacts=tuple(sorted(artifacts)))
-                    results.put('研究DB：%s / 成果 %d件 / 完了履歴 %d件 / 実行権なし'%(
-                        '保存済み確認' if existing else '取込完了',report['artifact_count'],report['completion_total']))
+                    results.put('研究DB：%s / 成果 %d件 / 内容SHA256 %d/%d件 / 完了履歴 %d件 / 実行権なし'%(
+                        '保存済み確認' if existing else '取込完了',report['artifact_count'],
+                        report['hash_matches'],report['artifact_count'],report['completion_total']))
                 except Exception:
                     results.put('研究DB：停止。保存済みDBまたは取込元の確認が必要。自動上書き・再実行なし。')
             def poll():
