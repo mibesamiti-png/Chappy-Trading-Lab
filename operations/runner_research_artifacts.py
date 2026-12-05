@@ -60,3 +60,88 @@ def open_verified_artifact(path, name, *, expected_binding, max_bytes, authorize
             live()
     finally:
         db.close()
+
+
+def verify_archive_job(root, run_id, job_id, *, expected_binding, authorized, execution_lock):
+    """Trusted local CTL-001 archive subtask; not full installed continuity.
+
+    One bounded request, private result and immutable claim. A saved result
+    is historical evidence, not a fresh readiness or execution grant.
+    The host owns the actual local execution lock and scoped authority.
+    """
+    import os
+    import runner_private_results as private
+    from runner_job_controller import _directory, _once, _read
+
+    private._id(run_id, r"[0-9a-f]{32}")
+    private._id(job_id, r"[0-9a-f]{32}-[1-4]")
+    p._require(store._hex_id(expected_binding, 64), "ARCHIVE_JOB_BINDING")
+    intent = dict(schema=1, operation="CTL001_ARCHIVE_READBACK", run_id=run_id,
+                  job_id=job_id, baseline=expected_binding)
+    input_digest = private._digest(intent)
+
+    def live():
+        p._require(authorized(run_id, job_id, expected_binding) is True,
+                   "ARCHIVE_JOB_NOT_AUTHORIZED")
+
+    def result_ok(result):
+        p._require(type(result) is dict and set(result) == {
+            "status", "artifact_count", "hash_matches", "completion_total",
+            "checkpoint", "authority", "execution", "holdout", "old_writer_retirement"
+        } and result["status"] == "LAB_STORE_IMPORTED_LOCKED"
+            and type(result["artifact_count"]) is int
+            and type(result["hash_matches"]) is int
+            and 0 <= result["artifact_count"] == result["hash_matches"]
+            and type(result["completion_total"]) is int and result["completion_total"] >= 0
+            and result["checkpoint"] == "MATCH" and result["authority"] == "NONE"
+            and result["execution"] == result["holdout"] == "LOCKED"
+            and result["old_writer_retirement"] == "UNVERIFIED", "ARCHIVE_JOB_RESULT")
+        return result
+
+    live()
+    if not execution_lock.acquire(blocking=False):
+        return {"state": "BLOCKED", "reason": "EXECUTION_BUSY"}
+    try:
+        live()
+        root = _directory(root)
+        folder = private._folder(root, "private_runner_results.local")
+        claims = private._folder(folder, "archive_claims")
+        claim = claims / (run_id + "_" + job_id + ".local.json")
+        bindings = private._folder(folder, "bindings")
+        binding = bindings / (run_id + "_" + job_id + ".local.json")
+        if os.path.lexists(claim):
+            p._require(_read(claim) == intent, "ARCHIVE_JOB_REBIND")
+            if not os.path.lexists(binding):
+                return {"state": "NEEDS_REVIEW", "reason": "ARCHIVE_JOB_UNCERTAIN"}
+            result = result_ok(private.read_result(root, run_id, job_id, input_digest))
+            live()
+            return {"state": "SAVED", "fresh_readback": False, "result": result}
+        p._require(not os.path.lexists(binding), "ARCHIVE_JOB_UNBOUND_RESULT")
+        live()
+        try:
+            _once(claim, intent)
+        except FileExistsError:
+            return {"state": "NEEDS_REVIEW", "reason": "ARCHIVE_JOB_UNCERTAIN"}
+        # The claim intentionally survives interruption or denied authority.
+        live()
+        path = store._private_path(root / "research_store.sqlite")
+        p._regular_identity(path.lstat())
+        p._no_sidecars(path)
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            p._require(store._baseline_binding(db) == expected_binding, "ARCHIVE_JOB_BINDING")
+            result = result_ok(store._readback(db, True))
+            live()
+        finally:
+            db.close()
+        live()
+        private.save_result(root, run_id, job_id, input_digest, result)
+        p._require(private.read_result(root, run_id, job_id, input_digest) == result,
+                   "ARCHIVE_JOB_SAVE")
+        live()
+        return {"state": "SAVED", "fresh_readback": True, "result": result}
+    finally:
+        execution_lock.release()

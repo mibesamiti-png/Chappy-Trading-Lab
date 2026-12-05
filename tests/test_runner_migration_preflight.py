@@ -731,6 +731,40 @@ class PreflightTests(unittest.TestCase):
                 with open_verified_artifact(dest,name,max_bytes=max(1,len(data[name])),**options):
                     self.fail("unexpected local artifact access")
         self.assertEqual(dest.read_bytes(),frozen)
+        # First real-project subtask uses the existing private result ledger.
+        # Restore the exact receipt without a second archive verification.
+        import threading
+        from runner_research_artifacts import verify_archive_job
+        lock = threading.Lock()
+        run_id, job_id = "a"*32, "b"*32+"-1"
+        allowed_job = lambda r,j,b: (r,j,b)==(run_id,job_id,binding)
+        args = dict(expected_binding=binding,authorized=allowed_job,execution_lock=lock)
+        with self.assertRaisesRegex(p.PreflightBlocked,"ARCHIVE_JOB_NOT_AUTHORIZED"):
+            verify_archive_job(self.root,run_id,job_id,**dict(args,authorized=lambda *a:False))
+        self.assertFalse((self.root/"private_runner_results.local").exists())
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            self.assertEqual(verify_archive_job(self.root,run_id,job_id,**args)["state"],"BLOCKED")
+        finally:
+            lock.release()
+        receipt = verify_archive_job(self.root,run_id,job_id,**args)
+        self.assertEqual(receipt,dict(state="SAVED",fresh_readback=True,result=result))
+        with patch.object(store,"_readback",side_effect=AssertionError("must not rescan")):
+            self.assertEqual(verify_archive_job(self.root,run_id,job_id,**args),
+                             dict(state="SAVED",fresh_readback=False,result=result))
+        with self.assertRaisesRegex(p.PreflightBlocked,"ARCHIVE_JOB_REBIND"):
+            verify_archive_job(self.root,run_id,job_id,**dict(args,
+                expected_binding="0"*64,authorized=lambda *a:True))
+        # A claimed but interrupted attempt must never run again implicitly.
+        uncertain = "b"*32+"-2"
+        with patch.object(store,"_readback",side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                verify_archive_job(self.root,run_id,uncertain,**dict(args,authorized=lambda *a:True))
+        with patch.object(store,"_readback",side_effect=AssertionError("must not retry")):
+            self.assertEqual(verify_archive_job(self.root,run_id,uncertain,**dict(args,authorized=lambda *a:True)),
+                             dict(state="NEEDS_REVIEW",reason="ARCHIVE_JOB_UNCERTAIN"))
+        self.assertFalse(lock.locked())
+        self.assertEqual(dest.read_bytes(),frozen)
         with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ALREADY_EXISTS"):
             store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
 
