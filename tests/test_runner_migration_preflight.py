@@ -706,6 +706,31 @@ class PreflightTests(unittest.TestCase):
                                capture_output=True,text=True,timeout=15)
         self.assertEqual(child.returncode,0,child.stderr)
         self.assertEqual(json.loads(child.stdout),result)
+        # Reuse the same migrated fixture: a local calculation must be able
+        # to consume the exact archived bytes without reopening old Work paths.
+        from runner_research_artifacts import open_verified_artifact
+        binding = store.store_binding(dest)
+        frozen = dest.read_bytes()
+        for name, raw in data.items():
+            cap = max(1, len(raw))
+            allowed = lambda b, n, m: (b, n, m) == (binding, name, cap)
+            with open_verified_artifact(dest,name,expected_binding=binding,
+                                        max_bytes=cap,authorized=allowed) as stream:
+                self.assertEqual(stream.read(),raw)
+                stream.seek(0)
+                with self.assertRaises(sqlite3.OperationalError):
+                    stream.write(b"x")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                stream.read(1)
+        name = next(iter(data))
+        for expected, options in (
+            ("ARTIFACT_READ_NOT_AUTHORIZED", dict(expected_binding=binding,authorized=lambda *a:False)),
+            ("ARTIFACT_BASELINE_CHANGED", dict(expected_binding="0"*64,authorized=lambda *a:True)),
+        ):
+            with self.assertRaisesRegex(p.PreflightBlocked,expected):
+                with open_verified_artifact(dest,name,max_bytes=max(1,len(data[name])),**options):
+                    self.fail("unexpected local artifact access")
+        self.assertEqual(dest.read_bytes(),frozen)
         with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ALREADY_EXISTS"):
             store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))
 
@@ -729,6 +754,12 @@ class PreflightTests(unittest.TestCase):
             db.execute("UPDATE artifacts SET raw=zeroblob(size)")
         with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ARTIFACT_CHANGED"):
             store.inspect_store(dest,verify_artifacts=True)
+        from runner_research_artifacts import open_verified_artifact
+        name = next(iter(data))
+        with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ARTIFACT_CHANGED"):
+            with open_verified_artifact(dest,name,expected_binding=store.store_binding(dest),
+                                        max_bytes=max(1,len(data[name])),authorized=lambda *a:True):
+                self.fail("corrupt artifact exposed")
 
     def test_local_entry_default_metadata_only_and_explicit_hash(self):
         outputs,data = self.output_pair()
