@@ -764,6 +764,23 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(verify_archive_job(self.root,run_id,uncertain,**dict(args,authorized=lambda *a:True)),
                              dict(state="NEEDS_REVIEW",reason="ARCHIVE_JOB_UNCERTAIN"))
         self.assertFalse(lock.locked())
+        # Reuse the same saved job, no additional computation or protocol.
+        from runner_research_artifacts import dispatch_archive_readback
+        request = dict(operation="CTL001_ARCHIVE_READBACK",run_id=run_id,job_id=job_id)
+        approved = dict(run_id=run_id,job_id=job_id,baseline=binding)
+        dispatch_args = dict(approved_job=approved,authorized=allowed_job,execution_lock=lock)
+        with patch.object(store,"_readback",side_effect=AssertionError("must not rescan")):
+            reply = dispatch_archive_readback(self.root,request,**dispatch_args)
+            self.assertEqual(reply,dict(schema=1,operation="CTL001_ARCHIVE_READBACK",
+                state="SAVED",reason="HISTORICAL_RECEIPT",fresh_readback=False,
+                installed_continuity="UNVERIFIED",scientific_execution="LOCKED",holdout="LOCKED"))
+            self.assertEqual(dispatch_archive_readback(self.root,dict(request,path=str(dest)),
+                **dispatch_args)["reason"],"INVALID_REQUEST")
+            self.assertEqual(dispatch_archive_readback(self.root,dict(request,job_id=uncertain),
+                **dispatch_args)["reason"],"APPROVAL_MISMATCH")
+            self.assertEqual(dispatch_archive_readback(self.root,request,
+                **dict(dispatch_args,authorized=lambda *a:False))["reason"],"AUTHORITY_INACTIVE")
+        self.assertFalse(lock.locked())
         self.assertEqual(dest.read_bytes(),frozen)
         with self.assertRaisesRegex(p.PreflightBlocked,"STORE_ALREADY_EXISTS"):
             store.import_bundle(self.path,bundle,dest,approved=True,approved_artifacts=list(data))

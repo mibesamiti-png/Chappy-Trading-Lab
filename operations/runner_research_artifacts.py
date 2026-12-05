@@ -145,3 +145,51 @@ def verify_archive_job(root, run_id, job_id, *, expected_binding, authorized, ex
         return {"state": "SAVED", "fresh_readback": True, "result": result}
     finally:
         execution_lock.release()
+
+
+def dispatch_archive_readback(root, request, *, approved_job, authorized, execution_lock):
+    """Local host boundary for CTL-001; no network, new grant or source path.
+
+    The caller must authenticate the peer and supply approved_job from its
+    trusted local approval state, never from a request or model response.
+    Only status enums and a freshness flag leave this boundary.
+    """
+    def status(state, reason, fresh=False):
+        return dict(schema=1, operation="CTL001_ARCHIVE_READBACK", state=state,
+                    reason=reason, fresh_readback=fresh,
+                    installed_continuity="UNVERIFIED", scientific_execution="LOCKED",
+                    holdout="LOCKED")
+
+    if (type(request) is not dict or set(request) != {"operation", "run_id", "job_id"}
+            or request["operation"] != "CTL001_ARCHIVE_READBACK"
+            or not store._hex_id(request["run_id"], 32)
+            or type(request["job_id"]) is not str
+            or re.fullmatch(r"[0-9a-f]{32}-[1-4]", request["job_id"]) is None):
+        return status("BLOCKED", "INVALID_REQUEST")
+    if (type(approved_job) is not dict or set(approved_job) != {"run_id", "job_id", "baseline"}
+            or approved_job["run_id"] != request["run_id"]
+            or approved_job["job_id"] != request["job_id"]
+            or not store._hex_id(approved_job["baseline"], 64)):
+        return status("BLOCKED", "APPROVAL_MISMATCH")
+    run_id, job_id, baseline = request["run_id"], request["job_id"], approved_job["baseline"]
+    try:
+        if authorized(run_id, job_id, baseline) is not True:
+            return status("BLOCKED", "AUTHORITY_INACTIVE")
+        receipt = verify_archive_job(root, run_id, job_id, expected_binding=baseline,
+                                     authorized=authorized, execution_lock=execution_lock)
+        if authorized(run_id, job_id, baseline) is not True:
+            return status("BLOCKED", "AUTHORITY_INACTIVE")
+        if receipt["state"] == "SAVED":
+            fresh = receipt["fresh_readback"]
+            if type(fresh) is not bool:
+                return status("NEEDS_REVIEW", "LOCAL_ARCHIVE_CHECK_FAILED")
+            return status("SAVED", "ARCHIVE_READBACK" if fresh else "HISTORICAL_RECEIPT", fresh)
+        if receipt == {"state": "BLOCKED", "reason": "EXECUTION_BUSY"}:
+            return status("BLOCKED", "EXECUTION_BUSY")
+        if receipt == {"state": "NEEDS_REVIEW", "reason": "ARCHIVE_JOB_UNCERTAIN"}:
+            return status("NEEDS_REVIEW", "ARCHIVE_JOB_UNCERTAIN")
+    except Exception:
+        # No exception text, local path, private result, digest or identifiers
+        # may cross this boundary. Unknown outcomes never trigger a retry.
+        pass
+    return status("NEEDS_REVIEW", "LOCAL_ARCHIVE_CHECK_FAILED")
