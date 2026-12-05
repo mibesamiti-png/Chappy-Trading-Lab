@@ -8,7 +8,13 @@ Research reproducible statistical properties of markets under explicit data lice
 
 ## Start here
 
-- [ROADMAP.md](ROADMAP.md) — gates and acceptance criteria.
+**Latest Work transfer:** [WORK_HANDOFF_CURRENT.md](WORK_HANDOFF_CURRENT.md) (2026-11-29 15:49 JST).
+
+**Owner-mandated design and handoff contract:** [USER_AUTOMATION_CONTRACT.md (UX-01)](USER_AUTOMATION_CONTRACT.md). Zero required routine user interventions after approved setup; necessary scope/consent boundaries remain.
+
+- [ROADMAP.md](ROADMAP.md) — research gates and acceptance criteria.
+- [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) — software completion gates and priorities (separate from research).
+- [DEVELOPMENT_SPEC.md](DEVELOPMENT_SPEC.md) — software responsibilities, control, data boundary, and acceptance specification.
 - [RESEARCH_CHARTER.md](RESEARCH_CHARTER.md) — detailed questions, evidence and identification limits.
 - [STATE.md](STATE.md) — latest reported status and limitations.
 - [TASK_QUEUE.json](TASK_QUEUE.json) — prioritized research work.
