@@ -59,7 +59,8 @@ def _readback(db, verify_artifacts):
     allowed=base | {("table",JOURNAL_SCHEMA),("table",TERMINAL_SCHEMA),("table",CUTOVER_SCHEMA)}
     p._require(base <= set(actual) <= allowed, "STORE_SCHEMA")
     if ("table",CUTOVER_SCHEMA) in actual:
-        _cutover_read(db)
+        cutover = _cutover_read(db)
+        p._require(cutover["baseline"] == _baseline_binding(db), "LAB_CUTOVER_BASELINE_CHANGED")
     if ("table",TERMINAL_SCHEMA) in actual:
         _terminals(db)
     if ("table",JOURNAL_SCHEMA) in actual:
@@ -177,7 +178,7 @@ def import_bundle(work_path, bundle_path, destination, *, approved=False, approv
         raise p.PreflightBlocked("STORE_UNAVAILABLE_OR_INCOMPLETE") from None
 
 
-def inspect_store(path, *, verify_artifacts=False):
+def inspect_store(path, *, verify_artifacts=False, include_cutover_phase=False):
     """Reopen committed Lab-owned data without any Work path or write."""
     try:
         path = _private_path(path)
@@ -188,7 +189,11 @@ def inspect_store(path, *, verify_artifacts=False):
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            return _readback(db,verify_artifacts)
+            report = _readback(db,verify_artifacts)
+            if include_cutover_phase:
+                cutover = _cutover_read(db)
+                report["cutover_phase"] = cutover["phase"] if cutover else "NONE"
+            return report
         finally:
             db.close()
     except p.PreflightBlocked:

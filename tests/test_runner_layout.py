@@ -471,7 +471,8 @@ finally:
 
     def test_packaged_lab_store_direct_import_and_reopen(self):
         import subprocess,sys
-        code=r'''import sys,tempfile,tkinter as tk,time
+        code=r'''import sys,tempfile,tkinter as tk,time,sqlite3
+from contextlib import closing
 from pathlib import Path
 from importlib.machinery import SourceFileLoader
 from unittest.mock import patch
@@ -487,7 +488,13 @@ try:
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp).resolve()
         dest=base/'research_store.sqlite'
-        for restart in (False,True):
+        for phase in ('import','reopen','corrupt'):
+            restart=phase!='import'
+            if phase=='corrupt':
+                with closing(sqlite3.connect(dest)) as db:
+                    db.execute('UPDATE artifacts SET raw=zeroblob(size)')
+                    db.commit()
+                damaged=dest.read_bytes()
             root=tk.Tk();root.withdraw()
             try:
                 app=module.DataDesktop(root,base/'existing.sqlite')
@@ -505,9 +512,14 @@ try:
                     assert dest.is_file()
                     assert opens.call_count==(0 if restart else 2)
                     assert consent.call_count==(0 if restart else 1)
-                    assert any(('保存済み確認' if restart else '取込完了') in line and '実行権なし' in line for line in logs),logs
+                    if phase=='corrupt':
+                        assert any('停止' in line and '自動上書き' in line for line in logs),logs
+                        assert not any('保存済み確認' in line for line in logs),logs
+                        assert dest.read_bytes()==damaged
+                    else:
+                        assert any(('保存済み確認' if restart else '取込完了') in line and '内容SHA256 2/2件' in line and '実行権なし' in line for line in logs),logs
+                        assert app.hlt_modules['runner_research_store'].inspect_store(dest,verify_artifacts=True)['hash_matches']==2
                     assert not list(base.glob('*.ctl-bundle'))
-                    assert app.hlt_modules['runner_research_store'].inspect_store(dest,verify_artifacts=True)['hash_matches']==2
                     assert 'ロック中' in app.research_lock_label.cget('text')
             finally:
                 root.destroy()
@@ -545,6 +557,9 @@ try:
             dest=base/'research_store.sqlite'
             store=app.hlt_modules['runner_research_store']
             store.import_pair(f.path,outputs,dest,approved=True,approved_artifacts=list(data))
+            store.prepare_cutover(dest,cutover_id="c"*32,legacy_blob="a"*40,
+                legacy=dict(schema_version=1,status="idle",owner=None,task_ids=[],expires_utc=None),
+                retirement_digest="e"*64,authorized=lambda:True,retired=lambda d:d=="e"*64)
             before=dest.read_bytes()
             fakezip=base/'clean_A.zip';fakezip.write_bytes(b'not an archive')
             (base/'research_folders.local.json').write_text(json.dumps({'market_zips':[str(fakezip)]}),encoding='utf-8')
@@ -577,16 +592,20 @@ try:
                 assert app.remote_auto_blocked
                 assert '停止' in app.auto_remote_btn.cget('text')
                 legacy.assert_not_called();remote.assert_not_called();token.assert_not_called()
+                assert sum('権限移行（保存記録のみ） PREPARED' in line for line in logs)==2,logs
+                assert sum('成果内容のSHA256未照合' in line for line in logs)==2,logs
                 assert sum('専用DB PASS' in line and '登録ZIP 1件' in line and '実行権なし' in line for line in logs)==2,logs
             assert dest.read_bytes()==before
             assert fakezip.read_bytes()==b'not an archive'
             report=module.lab_execution_readiness(base,store,deps,routes)
             assert report['market_member_reads']==0 and report['authority']=='NONE'
             assert report['legacy_local_routes']=='PAUSED' and report['legacy_retirement']=='UNVERIFIED'
+            assert report['cutover_phase']=='PREPARED'
             # A damaged store also must not fall back to old writers.
             dest.write_bytes(b'incomplete fixture')
             report=module.lab_execution_readiness(base,store,deps,routes)
             assert report['store']=='FAIL' and report['legacy_local_routes']=='PAUSED'
+            assert report['cutover_phase']=='UNVERIFIED'
             assert report['authority']=='NONE'
             assert report['execution']==report['holdout']=='LOCKED'
             fakezip.unlink()
