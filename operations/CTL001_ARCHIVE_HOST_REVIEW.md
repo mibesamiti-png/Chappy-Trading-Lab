@@ -1,0 +1,31 @@
+# CTL-001 archive host integration review — 2026-12-06 JST
+
+Status: **proposed joint integration boundary, not approved or activated wire protocol**. The first real-project operation is a local archived-asset integrity check; it is not a new scientific computation, full CTL-001 acceptance, market access or authority migration.
+
+## Exact accepted building blocks
+
+- Hub PR52 `117a6890a665cc5c3dbe1b3e59ef36dd8173945f` (parent Rev43 acceptance source `901de600a1b98642611d82914718fdc2e5679d42`), Lab PR105 `7bf2c17032b7cca11cb31cf1af2b151aa9349bdb`. CI47611283902 / Windows145961311409 explicitly passed all six PAIR_GATE markers. Foundation47611288262 all six jobs successful, including 4 x 32 updater tests and 5 project-dialog tests. This is hosted **synthetic offline staggered-update compatibility**, not actual installed or scientific operation.
+- Lab PR106 `4cf73ee14df9965f29e0bd714538c93d7d6fb012`, CI47546774577 both OS PASS, fixed source-only archive dispatch. PR106 is not embedded in the PR105 payload.
+- Hub acceptance channel `chappy-work/acceptance-candidates` at `0f90c736822f809eed55764916b1ef9d5a9dba65` still Rev43 / 901de600, official integrated channel Rev38 and Lab signed v0.8.64 unchanged. PR52 is not a publication.
+- Prior reported private archive import/count/timing results lack independently accessible execution receipts in the current review. Preserve reports as historical claims, not accepted real-PC or independent actual-backup evidence; use hosted fixture CI as verified evidence only until real receipts can be checked.
+
+## Transport decision for counterpart review
+
+Prefer reuse of the existing HLT numeric-loopback listener/lifecycle, bounded workers, strict JSON canonicalization, HMAC request/response binding, current-user DPAPI protected provisioning, durable stop/replay handling and Hub runtime/accounting. Do NOT reuse the existing synthetic capability/profile, credential/grant or journal as archive-job authority. HLT v1/v2 RPC and v2 setup/control are fixed synthetic/setup-only; changing OPS or accepting archive work through those profiles would widen their scope. Ordinary project LocalTools file operations and the fixed synthetic offline CLI are also not suitable for passing private DBs or arbitrary code. No general file access, generic shell, arbitrary paths, SQL, or AI-controlled execution.
+
+Propose a separately negotiated, narrowly scoped archive-readback profile over the existing transport primitives; agree its exact endpoint/envelope/profile identity with Hub before implementation. Use separate protected setup/approval state and distinct domain/session binding. Do not add a second standalone scheduler or database engine. If a previously verified equivalent trusted local route is identified, reuse that instead of implementing the proposed profile. Keep existing HLT contracts and their old grants unchanged.
+
+## Minimal operation and authority contract
+
+Existing Lab entry is dispatch_archive_readback(root, request, approved_job=..., authorized=..., execution_lock=...). Only the host supplies fixed installed root, trusted local approved job/baseline, scoped authority callback, current clock/expiry/revocation and the existing common execution lock. Neither peer nor model supplies any of these. The request body is exactly operation=CTL001_ARCHIVE_READBACK, run_id and job_id. One bound job per initial scoped approval; no automatic renewal, new IDs after uncertain outcome or expansion of work. Authentication is separate from execution consent. No credentials, private binding or private results in requests, logs, GitHub, provider prompts or responses. Do not treat loopback as authentication.
+
+Wire design must preserve verified request/response identity, freshness, replay and stop semantics. Check current authority before claim, computation and result publication; stop must latch independently of a busy execution lock. Claim without confirmed receipt -> NEEDS_REVIEW, no automatic rerun. Existing dispatcher returns exact status fields: schema, operation, state, reason, fresh_readback, installed_continuity, scientific_execution, holdout. Validate exact enums and consistent state/reason/freshness; installed_continuity always UNVERIFIED and both scientific_execution and holdout always LOCKED. SAVED + ARCHIVE_READBACK + true is a newly completed local readback; SAVED + HISTORICAL_RECEIPT + false is a previously saved receipt, not fresh qualification. Other results never imply completion or consent. Private ledger stays Lab-local. A later authenticated status/receipt retrieval must not dispatch a new compute on uncertain state.
+
+## Joint implementation and closure
+
+1. Hub owner review and acknowledge chosen existing host route/profile; Lab owner integrates the frozen dispatcher into that route and existing reviewed bundle only after agreement. Pin exact source/manifest; keep all older version compatibility and signed release rules.
+2. Test the actual combined path once using the existing migration fixture, real localhost transport, protected local setup (Windows), existing common lock and restart. Show fresh saved result, same-job historical result without reexecution, invalid/expired/revoked requests fail closed, stop/drain and no private egress. Reuse tests instead of accumulating independent artificial variants.
+3. Intended PC: one-time approved setup/import with existing archives, full content/finished history and fresh process checks. Capture verifiable sanitized local receipts automatically, no repeated copy/paste or per-job controls. No claim of installed acceptance until actual evidence.
+4. Only after the above, qualify ordinary dependency/input environment and old-writer retirement or independently isolated single-writer output; propose a separately approved pre-2026 finite scientific protocol. CTL002–005 complete, CTL006/2026 locked. No actual new research authority is granted here.
+
+Stop repeating local imports or simulated job variants while awaiting counterpart route agreement and actual authorized environment. User's general development continuation is not a release or execution grant. UX-01 remains mandatory. No new endpoint, runtime or official channel was changed by this review.
