@@ -28,3 +28,6 @@ Adapted from CBDK research PR #115 at 70fb5701d65449839bcccacffd0d55d0afcf27a9:
 - DIL-10 [method audit](https://github.com/mibesamiti-png/Chappy-Blender-DevKit/blob/70fb5701d65449839bcccacffd0d55d0afcf27a9/research/development_intelligence/dil10/PROTOCOL.md): exception-only, calibration, value, simplicity, actual goal; intervention effect not established.
 
 No CBDK team structure, Blender CI requirements, source implementation or extra approval hierarchy is imported. CTL application is owner-directed operating guidance, not evidence of measured CTL efficiency gains.
+
+## Required user-intervention acceptance (UX-01)
+Apply [USER_AUTOMATION_CONTRACT.md](USER_AUTOMATION_CONTRACT.md) in the existing bounded work/review cycle. Before releasing a change or handing off, check that normal paths need no extra user operation; record intervention count, distinguish actual and simulated verification, preserve grants and checkpoints, and stop for genuinely necessary consent. Do not optimize test counts or add bureaucracy to satisfy this check. Owner-approved v0.8.45 setup is an exception, not a template for future updates.
